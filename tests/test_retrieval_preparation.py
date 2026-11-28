@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 from pathlib import Path
 import subprocess
@@ -66,6 +67,51 @@ def test_adapter_preserves_security_refs_and_does_not_rewrite_text():
     assert result["self_check"]["text_rewritten"] is False
 
 
+def test_empty_children_are_audited_and_empty_parents_are_omitted_without_rewriting_source():
+    mixed = chunks()
+    empty_sibling = deepcopy(mixed[1])
+    empty_sibling["chunk_id"] = "doc1:p00001:c0002"
+    empty_sibling["text"] = " \n"
+    empty_sibling["body_text"] = ""
+    mixed[0]["child_ids"].append(empty_sibling["chunk_id"])
+    mixed.append(empty_sibling)
+
+    empty_parent = deepcopy(mixed[0])
+    empty_parent["chunk_id"] = "doc1:p00002"
+    empty_parent["child_ids"] = ["doc1:p00002:c0001"]
+    empty_parent["text"] = ""
+    empty_parent["body_text"] = ""
+    empty_only_child = deepcopy(mixed[1])
+    empty_only_child["chunk_id"] = "doc1:p00002:c0001"
+    empty_only_child["parent_id"] = empty_parent["chunk_id"]
+    empty_only_child["text"] = ""
+    empty_only_child["body_text"] = ""
+    mixed.extend([empty_parent, empty_only_child])
+    original = deepcopy(mixed)
+
+    result = adapt_structural_chunks(mixed, security=SECURITY, producer="chapter_tree")
+    assert [item["source_chunk_id"] for item in result["retrieval_units"]] == [
+        "doc1:p00001:c0001",
+    ]
+    assert [item["source_parent_id"] for item in result["parents"]] == ["doc1:p00001"]
+    assert result["self_check"]["excluded_empty_child_ids"] == [
+        "doc1:p00001:c0002", "doc1:p00002:c0001",
+    ]
+    assert result["self_check"]["excluded_empty_parent_ids"] == ["doc1:p00002"]
+    assert mixed == original
+
+
+def test_wholly_empty_document_has_no_indexable_units_or_parents():
+    empty = chunks()
+    for record in empty:
+        record["text"] = ""
+        record["body_text"] = ""
+    result = adapt_structural_chunks(empty, security=SECURITY, producer="chapter_tree")
+    assert result["retrieval_units"] == [] and result["parents"] == []
+    assert result["self_check"]["excluded_empty_child_count"] == 1
+    assert result["self_check"]["excluded_empty_parent_count"] == 1
+
+
 def test_missing_security_fails_closed():
     with pytest.raises(ValueError, match="security"):
         adapt_structural_chunks(chunks(), security={}, producer="chapter_tree")
@@ -129,6 +175,12 @@ def test_export_cli_batch_uses_only_passed_nonempty_documents_and_merges(tmp_pat
     write_document("乙", second)
     write_document("失败", chunks(), integrity="failed")
     write_document("空", [])
+    wholly_empty = chunks()
+    for record in wholly_empty:
+        record["document_id"] = "doc-empty"
+        record["text"] = ""
+        record["body_text"] = ""
+    write_document("全空正文", wholly_empty)
     (source / "batch-manifest.json").write_text(json.dumps({
         "documents": [{
             "document": "上游失败", "status": "failed",
@@ -146,7 +198,7 @@ def test_export_cli_batch_uses_only_passed_nonempty_documents_and_merges(tmp_pat
     summary = json.loads(completed.stdout[completed.stdout.index("{"):])
     assert summary["status"] == "passed" and summary["mode"] == "batch"
     assert summary["document_count"] == 2 and summary["unit_count"] == 2
-    assert summary["parent_count"] == 2 and summary["skipped_count"] == 3
+    assert summary["parent_count"] == 2 and summary["skipped_count"] == 4
     merged = json.loads((output / "merged" / "manifest.json").read_text(encoding="utf-8"))
     assert merged["merge_complete"] is True and merged["input_count"] == 2
     units = [json.loads(line) for line in (
@@ -156,4 +208,6 @@ def test_export_cli_batch_uses_only_passed_nonempty_documents_and_merges(tmp_pat
     batch = json.loads((output / "batch-manifest.json").read_text(encoding="utf-8"))
     assert {item["reason"] for item in batch["skipped_documents"]} == {
         "integrity_not_passed", "empty_chunk_file", "upstream_chunk_failed",
+        "no_nonempty_retrieval_units",
     }
+    assert not (output / "documents" / "全空正文").exists()

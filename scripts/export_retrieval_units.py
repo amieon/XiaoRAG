@@ -39,6 +39,8 @@ def _read_chunks(path: Path) -> tuple[bytes, list[dict]]:
 
 def _export_chunks(raw: bytes, chunks: list[dict], *, security: dict, producer: str, output: Path) -> dict:
     result = adapt_structural_chunks(chunks, security=security, producer=producer)
+    if not result["retrieval_units"]:
+        raise ValueError("no_nonempty_retrieval_units")
     chunking_values = {
         json.dumps(chunk.get("metadata", {}).get("chunking"), ensure_ascii=False, sort_keys=True)
         for chunk in chunks
@@ -103,7 +105,19 @@ def _export_batch(input_root: Path, security: dict, producer: str, output: Path)
             skipped.append({"document": name, "reason": "empty_chunk_file"})
             continue
         export_dir = output / "documents" / relative
-        manifest = _export_chunks(raw, chunks, security=security, producer=producer, output=export_dir)
+        try:
+            manifest = _export_chunks(
+                raw, chunks, security=security, producer=producer, output=export_dir,
+            )
+        except ValueError as exc:
+            if str(exc) != "no_nonempty_retrieval_units":
+                raise
+            skipped.append({
+                "document": name, "reason": "no_nonempty_retrieval_units",
+                "detail": "全部 child 均为空白文本；来源仍保留在原 chunks.jsonl",
+            })
+            print(f"[retrieval-export] {name}: skipped=no_nonempty_retrieval_units", flush=True)
+            continue
         exports.append(export_dir)
         documents.append({
             "document": name, "document_id": manifest["document_id"],

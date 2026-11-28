@@ -113,8 +113,27 @@ def adapt_structural_chunks(
     def namespaced(chunk_id: str) -> str:
         return f"{producer}:{document_id}:{chunk_id}"
 
+    # 空 OCR／原生块可以为了来源覆盖而生成空 child，但空文本不是检索单元。
+    # 先按原始 parent/child 完整校验成员关系，再构造可索引视图；不改写源 chunks。
+    indexable_children = []
+    excluded_empty_child_ids = []
+    for child in children:
+        text = child.get("text")
+        if not isinstance(text, str):
+            _required_string(child, "text")
+        if not text.strip():
+            excluded_empty_child_ids.append(child["chunk_id"])
+            continue
+        indexable_children.append(child)
+    indexable_parent_ids = {child["parent_id"] for child in indexable_children}
+    excluded_empty_parent_ids = [
+        parent_id for parent_id in parents if parent_id not in indexable_parent_ids
+    ]
+
     parent_units = []
-    for parent in parents.values():
+    for parent_id, parent in parents.items():
+        if parent_id not in indexable_parent_ids:
+            continue
         text = _required_string(parent, "text")
         body = parent.get("body_text")
         if not isinstance(body, str):
@@ -138,7 +157,7 @@ def adapt_structural_chunks(
         })
 
     retrieval_units = []
-    for child in children:
+    for child in indexable_children:
         embedding_text = _required_string(child, "text")
         body = child.get("body_text")
         if not isinstance(body, str):
@@ -172,6 +191,10 @@ def adapt_structural_chunks(
         "self_check": {
             "status": "passed", "input_chunk_count": len(records),
             "retrieval_unit_count": len(retrieval_units), "parent_count": len(parent_units),
+            "excluded_empty_child_count": len(excluded_empty_child_ids),
+            "excluded_empty_child_ids": excluded_empty_child_ids,
+            "excluded_empty_parent_count": len(excluded_empty_parent_ids),
+            "excluded_empty_parent_ids": excluded_empty_parent_ids,
             "text_rewritten": False, "security_source": "explicit_policy",
         },
     }
