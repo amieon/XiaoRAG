@@ -298,7 +298,7 @@ def _chunk_record(
 
 def chunk_document(
     ir, native=None, source_manifest=None, config=None, *, tree_config=None,
-    predictions=None,
+    predictions=None, require_predictions=False,
 ):
     config = deepcopy(config) if config is not None else load_config()
     validate_config(config)
@@ -320,16 +320,49 @@ def chunk_document(
     prepared = prepare_document(ir, native, source_manifest, config)
     formatted = prepared["format_result"]
     tree = None
+    prediction_input_count = prediction_excluded_count = 0
     if formatted is not None:
         channel, strategy = formatted["channel"], formatted["strategy"]
         groups = formatted["groups"]
         rules = [{"rule": "format_channel", "matched": True}]
     else:
         channel, strategy = "document", "chapter_tree"
+        # Qwen 在完整 OCR 页上预测；章节树只消费前处理后的正文块。
+        # 先按完整 IR 拒绝真正未知的 ID，再排除页眉／页脚／目录等块上的合法预测。
+        source_block_ids = {block["block_id"] for block in normalize_document(ir)}
+        current_predictions = []
+        for item in predictions or []:
+            prediction_document_id = item.get("document_id")
+            if isinstance(prediction_document_id, str) and prediction_document_id != ir["document_id"]:
+                continue
+            block_id = item.get("block_id")
+            if not isinstance(block_id, str) or not block_id:
+                raise ValueError("heading_prediction_requires_block_id")
+            current_predictions.append(item)
+        unknown_predictions = sorted(
+            {item["block_id"] for item in current_predictions} - source_block_ids
+        )
+        if unknown_predictions:
+            raise ValueError(f"predictions_reference_unknown_blocks:{unknown_predictions[:3]}")
+        prepared_block_ids = {block["block_id"] for block in prepared["blocks"]}
+        scoped_predictions = [
+            item for item in current_predictions if item["block_id"] in prepared_block_ids
+        ]
+        prediction_input_count = len(current_predictions)
+        prediction_excluded_count = len(current_predictions) - len(scoped_predictions)
+        if require_predictions and prepared_block_ids:
+            predicted_block_ids = {item["block_id"] for item in scoped_predictions}
+            missing_predictions = sorted(prepared_block_ids - predicted_block_ids)
+            if missing_predictions:
+                raise ValueError(
+                    f"missing_heading_predictions: document_id={ir['document_id']!r}, "
+                    f"missing_block_count={len(missing_predictions)}, "
+                    f"missing_block_ids={missing_predictions[:3]}"
+                )
         tree = build_chapter_tree(
             prepared["blocks"], document_id=ir["document_id"],
             config=tree_config or ChapterTreeConfig(heading_mode="hybrid"),
-            predictions=predictions,
+            predictions=scoped_predictions,
         )
         groups = chapter_tree_to_groups(tree, prepared["blocks"])
         rules = [{"rule": "chapter_tree", "matched": True}]
@@ -368,7 +401,10 @@ def chunk_document(
         raise ValueError("excluded_furniture_in_body")
     checks = {
         "input_block_count": len(blocks), "body_block_count": len(prepared["blocks"]),
-        "excluded_block_count": len(prepared["excluded"]), "source_body_block_count": len(expected),
+        "excluded_block_count": len(prepared["excluded"]),
+        "prediction_input_count": prediction_input_count,
+        "prediction_excluded_count": prediction_excluded_count,
+        "source_body_block_count": len(expected),
         "represented_source_body_block_count": len(expected & represented),
         "missing_source_block_count": len(missing), "parent_count": len(parents),
         "child_count": len(children),

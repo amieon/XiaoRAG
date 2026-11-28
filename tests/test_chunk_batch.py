@@ -73,3 +73,35 @@ def test_python_batch_continues_after_failure_and_resumes_completed_documents(tm
     manifest = json.loads((output / "batch-manifest.json").read_text(encoding="utf-8"))
     assert manifest["success_count"] == 1 and manifest["skipped_count"] == 3
     assert manifest["failure_count"] == 0 and manifest["status"] == "success"
+
+
+def test_python_batch_allows_empty_or_fully_excluded_ir_without_predictions(tmp_path):
+    source = tmp_path / "输入"
+    empty_id = write_document(source, "空文档", "")
+    empty_path = source / "空文档" / "results" / "document.json"
+    empty_ir = json.loads(empty_path.read_text(encoding="utf-8"))
+    empty_ir["pages"][0]["blocks"] = []
+    empty_path.write_text(json.dumps(empty_ir, ensure_ascii=False), encoding="utf-8")
+
+    furniture_id = write_document(source, "纯页眉", "仅页眉")
+    furniture_path = source / "纯页眉" / "results" / "document.json"
+    furniture_ir = json.loads(furniture_path.read_text(encoding="utf-8"))
+    furniture_ir["pages"][0]["blocks"][0]["metadata"]["raw_label"] = "header"
+    furniture_path.write_text(json.dumps(furniture_ir, ensure_ascii=False), encoding="utf-8")
+
+    predictions = tmp_path / "空预测.jsonl"
+    predictions.write_text("", encoding="utf-8")
+    output = tmp_path / "输出"
+    completed = subprocess.run([
+        sys.executable, str(ROOT / "scripts" / "build_chunks_batch.py"),
+        "--input", str(source), "--predictions", str(predictions),
+        "--output-root", str(output), "--mode", "hybrid",
+    ], cwd=ROOT, text=True, capture_output=True)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    manifest = json.loads((output / "batch-manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "success" and manifest["success_count"] == 2
+    assert {row["document_id"] for row in manifest["documents"]} == {empty_id, furniture_id}
+    assert all(row["parent_count"] == row["child_count"] == 0 for row in manifest["documents"])
+    for name in ("空文档", "纯页眉"):
+        check = json.loads((output / name / "self_check.json").read_text(encoding="utf-8"))
+        assert check["integrity"]["status"] == "passed"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把任一切块生产者的 chunks.jsonl 导出为 M2 统一检索单元。"""
+"""把单文档或整个切块批次导出为 M2 统一检索单元。"""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from hybrid_retrieval.adapter import PRODUCERS, adapt_structural_chunks
+from hybrid_retrieval.merge import merge_retrieval_exports
 
 
 def _write_json(path: Path, value) -> None:
@@ -24,44 +25,31 @@ def _write_jsonl(path: Path, records) -> None:
     ), encoding="utf-8")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", required=True, type=Path, help="单文档 chunks.jsonl")
-    parser.add_argument("--security", required=True, type=Path, help="显式权限策略 JSON")
-    parser.add_argument("--producer", required=True, choices=sorted(PRODUCERS))
-    parser.add_argument("--output", required=True, type=Path, help="新的空输出目录")
-    args = parser.parse_args()
-    if not args.input.is_file():
-        parser.error("输入 chunks.jsonl 不存在")
-    if not args.security.is_file():
-        parser.error("权限策略 JSON 不存在")
-    if args.output.exists() and any(args.output.iterdir()):
-        parser.error("输出目录必须为空，避免混合两次实验产物")
-    try:
-        raw = args.input.read_bytes()
-        chunks = []
-        for line_no, line in enumerate(raw.decode("utf-8-sig").splitlines(), 1):
-            if line.strip():
-                try:
-                    chunks.append(json.loads(line))
-                except json.JSONDecodeError as exc:
-                    raise ValueError(f"chunks JSONL 第 {line_no} 行无效：{exc}") from exc
-        security = json.loads(args.security.read_text(encoding="utf-8-sig"))
-        result = adapt_structural_chunks(chunks, security=security, producer=args.producer)
-        chunking_values = {
-            json.dumps(chunk.get("metadata", {}).get("chunking"), ensure_ascii=False, sort_keys=True)
-            for chunk in chunks
-        }
-        if len(chunking_values) != 1:
-            raise ValueError("chunks_inconsistent_chunking_configuration")
-        chunking = json.loads(chunking_values.pop())
-    except (ValueError, UnicodeError, OSError, json.JSONDecodeError) as exc:
-        parser.error(str(exc))
-        return
-    args.output.mkdir(parents=True, exist_ok=True)
-    _write_jsonl(args.output / "retrieval-units.jsonl", result["retrieval_units"])
-    _write_jsonl(args.output / "retrieval-parents.jsonl", result["parents"])
-    _write_json(args.output / "manifest.json", {
+def _read_chunks(path: Path) -> tuple[bytes, list[dict]]:
+    raw = path.read_bytes()
+    chunks = []
+    for line_no, line in enumerate(raw.decode("utf-8-sig").splitlines(), 1):
+        if line.strip():
+            try:
+                chunks.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"chunks JSONL 第 {line_no} 行无效：{exc}") from exc
+    return raw, chunks
+
+
+def _export_chunks(raw: bytes, chunks: list[dict], *, security: dict, producer: str, output: Path) -> dict:
+    result = adapt_structural_chunks(chunks, security=security, producer=producer)
+    chunking_values = {
+        json.dumps(chunk.get("metadata", {}).get("chunking"), ensure_ascii=False, sort_keys=True)
+        for chunk in chunks
+    }
+    if len(chunking_values) != 1:
+        raise ValueError("chunks_inconsistent_chunking_configuration")
+    chunking = json.loads(chunking_values.pop())
+    output.mkdir(parents=True, exist_ok=True)
+    _write_jsonl(output / "retrieval-units.jsonl", result["retrieval_units"])
+    _write_jsonl(output / "retrieval-parents.jsonl", result["parents"])
+    manifest = {
         "schema_version": "retrieval-preparation.v1",
         "document_id": result["document_id"], "producer": result["producer"],
         "source_chunks_sha256": hashlib.sha256(raw).hexdigest(),
@@ -70,14 +58,121 @@ def main() -> None:
         "chunking": chunking,
         "retrieval_weight_training_performed": False,
         "self_check": result["self_check"],
-    })
-    print(json.dumps({
-        "document_id": result["document_id"], "producer": result["producer"],
-        "retrieval_units": str(args.output / "retrieval-units.jsonl"),
-        "parents": str(args.output / "retrieval-parents.jsonl"),
-        "unit_count": len(result["retrieval_units"]),
-        "parent_count": len(result["parents"]), "status": "passed",
-    }, ensure_ascii=False, indent=2))
+    }
+    _write_json(output / "manifest.json", manifest)
+    return manifest
+
+
+def _passed_integrity(chunks_path: Path) -> bool:
+    try:
+        check = json.loads(chunks_path.with_name("self_check.json").read_text(encoding="utf-8-sig"))
+        return check.get("integrity", {}).get("status") == "passed"
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
+        return False
+
+
+def _export_batch(input_root: Path, security: dict, producer: str, output: Path) -> dict:
+    input_root = input_root.resolve()
+    output = output.resolve()
+    chunks_paths = sorted(
+        path for path in input_root.rglob("chunks.jsonl")
+        if path.is_file() and output != path.parent and output not in path.parents
+    )
+    if not chunks_paths:
+        raise ValueError("batch_input_contains_no_chunks.jsonl")
+    exports = []
+    documents = []
+    skipped = []
+    upstream_manifest_path = input_root / "batch-manifest.json"
+    if upstream_manifest_path.is_file():
+        upstream = json.loads(upstream_manifest_path.read_text(encoding="utf-8-sig"))
+        for row in upstream.get("documents", []):
+            if isinstance(row, dict) and row.get("status") == "failed":
+                skipped.append({
+                    "document": row.get("document"), "reason": "upstream_chunk_failed",
+                    "error_type": row.get("error_type"), "error": row.get("error"),
+                })
+    for chunks_path in chunks_paths:
+        relative = chunks_path.parent.relative_to(input_root)
+        name = relative.as_posix() if relative.parts else chunks_path.parent.name
+        if not _passed_integrity(chunks_path):
+            skipped.append({"document": name, "reason": "integrity_not_passed"})
+            continue
+        raw, chunks = _read_chunks(chunks_path)
+        if not chunks:
+            skipped.append({"document": name, "reason": "empty_chunk_file"})
+            continue
+        export_dir = output / "documents" / relative
+        manifest = _export_chunks(raw, chunks, security=security, producer=producer, output=export_dir)
+        exports.append(export_dir)
+        documents.append({
+            "document": name, "document_id": manifest["document_id"],
+            "unit_count": manifest["unit_count"], "parent_count": manifest["parent_count"],
+            "output": str(export_dir),
+        })
+        print(
+            f"[retrieval-export] {name}: units={manifest['unit_count']}, "
+            f"parents={manifest['parent_count']}", flush=True,
+        )
+    if not exports:
+        raise ValueError("no_passed_nonempty_chunk_documents")
+    merged = merge_retrieval_exports(exports, output / "merged")
+    batch_manifest = {
+        "schema_version": "retrieval-batch-preparation.v1", "status": "passed",
+        "input_root": str(input_root), "producer": producer,
+        "discovered_chunk_file_count": len(chunks_paths),
+        "exported_document_count": len(exports), "skipped_documents": skipped,
+        "documents": documents, "merge": merged,
+    }
+    _write_json(output / "batch-manifest.json", batch_manifest)
+    return batch_manifest
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", required=True, type=Path, help="单文档 chunks.jsonl，或切块批次根目录")
+    parser.add_argument("--security", required=True, type=Path, help="显式权限策略 JSON")
+    parser.add_argument("--producer", required=True, choices=sorted(PRODUCERS))
+    parser.add_argument("--output", required=True, type=Path, help="新的空输出目录")
+    args = parser.parse_args()
+    if not args.input.exists():
+        parser.error("输入 chunks.jsonl 或切块批次目录不存在")
+    if not args.security.is_file():
+        parser.error("权限策略 JSON 不存在")
+    if args.output.exists() and any(args.output.iterdir()):
+        parser.error("输出目录必须为空，避免混合两次实验产物")
+    try:
+        security = json.loads(args.security.read_text(encoding="utf-8-sig"))
+        if args.input.is_dir():
+            result = _export_batch(args.input, security, args.producer, args.output)
+            merged = result["merge"]
+            summary = {
+                "status": "passed", "mode": "batch",
+                "document_count": merged["document_count"],
+                "unit_count": merged["unit_count"], "parent_count": merged["parent_count"],
+                "skipped_count": len(result["skipped_documents"]),
+                "retrieval_units": str(args.output / "merged" / "retrieval-units.jsonl"),
+                "parents": str(args.output / "merged" / "retrieval-parents.jsonl"),
+                "manifest": str(args.output / "batch-manifest.json"),
+            }
+        else:
+            if args.input.name != "chunks.jsonl":
+                raise ValueError("单文件输入必须名为 chunks.jsonl")
+            raw, chunks = _read_chunks(args.input)
+            manifest = _export_chunks(
+                raw, chunks, security=security, producer=args.producer, output=args.output,
+            )
+            summary = {
+                "document_id": manifest["document_id"], "producer": manifest["producer"],
+                "retrieval_units": str(args.output / "retrieval-units.jsonl"),
+                "parents": str(args.output / "retrieval-parents.jsonl"),
+                "unit_count": manifest["unit_count"], "parent_count": manifest["parent_count"],
+                "status": "passed",
+            }
+    except (ValueError, RuntimeError, UnicodeError, OSError, json.JSONDecodeError) as exc:
+        parser.error(str(exc))
+        return
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

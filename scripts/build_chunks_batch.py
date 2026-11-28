@@ -137,13 +137,12 @@ def main() -> None:
             ir = _read_json(document_path)
             document_id = ir["document_id"]
             predictions = predictions_by_document.get(document_id, [])
-            if not predictions:
-                raise ValueError(f"missing_heading_predictions: document_id={document_id!r}")
             native = _read_json(document_path.parent / "native" / "objects.json")
             source_manifest = _read_json(document_path.parent / "source_manifest.json")
             result = chunk_document(
                 ir, native, source_manifest, config,
                 tree_config=tree_config, predictions=predictions,
+                require_predictions=True,
             )
             integrity = validate_result(result, ir, native)
             output.mkdir(parents=True, exist_ok=True)

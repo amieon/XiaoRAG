@@ -120,6 +120,34 @@ def test_wholly_empty_group_has_provenance_but_no_fabricated_text():
     assert validate_result(result, ir)["status"] == "passed"
 
 
+def test_excluded_block_predictions_are_scoped_but_unknown_ids_still_fail():
+    ir = ir_with_texts([
+        ("b0", "页眉", {"raw_label": "header"}),
+        ("b1", "真正的正文。", {}),
+    ])
+    predictions = [
+        {"block_id": "b0", "label": "heading", "heading_level": 1},
+        {"block_id": "b1", "label": "body", "heading_level": None},
+    ]
+    result = chunk_document(
+        ir, config=load_config(), predictions=predictions, require_predictions=True,
+    )
+    assert result["chapter_tree"]["stats"]["input_block_count"] == 1
+    assert result["chapter_tree"]["stats"]["heading_block_count"] == 0
+    assert result["decision"]["counts"]["prediction_input_count"] == 2
+    assert result["decision"]["counts"]["prediction_excluded_count"] == 1
+    assert result["children"][0]["body_text"] == "真正的正文。"
+    assert validate_result(result, ir)["status"] == "passed"
+
+    import pytest
+    with pytest.raises(ValueError, match="predictions_reference_unknown_blocks"):
+        chunk_document(
+            ir, config=load_config(),
+            predictions=[*predictions, {"block_id": "not-in-ir", "label": "body"}],
+            require_predictions=True,
+        )
+
+
 def test_chunk_cli_emits_structural_chunks_and_tree(tmp_path):
     ir = ir_with_texts([("b0", "第一章 总则", {}), ("b1", "第一条 正文。", {})])
     source = tmp_path / "document.json"
