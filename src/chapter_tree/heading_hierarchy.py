@@ -16,6 +16,13 @@ from .zero_shot_classifier import _content, _json_content
 
 
 HIERARCHY_MODES = ("none", "streaming", "streaming-context", "global")
+HIERARCHY_PROMPT_TEXT_CHARS = 512
+
+
+def _prompt_text(text: str) -> str:
+    """Long machine-text fragments are not useful as full heading prompts."""
+    text = str(text)
+    return text if len(text) <= HIERARCHY_PROMPT_TEXT_CHARS else text[:HIERARCHY_PROMPT_TEXT_CHARS] + "…"
 
 
 @dataclass
@@ -89,7 +96,7 @@ class HeadingHierarchyResolver:
         query_set = set(query_ids)
         headings = [{
             "heading_id": local_ids[index],
-            "text": example.text,
+            "text": _prompt_text(example.text),
             "anchor_level": anchor,
         } for index, (example, _, anchor) in enumerate(nodes)]
         system = """你是文档章节结构恢复器。根据完整标题序列判断标题父子关系。
@@ -129,18 +136,24 @@ parent_id只能是当前标题之前的heading_id，顶级标题为null。不得
         closed: list[_HeadingNode],
     ) -> str | None:
         candidates = [{"heading_id": "root", "text": "文档根节点"}] + [
-            {"heading_id": node.local_id, "text": node.text} for node in stack
+            {"heading_id": node.local_id, "text": _prompt_text(node.text)} for node in stack
         ]
         user: dict[str, Any] = {
             # 当前标题编号只留在程序内；模型能看到它就可能照抄成自己的父节点。
-            "current": {"text": example.text},
+            # 预览只约束模型输入，不改写 HeadingExample、DocumentIR 或预测结果。
+            "current": {"text": _prompt_text(example.text)},
             "active_path": candidates,
         }
         if self.mode == "streaming-context":
-            user["previous_text"] = (example.context.get("previous") or {}).get("text")
-            user["next_text"] = (example.context.get("next") or {}).get("text")
+            previous_text = (example.context.get("previous") or {}).get("text")
+            next_text = (example.context.get("next") or {}).get("text")
+            user["previous_text"] = (
+                _prompt_text(previous_text) if previous_text is not None else None
+            )
+            user["next_text"] = _prompt_text(next_text) if next_text is not None else None
             user["recent_closed_siblings"] = [
-                {"heading_id": node.local_id, "text": node.text} for node in closed[-3:]
+                {"heading_id": node.local_id, "text": _prompt_text(node.text)}
+                for node in closed[-3:]
             ]
         system = """你是文档章节树构建器。为当前标题从active_path中选择一个父节点。
 active_path按根到上一标题排列。若当前标题与路径末尾同级，选择末尾的父节点；

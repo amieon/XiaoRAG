@@ -105,6 +105,10 @@ class DocumentStructureTests(unittest.TestCase):
         class FakeClassifier:
             def __init__(self):
                 self.seen_documents = []
+                self.release_memory_calls = 0
+
+            def release_memory(self):
+                self.release_memory_calls += 1
 
             def predict(self, examples, *, batch_size=8):
                 self.seen_documents.append({item.document_id for item in examples})
@@ -147,6 +151,7 @@ class DocumentStructureTests(unittest.TestCase):
 
         reflow.assert_called_once_with("unused", predictions=output)
         self.assertEqual(classifier.seen_documents, [{"doc_b"}])
+        self.assertEqual(classifier.release_memory_calls, 1)
         self.assertEqual([row["document_id"] for row in rows], ["doc_a", "doc_b"])
 
     def test_native_only_json_ir_is_loaded_for_qwen_without_duplicating_ocr_pages(self):

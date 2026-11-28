@@ -13,7 +13,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from build_docx_heading_dataset import build_docx_heading_dataset
 from chapter_tree.heading_classifier import HeadingExample
-from chapter_tree.heading_hierarchy import HeadingHierarchyResolver
+from chapter_tree.heading_hierarchy import (
+    HIERARCHY_PROMPT_TEXT_CHARS, HeadingHierarchyResolver,
+)
 from chapter_tree.zero_shot_classifier import OpenAICompatibleHeadingClassifier
 from docx import Document
 
@@ -163,6 +165,62 @@ class HeadingHierarchyTests(unittest.TestCase):
         self.assertTrue(all(set(call) == {
             "current", "active_path", "previous_text", "next_text", "recent_closed_siblings",
         } for call in calls))
+
+    def test_streaming_context_limits_only_prompt_previews_for_long_text(self):
+        long_root = "根" * HIERARCHY_PROMPT_TEXT_CHARS + "根节点全文结尾"
+        long_current = "_current" * 100 + "当前标题全文结尾"
+        long_previous = "前文" * 400 + "前文结尾"
+        long_next = "后文" * 400 + "后文结尾"
+        items = [
+            example(0, long_root), example(1, long_current),
+            example(2, "平级章节"), example(3, "后续章节"),
+        ]
+        items[1].context["previous"]["text"] = long_previous
+        items[1].context["next"]["text"] = long_next
+        calls = []
+        parents = iter(["h000", "h000", "h002"])
+
+        def transport(payload):
+            user = json.loads(payload["messages"][1]["content"])
+            calls.append(user)
+            return json_response({"parent_id": next(parents)})
+
+        resolved = HeadingHierarchyResolver(
+            client_for(transport), mode="streaming-context",
+        ).resolve(items, [prediction(item) for item in items])
+
+        preview = lambda text: text[:HIERARCHY_PROMPT_TEXT_CHARS] + "…"
+        self.assertEqual(calls[0]["active_path"][1]["text"], preview(long_root))
+        self.assertEqual(calls[0]["current"]["text"], preview(long_current))
+        self.assertEqual(calls[0]["previous_text"], preview(long_previous))
+        self.assertEqual(calls[0]["next_text"], preview(long_next))
+        self.assertEqual(calls[2]["recent_closed_siblings"], [{
+            "heading_id": "h001", "text": preview(long_current),
+        }])
+        self.assertEqual(items[0].text, long_root)
+        self.assertEqual(items[1].text, long_current)
+        self.assertEqual(resolved[-1]["hierarchy_parent_id"], items[2].block_id)
+
+    def test_global_limits_heading_previews_without_mutating_source_examples(self):
+        long_root = "R" * 900
+        long_child = "C" * 900
+        items = [example(0, long_root), example(1, long_child)]
+        calls = []
+
+        def transport(payload):
+            user = json.loads(payload["messages"][1]["content"])
+            calls.append(user)
+            return json_response({"predictions": [{"heading_id": "h001", "parent_id": "h000"}]})
+
+        resolved = HeadingHierarchyResolver(client_for(transport), mode="global").resolve(
+            items, [prediction(item) for item in items],
+        )
+        self.assertEqual([row["text"] for row in calls[0]["headings"]], [
+            long_root[:HIERARCHY_PROMPT_TEXT_CHARS] + "…",
+            long_child[:HIERARCHY_PROMPT_TEXT_CHARS] + "…",
+        ])
+        self.assertEqual([item.text for item in items], [long_root, long_child])
+        self.assertEqual(resolved[1]["hierarchy_parent_id"], items[0].block_id)
 
     def test_native_and_explicit_numbering_anchors_do_not_call_hierarchy_model(self):
         items = [example(index, text) for index, text in enumerate([

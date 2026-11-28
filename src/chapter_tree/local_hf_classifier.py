@@ -14,6 +14,9 @@ from typing import Any, Callable
 from .zero_shot_classifier import OpenAICompatibleHeadingClassifier
 
 
+LONG_GENERATION_CACHE_RELEASE_TOKENS = 1024
+
+
 def _compact_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
@@ -145,6 +148,24 @@ class LocalHFHeadingClassifier(OpenAICompatibleHeadingClassifier):
                 file=sys.stderr, flush=True,
             )
 
+    def release_memory(self) -> None:
+        """释放文档间未使用的 CUDA 缓存；保留模型、tokenizer 和已分配权重。"""
+        cuda = getattr(self.torch, "cuda", None)
+        if cuda is None or not cuda.is_available():
+            return
+        mib = 1024 * 1024
+        allocated_before = int(cuda.memory_allocated()) / mib
+        reserved_before = int(cuda.memory_reserved()) / mib
+        cuda.empty_cache()
+        allocated_after = int(cuda.memory_allocated()) / mib
+        reserved_after = int(cuda.memory_reserved()) / mib
+        print(
+            f"[local-hf] CUDA cache released: allocated_mib={allocated_after:.1f} "
+            f"(before={allocated_before:.1f}), reserved_mib={reserved_after:.1f} "
+            f"(before={reserved_before:.1f})",
+            file=sys.stderr, flush=True,
+        )
+
     def _predict_batch(self, examples):
         # 本地候选约束按单块定义；多块在程序侧拆开，不让模型自行发明块 ID。
         if len(examples) > 1:
@@ -215,12 +236,18 @@ class LocalHFHeadingClassifier(OpenAICompatibleHeadingClassifier):
             file=sys.stderr, flush=True,
         )
         content = self.tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
-        return {
+        completion_tokens = len(new_tokens)
+        max_new_tokens = generation_options["max_new_tokens"]
+        response = {
             "choices": [{
                 "message": {"content": content},
-                "finish_reason": (
-                    "length" if len(new_tokens) >= generation_options["max_new_tokens"] else "stop"
-                ),
+                "finish_reason": "length" if completion_tokens >= max_new_tokens else "stop",
             }],
-            "usage": {"completion_tokens": len(new_tokens)},
+            "usage": {"completion_tokens": completion_tokens},
         }
+        if input_length >= LONG_GENERATION_CACHE_RELEASE_TOKENS:
+            # 原生 JSON/TXT 的一份文档可能有数百个长块；不能等文档结束才清理。
+            # 先解除所有临时 GPU 张量引用，再释放 allocator 中未使用的缓存。
+            del generated, new_tokens, inputs, generation_options
+            self.release_memory()
+        return response

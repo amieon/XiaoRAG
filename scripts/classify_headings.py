@@ -125,13 +125,19 @@ def main() -> None:
                 if document_id in completed_document_ids:
                     print(f"[structure] resume skip completed document: {document_id}", flush=True)
                     continue
-                document_predictions = predict_document_structure(
-                    document_examples, classifier,
-                    batch_size=args.batch_size, hierarchy_mode=args.hierarchy_mode,
-                )
-                for prediction in document_predictions:
-                    stream.write(json.dumps(prediction, ensure_ascii=False) + "\n")
-                stream.flush()
+                try:
+                    document_predictions = predict_document_structure(
+                        document_examples, classifier,
+                        batch_size=args.batch_size, hierarchy_mode=args.hierarchy_mode,
+                    )
+                    for prediction in document_predictions:
+                        stream.write(json.dumps(prediction, ensure_ascii=False) + "\n")
+                    stream.flush()
+                finally:
+                    # 文档间只清空未使用的 CUDA 缓存，不卸载模型，也不影响检查点续跑。
+                    release_memory = getattr(classifier, "release_memory", None)
+                    if callable(release_memory):
+                        release_memory()
                 predictions.extend(document_predictions)
                 print(
                     f"[structure] checkpoint saved: document={document_id}; "
