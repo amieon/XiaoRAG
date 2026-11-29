@@ -114,7 +114,67 @@ def fuse_rrf(
     return result
 
 
-class PgvectorHybridSession:
+class PgvectorDenseSession:
+    """只查询 pgvector；嵌入模型在一个交互会话中只加载一次。"""
+
+    def __init__(
+        self, *, dsn: str, schema: str,
+        device: str = "cuda", batch_size: int = 16,
+    ) -> None:
+        if not isinstance(dsn, str) or not dsn.strip():
+            raise ValueError("PGVECTOR_DSN_required")
+        self.schema = validate_schema_name(schema)
+        self._dsn = dsn
+        with _connect(dsn) as connection:
+            self.stored_manifest = load_stored_manifest(connection, self.schema)
+        self.model_id = self.stored_manifest["embedding_model"]
+        self.embedder = SentenceTransformerEmbedder(
+            self.model_id, device=device, batch_size=batch_size,
+        )
+
+    def search(self, query: str, *, top_k: int = 10) -> list[dict[str, Any]]:
+        return query_dense_pgvector(
+            self._dsn, self.schema, query, embedder=self.embedder, top_k=top_k,
+        )
+
+
+class LocalBm25Session:
+    """只查询本地 BM25；不连接数据库，也不加载嵌入模型。"""
+
+    def __init__(self, index_dir: str | Path) -> None:
+        self.index_dir = Path(index_dir)
+        self.local_manifest = load_manifest(self.index_dir)
+        units = read_jsonl(self.index_dir / "units.jsonl")
+        self.units_by_id = {unit.get("unit_id"): unit for unit in units}
+        if len(self.units_by_id) != len(units) or None in self.units_by_id:
+            raise ValueError("hybrid_local_unit_ids_must_be_unique")
+        self.unit_count = len(units)
+        self.bm25_index = load_bm25(self.index_dir / "bm25-index.json")
+        if self.bm25_index.get("document_count") != len(units):
+            raise ValueError("hybrid_bm25_unit_count_mismatch")
+
+    def search(self, query: str, *, top_k: int = 10) -> list[dict[str, Any]]:
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query_must_be_nonempty")
+        _positive_int(top_k, "top_k")
+        sparse_hits = search_bm25(self.bm25_index, query.strip(), top_k=top_k)
+        result = []
+        for hit in sparse_hits:
+            unit = self.units_by_id.get(hit["unit_id"])
+            if unit is None:
+                raise ValueError("hybrid_bm25_hit_references_missing_unit")
+            result.append({
+                "mode": "bm25", **hit,
+                "document_id": unit["document_id"], "parent_id": unit["parent_id"],
+                "text": unit["embedding_text"], "body_text": unit["body_text"],
+                "title_path": unit["title_path"], "clause_path": unit["clause_path"],
+                "source_refs": unit["source_refs"], "page_numbers": unit["page_numbers"],
+                "security": unit["security"],
+            })
+        return result
+
+
+class PgvectorHybridSession(LocalBm25Session):
     """复用本地 BM25、units 和嵌入模型；dense 候选来自 pgvector。"""
 
     def __init__(
@@ -123,17 +183,9 @@ class PgvectorHybridSession:
     ) -> None:
         if not isinstance(dsn, str) or not dsn.strip():
             raise ValueError("PGVECTOR_DSN_required")
-        self.index_dir = Path(index_dir)
+        super().__init__(index_dir)
         self.schema = validate_schema_name(schema)
         self._dsn = dsn
-        self.local_manifest = load_manifest(self.index_dir)
-        units = read_jsonl(self.index_dir / "units.jsonl")
-        self.units_by_id = {unit.get("unit_id"): unit for unit in units}
-        if len(self.units_by_id) != len(units) or None in self.units_by_id:
-            raise ValueError("hybrid_local_unit_ids_must_be_unique")
-        self.bm25_index = load_bm25(self.index_dir / "bm25-index.json")
-        if self.bm25_index.get("document_count") != len(units):
-            raise ValueError("hybrid_bm25_unit_count_mismatch")
         with _connect(dsn) as connection:
             self.stored_manifest = load_stored_manifest(connection, self.schema)
         for key in ("embedding_model", "embedding_dimension", "unit_count"):
@@ -158,19 +210,7 @@ class PgvectorHybridSession:
             self._dsn, self.schema, query.strip(),
             embedder=self.embedder, top_k=candidate_k,
         )
-        sparse_hits = search_bm25(self.bm25_index, query.strip(), top_k=candidate_k)
-        bm25_hits = []
-        for hit in sparse_hits:
-            unit = self.units_by_id.get(hit["unit_id"])
-            if unit is None:
-                raise ValueError("hybrid_bm25_hit_references_missing_unit")
-            bm25_hits.append({
-                **hit, "document_id": unit["document_id"], "parent_id": unit["parent_id"],
-                "text": unit["embedding_text"], "body_text": unit["body_text"],
-                "title_path": unit["title_path"], "clause_path": unit["clause_path"],
-                "source_refs": unit["source_refs"], "page_numbers": unit["page_numbers"],
-                "security": unit["security"],
-            })
+        bm25_hits = super().search(query.strip(), top_k=candidate_k)
         return fuse_rrf(
             dense_hits, bm25_hits, top_k=top_k, candidate_k=candidate_k,
             rrf_k=rrf_k, dense_weight=dense_weight, bm25_weight=bm25_weight,
