@@ -1,0 +1,177 @@
+"""dense＋BM25 的 RRF 融合；保留两路原始分数和排名贡献。"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Sequence
+
+from .bm25 import load_bm25, search_bm25
+from .embedding import SentenceTransformerEmbedder
+from .index import load_manifest, read_jsonl
+from .pgvector_store import (
+    _connect,
+    load_stored_manifest,
+    query_dense_pgvector,
+    validate_schema_name,
+)
+
+
+DEFAULT_CANDIDATE_K = 50
+DEFAULT_RRF_K = 60
+
+
+def _positive_int(value: int, name: str) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name}_must_be_positive_integer")
+    return value
+
+
+def _weight(value: float, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name}_must_be_finite_nonnegative")
+    try:
+        result = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name}_must_be_finite_nonnegative") from exc
+    if not math.isfinite(result) or result < 0:
+        raise ValueError(f"{name}_must_be_finite_nonnegative")
+    return result
+
+
+def fuse_rrf(
+    dense_hits: Sequence[dict[str, Any]],
+    bm25_hits: Sequence[dict[str, Any]],
+    *, top_k: int = 10, candidate_k: int = DEFAULT_CANDIDATE_K,
+    rrf_k: int = DEFAULT_RRF_K, dense_weight: float = 1.0,
+    bm25_weight: float = 1.0,
+) -> list[dict[str, Any]]:
+    """按排名而非原始分数量纲融合；RRF 分数是排序分，不是相关概率。"""
+    _positive_int(top_k, "top_k")
+    _positive_int(candidate_k, "candidate_k")
+    if candidate_k < top_k:
+        raise ValueError("candidate_k_must_be_at_least_top_k")
+    if type(rrf_k) is not int or rrf_k < 1:
+        raise ValueError("rrf_k_must_be_positive_integer")
+    dense_weight = _weight(dense_weight, "dense_weight")
+    bm25_weight = _weight(bm25_weight, "bm25_weight")
+    if dense_weight == 0 and bm25_weight == 0:
+        raise ValueError("hybrid_requires_at_least_one_positive_weight")
+
+    merged: dict[str, dict[str, Any]] = {}
+    sources = (
+        ("dense", dense_hits, dense_weight),
+        ("bm25", bm25_hits, bm25_weight),
+    )
+    for source_name, hits, weight in sources:
+        seen = set()
+        for rank, hit in enumerate(hits[:candidate_k], 1):
+            unit_id = hit.get("unit_id")
+            if not isinstance(unit_id, str) or not unit_id:
+                raise ValueError("hybrid_hit_requires_unit_id")
+            if unit_id in seen:
+                raise ValueError(f"hybrid_duplicate_{source_name}_unit_id")
+            seen.add(unit_id)
+            row = merged.setdefault(unit_id, {
+                "unit_id": unit_id, "dense_rank": None, "bm25_rank": None,
+                "dense_score": None, "bm25_score": None,
+                "dense_contribution": 0.0, "bm25_contribution": 0.0,
+                "matched_tokens": [],
+            })
+            # 同一 unit 在两路中的文档和 parent 必须一致，防止混合不同版本。
+            for key in ("document_id", "parent_id"):
+                old, new = row.get(key), hit.get(key)
+                if old is not None and new is not None and old != new:
+                    raise ValueError("hybrid_hit_version_mismatch")
+                if new is not None:
+                    row[key] = new
+            row[f"{source_name}_rank"] = rank
+            row[f"{source_name}_score"] = float(hit.get("score", 0.0))
+            row[f"{source_name}_contribution"] = weight / (rrf_k + rank)
+            if source_name == "bm25":
+                row["matched_tokens"] = list(hit.get("matched_tokens") or [])
+            for key in (
+                "text", "body_text", "title_path", "clause_path", "source_refs",
+                "page_numbers", "security",
+            ):
+                if key in hit:
+                    row[key] = hit[key]
+
+    ranked = sorted(
+        merged.values(),
+        key=lambda row: (
+            -(row["dense_contribution"] + row["bm25_contribution"]),
+            min(row["dense_rank"] or 10**12, row["bm25_rank"] or 10**12),
+            row["unit_id"],
+        ),
+    )[:top_k]
+    result = []
+    for rank, row in enumerate(ranked, 1):
+        result.append({
+            "mode": "hybrid_rrf", **row,
+            "rrf_score": row["dense_contribution"] + row["bm25_contribution"],
+            "rank": rank,
+        })
+    return result
+
+
+class PgvectorHybridSession:
+    """复用本地 BM25、units 和嵌入模型；dense 候选来自 pgvector。"""
+
+    def __init__(
+        self, index_dir: str | Path, *, dsn: str, schema: str,
+        device: str = "cuda", batch_size: int = 16,
+    ) -> None:
+        if not isinstance(dsn, str) or not dsn.strip():
+            raise ValueError("PGVECTOR_DSN_required")
+        self.index_dir = Path(index_dir)
+        self.schema = validate_schema_name(schema)
+        self._dsn = dsn
+        self.local_manifest = load_manifest(self.index_dir)
+        units = read_jsonl(self.index_dir / "units.jsonl")
+        self.units_by_id = {unit.get("unit_id"): unit for unit in units}
+        if len(self.units_by_id) != len(units) or None in self.units_by_id:
+            raise ValueError("hybrid_local_unit_ids_must_be_unique")
+        self.bm25_index = load_bm25(self.index_dir / "bm25-index.json")
+        if self.bm25_index.get("document_count") != len(units):
+            raise ValueError("hybrid_bm25_unit_count_mismatch")
+        with _connect(dsn) as connection:
+            self.stored_manifest = load_stored_manifest(connection, self.schema)
+        for key in ("embedding_model", "embedding_dimension", "unit_count"):
+            if self.stored_manifest.get(key) != self.local_manifest.get(key):
+                raise ValueError(f"hybrid_pgvector_local_manifest_mismatch:{key}")
+        self.model_id = self.local_manifest["embedding_model"]
+        # 一个交互会话只加载一次模型；BM25 postings 和 units 也已复用。
+        self.embedder = SentenceTransformerEmbedder(
+            self.model_id, device=device, batch_size=batch_size,
+        )
+
+    def search(
+        self, query: str, *, top_k: int = 10,
+        candidate_k: int = DEFAULT_CANDIDATE_K, rrf_k: int = DEFAULT_RRF_K,
+        dense_weight: float = 1.0, bm25_weight: float = 1.0,
+    ) -> list[dict[str, Any]]:
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query_must_be_nonempty")
+        _positive_int(candidate_k, "candidate_k")
+        dense_hits = query_dense_pgvector(
+            # query_dense_pgvector 会再次校验数据库模型与当前 embedder 一致。
+            self._dsn, self.schema, query.strip(),
+            embedder=self.embedder, top_k=candidate_k,
+        )
+        sparse_hits = search_bm25(self.bm25_index, query.strip(), top_k=candidate_k)
+        bm25_hits = []
+        for hit in sparse_hits:
+            unit = self.units_by_id.get(hit["unit_id"])
+            if unit is None:
+                raise ValueError("hybrid_bm25_hit_references_missing_unit")
+            bm25_hits.append({
+                **hit, "document_id": unit["document_id"], "parent_id": unit["parent_id"],
+                "text": unit["embedding_text"], "body_text": unit["body_text"],
+                "title_path": unit["title_path"], "clause_path": unit["clause_path"],
+                "source_refs": unit["source_refs"], "page_numbers": unit["page_numbers"],
+                "security": unit["security"],
+            })
+        return fuse_rrf(
+            dense_hits, bm25_hits, top_k=top_k, candidate_k=candidate_k,
+            rrf_k=rrf_k, dense_weight=dense_weight, bm25_weight=bm25_weight,
+        )
