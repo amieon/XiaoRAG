@@ -19,7 +19,11 @@ def main() -> None:
     parser.add_argument("--source", required=True, type=Path, help="受管原始文件；其规范化绝对路径决定文档身份")
     parser.add_argument("--input", required=True, type=Path, help="单文档 retrieval export 目录")
     parser.add_argument("--store", required=True, type=Path, help="版本库目录；向量池由全部文档共享")
-    parser.add_argument("--model", required=True, help="本地嵌入模型路径或 sentence-transformers 模型 ID")
+    parser.add_argument("--model", required=True, help="本地嵌入模型路径或已缓存的 sentence-transformers 模型 ID")
+    parser.add_argument(
+        "--allow-model-download", action="store_true",
+        help="显式允许从模型站下载；默认 local_files_only=True，不联网",
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--batch-size", type=int, default=16)
     args = parser.parse_args()
@@ -30,6 +34,7 @@ def main() -> None:
     try:
         embedder = SentenceTransformerEmbedder(
             args.model, device=args.device, batch_size=args.batch_size,
+            allow_download=args.allow_model_download,
         )
         manifest = publish_version(
             args.source, args.input, args.store, embedder=embedder,

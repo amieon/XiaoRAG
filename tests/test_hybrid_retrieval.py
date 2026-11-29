@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from hybrid_retrieval.bm25 import build_bm25, load_bm25, save_bm25, search_bm25
-from hybrid_retrieval.embedding import search_dense
+from hybrid_retrieval.embedding import SentenceTransformerEmbedder, search_dense
 from hybrid_retrieval.index import build_index, load_manifest, query_index
 from hybrid_retrieval.tokenizer import tokenize
 
@@ -55,6 +56,27 @@ def units():
         unit("chapter_tree:doc1:c1", "第一章\n\n系统支持增量更新"),
         unit("chapter_tree:doc1:c2", "第二章\n\n系统支持版本管理"),
     ]
+
+
+def test_sentence_transformer_is_offline_by_default_and_download_requires_opt_in(monkeypatch):
+    calls = []
+
+    class FakeSentenceTransformer:
+        def __init__(self, model_id, **kwargs):
+            calls.append((model_id, kwargs))
+
+    monkeypatch.setitem(
+        sys.modules, "sentence_transformers",
+        SimpleNamespace(SentenceTransformer=FakeSentenceTransformer),
+    )
+    SentenceTransformerEmbedder("models/bge-small-zh-v1.5", device="cuda")
+    assert calls[-1] == (
+        "models/bge-small-zh-v1.5", {"device": "cuda", "local_files_only": True},
+    )
+    SentenceTransformerEmbedder("BAAI/bge-m3", allow_download=True)
+    assert calls[-1] == (
+        "BAAI/bge-m3", {"device": "cpu", "local_files_only": False},
+    )
 
 
 def test_tokenizer_preserves_terms_numbers_versions_and_cjk_bigrams():

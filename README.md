@@ -32,6 +32,7 @@ src/hybrid_retrieval/
   bm25.py                 # 可序列化的纯 Python Okapi BM25 索引与查询
   embedding.py            # sentence-transformers 编码与精确稠密 Top-K
   index.py                # 两路索引建库、清单校验与命中字段装配
+  hybrid.py               # dense＋BM25 的加权 RRF 融合与 pgvector 混合会话
   merge.py                # 多文档／双 producer 导出合并与全局父子关系校验
   pgvector_store.py       # 可选 pgvector dense 导入与精确余弦 Top-K
   milvus_store.py         # 可选 Milvus FLAT+COSINE collection 与 dense 查询
@@ -66,6 +67,8 @@ scripts/
   query_retrieval_index.py     # 独立执行 dense 或 BM25 Top-K 查询
   store_dense_pgvector.py      # 复用 embeddings.npy 导入 pgvector，不重新编码
   query_dense_pgvector.py      # 独立查询 pgvector dense Top-K
+  query_pgvector_top10.py      # 交互式输入字符串，复用本地模型查询 pgvector Top-10
+  query_pgvector_hybrid.py     # pgvector dense＋本地 BM25 的交互式 RRF Top-10
   store_dense_vector.py        # --backend pgvector|milvus 统一向量入库
   query_dense_vector.py        # --backend pgvector|milvus 统一 dense 查询
   publish_document_version.py  # 发布单文档线性版本并复用不变 child 的向量
@@ -382,11 +385,11 @@ python scripts/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu
 
 ## 稠密向量与 BM25 建库查询
 
-两路召回消费同一份 `retrieval-unit.v1`，但查询彼此独立，当前不做 RRF、权限过滤或 Agent 调用。先单独安装检索依赖；真实稠密检索需要 `sentence-transformers` 和可访问的嵌入模型，模型或依赖缺失会明确失败，不会用随机向量兜底：
+两路召回消费同一份 `retrieval-unit.v1`，但查询彼此独立，当前不做 RRF、权限过滤或 Agent 调用。先单独安装检索依赖；真实稠密检索需要 `sentence-transformers` 和可访问的嵌入模型，模型或依赖缺失会明确失败，不会用随机向量兜底。模型加载默认 `local_files_only=True`：本地路径和已缓存模型 ID 均可使用，不会联网检查或下载；只有建库／版本发布命令显式添加 `--allow-model-download` 才允许下载，查询始终离线。例如已有 `models/bge-small-zh-v1.5` 时直接将 `--model` 指向该目录：
 
 ```bat
 .venv\Scripts\python.exe -m pip install -r requirements-retrieval.txt
-.venv\Scripts\python.exe scripts\build_retrieval_index.py --units "var\retrieval-units-exp01\retrieval-units.jsonl" --parents "var\retrieval-units-exp01\retrieval-parents.jsonl" --model "本地嵌入模型路径或模型ID" --device cpu --batch-size 16 --output "var\retrieval-index-exp01"
+.venv\Scripts\python.exe scripts\build_retrieval_index.py --units "var\retrieval-units-exp01\retrieval-units.jsonl" --parents "var\retrieval-units-exp01\retrieval-parents.jsonl" --model "models\bge-small-zh-v1.5" --device cpu --batch-size 16 --output "var\retrieval-index-exp01"
 ```
 
 `--parents` 可省略，默认读取 units 同目录的 `retrieval-parents.jsonl`。输出目录必须为空。建库一次生成：
@@ -434,6 +437,41 @@ set PGVECTOR_DSN=postgresql://用户名:密码@主机:5432/数据库名
 ```
 
 查询使用 pgvector 的 `<=>` 余弦距离排序，返回 `score=1-distance`，当前为精确扫描，没有创建 HNSW／IVFFlat 近似索引。数据库测试使用伪连接验证 SQL 数据流、字段恢复、模型一致性和 DSN 不泄漏；真实 PostgreSQL 服务、扩展安装和端到端性能尚需在本机联调。
+
+需要在同一终端连续输入多个查询时，使用交互式入口；当前终端必须先设置 `PGVECTOR_DSN`：
+
+```bat
+.venv\Scripts\python.exe scripts\query_pgvector_top10.py --schema retrieval_exp01 --device cuda
+```
+
+程序启动时从数据库清单读取建库模型，并只加载一次本地模型。之后每次输入一个字符串即返回默认 Top-10，包含分数、child 正文、parent ID、标题路径、页码与来源；空输入忽略，`q`、`quit`、`exit` 或 EOF 退出。可用 `--top-k` 改数量。连接串只从环境变量读取，不打印到终端；查询模型默认离线，不访问 Hugging Face。
+
+### dense＋BM25：加权 RRF 混合检索
+
+`query_pgvector_hybrid.py` 同时查询 pgvector dense 和同版本本地 BM25，再使用 RRF（Reciprocal Rank Fusion）按**排名**融合，不直接相加余弦分数和 BM25 分数：
+
+```text
+RRF(unit) = dense_weight / (rrf_k + dense_rank)
+          + bm25_weight / (rrf_k + bm25_rank)
+```
+
+排名从 1 开始；某一路未召回时，该路贡献为 0。双路命中会获得两份贡献，RRF 分数只用于当次排序，不是相关概率。结果保留两路原始排名、原始分数、各自贡献和 BM25 命中词，便于审计。
+
+```bat
+.venv\Scripts\python.exe scripts\query_pgvector_hybrid.py --index "var\retrieval-index-exp01" --schema retrieval_exp01 --device cuda
+```
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `--top-k` | 10 | 融合后最终返回数量 |
+| `--candidate-k` | 50 | dense 和 BM25 各自召回的候选数，必须不小于最终 Top-K |
+| `--rrf-k` | 60 | 平滑常数；越大，相邻名次的贡献差异越平缓 |
+| `--dense-weight` | 1.0 | 语义召回的排名贡献权重 |
+| `--bm25-weight` | 1.0 | 关键词召回的排名贡献权重 |
+
+`candidate-k=50` 表示两路各取 50，不是最终一定返回 100。精确术语、编号查询可适当提高 BM25 权重；口语改写、跨措辞查询可提高 dense 权重，但应通过固定查询集调参，不凭单次结果选择。BM25 自身仍使用建库时的 `k1=1.5、b=0.75`，与 RRF 的 `rrf_k=60` 是不同参数。
+
+会话启动时校验 pgvector 与本地索引的模型、维度和单元数量，防止混入不同版本；模型、BM25 postings 和 units 均只加载一次。当前 RRF 仍不等于相关性门禁或 Reranker，也不自动执行权限过滤；全库无答案时仍可能返回近似候选，需要后续阈值校准或重排。
 
 ### 可选：Milvus 后端与统一参数
 
@@ -597,7 +635,7 @@ ZIP/TAR 使用 `archive_security.py` 中的单一公开入口 `iter_archive_docu
 
 ## 验证状态与当前边界
 
-- 当前全量回归为 188 项测试及 18 个子测试通过，新增空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双生产者统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
+- 当前全量回归为 195 项测试及 18 个子测试通过，新增 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双生产者统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
 - CDC 冒烟样例将 80 个短句切成 14 个 child；只在开头编号增加一个字符后，第一个 child 改变，后续 13 个 child 正文完全不变。对应版本发布只编码 1 个新 child，其余 13 个 `vector_ref` 完全复用。该样例验证局部稳定性与数据流，不代表所有文档都只会改变一个块。
 - 已用显式小型向量完成索引构建、BM25 独立查询及版本发布 CLI 冒烟，并用真实 Milvus Lite 文件库完成 FLAT+COSINE 建库、加载和 Top-K 查询；这些结果只验证算法和存储数据流。真实 `sentence-transformers` 模型尚未在本次环境中完成加载、检索精度或批量性能验证。
 - 已用真实 TXT 输入完成 `run_parser.py --build-knowledge-units` 端到端样例，并完成 1 轮预热、2 轮正式计时的基准冒烟验证。

@@ -18,7 +18,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--units", required=True, type=Path, help="retrieval-units.jsonl")
     parser.add_argument("--parents", type=Path, help="默认同目录 retrieval-parents.jsonl")
-    parser.add_argument("--model", required=True, help="本地嵌入模型路径或 sentence-transformers 模型 ID")
+    parser.add_argument("--model", required=True, help="本地嵌入模型路径或已缓存的 sentence-transformers 模型 ID")
+    parser.add_argument(
+        "--allow-model-download", action="store_true",
+        help="显式允许从模型站下载；默认 local_files_only=True，不联网",
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--output", required=True, type=Path, help="新的空索引目录")
@@ -33,6 +37,7 @@ def main() -> None:
         parents = read_jsonl(parent_path)
         embedder = SentenceTransformerEmbedder(
             args.model, device=args.device, batch_size=args.batch_size,
+            allow_download=args.allow_model_download,
         )
         manifest = build_index(units, parents, embedder, args.output)
     except (ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:

@@ -9,7 +9,10 @@ import numpy as np
 class SentenceTransformerEmbedder:
     """生产嵌入器；依赖或模型缺失时明确失败，不使用随机向量冒充。"""
 
-    def __init__(self, model_id: str, *, device: str = "cpu", batch_size: int = 16) -> None:
+    def __init__(
+        self, model_id: str, *, device: str = "cpu", batch_size: int = 16,
+        allow_download: bool = False,
+    ) -> None:
         if not isinstance(model_id, str) or not model_id.strip():
             raise ValueError("embedding_model_id_required")
         if batch_size < 1:
@@ -17,13 +20,16 @@ class SentenceTransformerEmbedder:
         self.model_id = model_id
         self.device = device
         self.batch_size = batch_size
+        self.allow_download = bool(allow_download)
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:
             raise RuntimeError(
                 "dense retrieval requires sentence-transformers; install requirements-retrieval.txt"
             ) from exc
-        self._model = SentenceTransformer(model_id, device=device)
+        self._model = SentenceTransformer(
+            model_id, device=device, local_files_only=not self.allow_download,
+        )
 
     def encode(self, texts: Sequence[str]) -> np.ndarray:
         if not texts:

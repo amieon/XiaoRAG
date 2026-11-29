@@ -1,4 +1,4 @@
-"""混合检索模块：统一知识单元、稠密向量与 BM25 两路独立召回。"""
+"""混合检索模块：统一知识单元、dense／BM25 召回与加权 RRF 融合。"""
 
 from .adapter import (
     PARENT_SCHEMA,

@@ -247,7 +247,9 @@ def test_publish_cli_with_explicit_test_embedding_module(tmp_path):
     (fake_modules / "sentence_transformers.py").write_text(
         "import numpy as np\n"
         "class SentenceTransformer:\n"
-        "    def __init__(self, model_id, device='cpu'): self.model_id = model_id\n"
+        "    def __init__(self, model_id, device='cpu', local_files_only=False):\n"
+        "        assert local_files_only is True\n"
+        "        self.model_id = model_id\n"
         "    def encode(self, texts, **kwargs):\n"
         "        return np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32)\n",
         encoding="utf-8",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import runpy
 import sys
 from unittest.mock import patch
 
@@ -136,3 +137,47 @@ def test_schema_identifier_and_model_mismatch_fail_closed():
     with patch("hybrid_retrieval.pgvector_store._connect", return_value=connection):
         with pytest.raises(ValueError, match="model_mismatch"):
             query_dense_pgvector("dsn", "retrieval_exp01", "增量", embedder=TinyEmbedder())
+
+
+def test_interactive_top10_loads_model_once_and_never_prints_dsn(capsys):
+    namespace = runpy.run_path(str(ROOT / "scripts" / "query_pgvector_top10.py"))
+    function_globals = namespace["interactive_search"].__globals__
+    connection = FakeConnection()
+    model_calls, query_calls = [], []
+    fake_embedder = object()
+
+    def fake_embedder_factory(model_id, **options):
+        model_calls.append((model_id, options))
+        return fake_embedder
+
+    def fake_query(dsn, schema, query, *, embedder, top_k):
+        query_calls.append((dsn, schema, query, embedder, top_k))
+        source = unit("chapter_tree:doc1:c1", "增量更新")
+        return [{
+            **source, "rank": 1, "score": 0.98, "cosine_distance": 0.02,
+            "text": source["embedding_text"],
+        }]
+
+    replacements = {
+        "_connect": lambda dsn: connection,
+        "load_stored_manifest": lambda connection, schema: {
+            "embedding_model": TinyEmbedder.model_id,
+        },
+        "SentenceTransformerEmbedder": fake_embedder_factory,
+        "query_dense_pgvector": fake_query,
+    }
+    with patch.dict(function_globals, replacements), patch(
+        "builtins.input", side_effect=["增量", "q"],
+    ):
+        namespace["interactive_search"](
+            dsn="secret-dsn", schema="retrieval_exp01", top_k=10,
+            device="cuda", batch_size=16,
+        )
+    output = capsys.readouterr().out
+    assert model_calls == [(TinyEmbedder.model_id, {"device": "cuda", "batch_size": 16})]
+    assert query_calls == [(
+        "secret-dsn", "retrieval_exp01", "增量", fake_embedder, 10,
+    )]
+    assert "Top-10" in output and "[1] score=0.980000" in output
+    assert "增量更新" in output and "已退出" in output
+    assert "secret-dsn" not in output
