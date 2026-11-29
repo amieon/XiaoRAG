@@ -13,6 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from hybrid_retrieval.embedding import attach_content_addressed_vectors
 from versioning import publish_version
 
 
@@ -36,7 +37,10 @@ def read_jsonl(path: Path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def write_export(root: Path, name: str, parent_specs, source: Path, document_id="source-doc") -> Path:
+def write_export(
+    root: Path, name: str, parent_specs, source: Path,
+    document_id="source-doc", model_id="tiny-version-vectors",
+) -> Path:
     """parent_specs: [(title_path, [child_text, ...]), ...]；原件在导出时固定。"""
     output = root / name
     output.mkdir(parents=True)
@@ -62,6 +66,9 @@ def write_export(root: Path, name: str, parent_specs, source: Path, document_id=
                 "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
                 "provenance": {"producer": "chapter_tree"},
             })
+    units, vectorization = attach_content_addressed_vectors(
+        units, RecordingEmbedder(model_id), output,
+    )
     (output / "retrieval-units.jsonl").write_text(
         "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in units), encoding="utf-8",
     )
@@ -76,6 +83,7 @@ def write_export(root: Path, name: str, parent_specs, source: Path, document_id=
             "path": snapshot_path.relative_to(output).as_posix(),
             "sha256": source_hash, "size_bytes": len(source_bytes),
         },
+        "vectorization_performed": True, **vectorization,
     }), encoding="utf-8")
     return output
 
@@ -101,13 +109,12 @@ def test_first_publish_unchanged_and_changed_revision_with_pointer_reuse(tmp_pat
     source.write_text("原始文件版本零", encoding="utf-8")
     store = tmp_path / "store"
     export0 = write_export(tmp_path, "export0", [(["第一章"], ["保持不变", "即将修改"])], source)
-    embedder = RecordingEmbedder()
     export0_before = tree_hashes(export0)
 
-    created = publish_version(export0, store, embedder=embedder)
+    created = publish_version(export0, store)
     assert tree_hashes(export0) == export0_before
     assert created["status"] == "created" and created["revision"] == 0
-    assert created["newly_encoded_text_count"] == 2
+    assert created["newly_copied_vector_count"] == 2
     assert created["reused_from_previous_count"] == 0
     assert created["snapshot_complete"] is True and created["diff_persisted"] is False
     root0 = version_dir(store, 0)
@@ -117,21 +124,18 @@ def test_first_publish_unchanged_and_changed_revision_with_pointer_reuse(tmp_pat
     assert current == {
         "document_key": created["document_key"], "revision": 0, "version_id": created["version_id"],
     }
-    calls_after_first = len(embedder.calls)
-
-    unchanged = publish_version(export0, store, embedder=embedder)
+    unchanged = publish_version(export0, store)
     assert unchanged["status"] == "unchanged" and unchanged["revision"] == 0
-    assert len(embedder.calls) == calls_after_first
     assert not (root0.parent / "r000001").exists()
 
     source.write_text("原始文件版本一", encoding="utf-8")
     export1 = write_export(tmp_path, "export1", [(["第一章"], ["保持不变", "已经修改", "新增正文"])], source)
     export1_before = tree_hashes(export1)
-    changed = publish_version(export1, store, embedder=embedder)
+    changed = publish_version(export1, store)
     assert tree_hashes(export1) == export1_before
     assert changed["revision"] == 1 and changed["previous_version_id"] == created["version_id"]
     assert changed["reused_from_previous_count"] == 1
-    assert changed["newly_encoded_text_count"] == 2
+    assert changed["newly_copied_vector_count"] == 2
     root1 = version_dir(store, 1)
     new = by_text(read_jsonl(root1 / "retrieval-units.jsonl"))
     assert new["保持不变"]["vector_ref"] == old["保持不变"]["vector_ref"]
@@ -152,7 +156,7 @@ def test_publish_uses_fixed_snapshot_after_external_source_changes(tmp_path):
     before = tree_hashes(export)
     source.write_text("导出后的另一份内容", encoding="utf-8")
 
-    result = publish_version(export, tmp_path / "store", embedder=RecordingEmbedder())
+    result = publish_version(export, tmp_path / "store")
 
     assert result["source_path"] == str(source.resolve())
     assert (version_dir(tmp_path / "store", 0) / "source/original.txt").read_text(encoding="utf-8") == "构建时原件"
@@ -165,14 +169,14 @@ def test_missing_or_tampered_fixed_original_fails_without_version(tmp_path):
     missing = write_export(tmp_path, "missing-source", [(["章节"], ["正文"])], source)
     (missing / "source/original.txt").unlink()
     with pytest.raises(ValueError, match="source_snapshot_file_missing"):
-        publish_version(missing, tmp_path / "missing-store", embedder=RecordingEmbedder())
+        publish_version(missing, tmp_path / "missing-store")
     assert not list((tmp_path / "missing-store").glob("documents/doc_*/current.json"))
 
     tampered = write_export(tmp_path, "tampered-source", [(["章节"], ["正文"])], source)
     (tampered / "source/original.txt").write_text("被替换", encoding="utf-8")
     before = tree_hashes(tampered)
     with pytest.raises(ValueError, match="source_snapshot_content_mismatch"):
-        publish_version(tampered, tmp_path / "tampered-store", embedder=RecordingEmbedder())
+        publish_version(tampered, tmp_path / "tampered-store")
     assert tree_hashes(tampered) == before
     assert not list((tmp_path / "tampered-store").glob("documents/doc_*/current.json"))
 
@@ -182,7 +186,7 @@ def test_store_cannot_be_nested_inside_readonly_input(tmp_path):
     source.write_text("固定原件", encoding="utf-8")
     export = write_export(tmp_path, "nested-export", [(["章节"], ["正文"])], source)
     with pytest.raises(ValueError, match="store_must_be_outside_readonly_input"):
-        publish_version(export, export / "store", embedder=RecordingEmbedder())
+        publish_version(export, export / "store")
     assert not (export / "store").exists()
 
 
@@ -191,13 +195,12 @@ def test_same_text_reuses_vector_after_parent_move(tmp_path):
     source.write_text("v0", encoding="utf-8")
     store = tmp_path / "store"
     export0 = write_export(tmp_path, "move0", [(["旧章节"], ["相同正文"]), (["其他"], ["旧值"])], source)
-    embedder = RecordingEmbedder()
-    publish_version(export0, store, embedder=embedder)
+    publish_version(export0, store)
     old = by_text(read_jsonl(version_dir(store, 0) / "retrieval-units.jsonl"))
 
     source.write_text("v1", encoding="utf-8")
     export1 = write_export(tmp_path, "move1", [(["旧章节"], ["新值"]), (["新章节"], ["相同正文"])], source)
-    result = publish_version(export1, store, embedder=embedder)
+    result = publish_version(export1, store)
     new = by_text(read_jsonl(version_dir(store, 1) / "retrieval-units.jsonl"))
     assert result["reused_from_previous_count"] == 1
     assert new["相同正文"]["vector_ref"] == old["相同正文"]["vector_ref"]
@@ -209,18 +212,16 @@ def test_same_text_with_different_model_does_not_reuse(tmp_path):
     source = tmp_path / "model.txt"
     source.write_text("v0", encoding="utf-8")
     store = tmp_path / "store"
-    export = write_export(tmp_path, "model0", [(["章节"], ["正文不变"])], source)
-    publish_version(export, store, embedder=RecordingEmbedder("model-a"))
+    export = write_export(tmp_path, "model0", [(["章节"], ["正文不变"])], source, model_id="model-a")
+    publish_version(export, store)
     old = read_jsonl(version_dir(store, 0) / "retrieval-units.jsonl")[0]
     source.write_text("v1", encoding="utf-8")
-    changed_export = write_export(tmp_path, "model1", [(["章节"], ["正文不变"])], source)
-    changed_embedder = RecordingEmbedder("model-b")
-    result = publish_version(changed_export, store, embedder=changed_embedder)
+    changed_export = write_export(tmp_path, "model1", [(["章节"], ["正文不变"])], source, model_id="model-b")
+    result = publish_version(changed_export, store)
     new = read_jsonl(version_dir(store, 1) / "retrieval-units.jsonl")[0]
-    assert result["reused_from_previous_count"] == 0 and result["newly_encoded_text_count"] == 1
+    assert result["reused_from_previous_count"] == 0 and result["newly_copied_vector_count"] == 1
     assert new["vector_ref"]["vector_id"] != old["vector_ref"]["vector_id"]
     assert new["vector_ref"]["embedding_model"] == "model-b"
-    assert len(changed_embedder.calls) == 1
 
 
 def test_duplicate_text_multiple_parents_and_empty_title_path(tmp_path):
@@ -229,8 +230,8 @@ def test_duplicate_text_multiple_parents_and_empty_title_path(tmp_path):
     export = write_export(tmp_path, "duplicates", [
         ([], ["相同正文", "相同正文"]), (["重复标题"], ["尾"]), (["重复标题"], ["相同正文"]),
     ], source)
-    result = publish_version(export, tmp_path / "store", embedder=RecordingEmbedder())
-    assert result["newly_encoded_text_count"] == 2
+    result = publish_version(export, tmp_path / "store")
+    assert result["newly_copied_vector_count"] == 2
     units = read_jsonl(version_dir(tmp_path / "store", 0) / "retrieval-units.jsonl")
     parents = read_jsonl(version_dir(tmp_path / "store", 0) / "retrieval-parents.jsonl")
     assert len({unit["vector_ref"]["vector_id"] for unit in units}) == 2
@@ -248,12 +249,10 @@ def test_global_vector_pool_reuses_across_documents(tmp_path):
     source1.write_text("b", encoding="utf-8")
     export0 = write_export(tmp_path, "global0", [(["章节"], ["共同", "甲"])], source0)
     export1 = write_export(tmp_path, "global1", [(["章节"], ["共同", "乙"])], source1)
-    publish_version(export0, store, embedder=RecordingEmbedder())
-    second = RecordingEmbedder()
-    result = publish_version(export1, store, embedder=second)
+    publish_version(export0, store)
+    result = publish_version(export1, store)
     assert result["reused_from_global_count"] == 1
-    assert result["newly_encoded_text_count"] == 1
-    assert second.calls == [["乙"]]
+    assert result["newly_copied_vector_count"] == 1
     assert len(list((store / "vectors").glob("*.npy"))) == 3
 
 
@@ -266,7 +265,7 @@ def test_dangling_parent_and_hash_mismatch_fail_before_version_commit(tmp_path):
     unit["parent_id"] = "missing"
     unit_path.write_text(json.dumps(unit), encoding="utf-8")
     with pytest.raises(ValueError, match="dangling_parent"):
-        publish_version(export, tmp_path / "store", embedder=RecordingEmbedder())
+        publish_version(export, tmp_path / "store")
     assert not (tmp_path / "store" / "documents").exists() or not list((tmp_path / "store" / "documents").glob("doc_*/current.json"))
 
     export2 = write_export(tmp_path, "bad-hash", [(["章节"], ["正文"])], source)
@@ -274,57 +273,71 @@ def test_dangling_parent_and_hash_mismatch_fail_before_version_commit(tmp_path):
     unit = json.loads(unit_path.read_text(encoding="utf-8"))
     unit["content_hash"] = "0" * 64
     unit_path.write_text(json.dumps(unit), encoding="utf-8")
-    embedder = RecordingEmbedder()
     with pytest.raises(ValueError, match="content_hash_mismatch"):
-        publish_version(export2, tmp_path / "store2", embedder=embedder)
-    assert embedder.calls == []
+        publish_version(export2, tmp_path / "store2")
     assert not list((tmp_path / "store2" / "vectors").glob("*.npy"))
 
 
-@pytest.mark.parametrize("matrix", [
-    np.asarray([1.0, 2.0], dtype=np.float32),
-    np.asarray([[1.0, np.nan]], dtype=np.float32),
-    np.empty((0, 2), dtype=np.float32),
+@pytest.mark.parametrize(("matrix", "error"), [
+    (np.asarray([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32), "input_vector_shape_mismatch"),
+    (np.asarray([1.0, 2.0], dtype=np.float32), "input_vector_shape_mismatch"),
+    (np.asarray([1.0, 2.0, np.nan, 4.0], dtype=np.float32), "input_vector_values_invalid"),
+    (np.asarray([1.0, 2.0, 3.0, 4.0], dtype=np.float64), "input_vector_values_invalid"),
 ])
-def test_invalid_embedding_matrix_fails_without_version(tmp_path, matrix):
-    class BadEmbedder(RecordingEmbedder):
-        def encode(self, texts):
-            return matrix
-
+def test_invalid_precomputed_vector_fails_without_version(tmp_path, matrix, error):
     source = tmp_path / "matrix.txt"
     source.write_text("bad", encoding="utf-8")
     export = write_export(tmp_path, "matrix", [(["章节"], ["正文"])], source)
+    unit = read_jsonl(export / "retrieval-units.jsonl")[0]
+    np.save(export / unit["vector_ref"]["path"], matrix)
     store = tmp_path / "store"
-    with pytest.raises(ValueError, match="invalid_embedding_matrix"):
-        publish_version(export, store, embedder=BadEmbedder())
+    with pytest.raises(ValueError, match=error):
+        publish_version(export, store)
     assert not list(store.glob("documents/doc_*/current.json"))
     assert not list(store.glob("documents/doc_*/versions/r*"))
 
 
-def test_publish_cli_with_explicit_test_embedding_module(tmp_path):
+def test_missing_mismatched_and_unvectorized_input_fail_before_commit(tmp_path):
+    source = tmp_path / "invalid-input.txt"
+    source.write_text("bad", encoding="utf-8")
+
+    missing = write_export(tmp_path, "missing-vector", [(["章节"], ["正文"])], source)
+    unit = read_jsonl(missing / "retrieval-units.jsonl")[0]
+    (missing / unit["vector_ref"]["path"]).unlink()
+    with pytest.raises(ValueError, match="versioning_input_vector_file_missing"):
+        publish_version(missing, tmp_path / "missing-store")
+
+    mismatch = write_export(tmp_path, "mismatch-vector", [(["章节"], ["正文"])], source)
+    path = mismatch / "retrieval-units.jsonl"
+    unit = json.loads(path.read_text(encoding="utf-8"))
+    unit["vector_ref"]["vector_id"] = "vec_" + "0" * 64
+    path.write_text(json.dumps(unit), encoding="utf-8")
+    with pytest.raises(ValueError, match="versioning_unit_vector_ref_mismatch"):
+        publish_version(mismatch, tmp_path / "mismatch-store")
+
+    plain = write_export(tmp_path, "plain-export", [(["章节"], ["正文"])], source)
+    manifest_path = plain / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["vectorization_performed"] = False
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="versioning_requires_precomputed_vectors_from_export"):
+        publish_version(plain, tmp_path / "plain-store")
+
+
+def test_publish_cli_needs_only_input_and_store(tmp_path):
     source = tmp_path / "cli.txt"
     source.write_text("CLI 原文", encoding="utf-8")
-    export = write_export(tmp_path, "cli-export", [(["章节"], ["CLI 正文"])], source)
-    fake_modules = tmp_path / "fake-modules"
-    fake_modules.mkdir()
-    (fake_modules / "sentence_transformers.py").write_text(
-        "import numpy as np\n"
-        "class SentenceTransformer:\n"
-        "    def __init__(self, model_id, device='cpu', local_files_only=False):\n"
-        "        assert local_files_only is True\n"
-        "        self.model_id = model_id\n"
-        "    def encode(self, texts, **kwargs):\n"
-        "        return np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32)\n",
-        encoding="utf-8",
+    export = write_export(
+        tmp_path, "cli-export", [(["章节"], ["CLI 正文"])], source,
+        model_id="upstream-precomputed-model",
     )
     environment = os.environ.copy()
-    environment["PYTHONPATH"] = str(fake_modules) + os.pathsep + str(ROOT / "src")
+    environment["PYTHONPATH"] = str(ROOT / "src")
     completed = subprocess.run([
         sys.executable, str(ROOT / "scripts" / "publish_document_version.py"),
         "--input", str(export), "--store", str(tmp_path / "store"),
-        "--model", "cli-explicit-test-model", "--device", "cpu", "--batch-size", "2",
     ], cwd=ROOT, env=environment, text=True, capture_output=True, check=True)
     result = json.loads(completed.stdout)
     assert result["status"] == "created" and result["revision"] == 0
-    assert result["newly_encoded_text_count"] == 1
-    assert result["embedding_model"] == "cli-explicit-test-model"
+    assert result["newly_copied_vector_count"] == 1
+    assert result["embedding_model"] == "upstream-precomputed-model"

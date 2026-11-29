@@ -5,15 +5,28 @@ from pathlib import Path
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from hybrid_retrieval.embedding import attach_content_addressed_vectors, text_content_hash
 from hybrid_retrieval.merge import merge_retrieval_exports
 
 
-def write_export(root: Path, name: str, document_id: str, producer: str) -> Path:
+class TinyMergeEmbedder:
+    def __init__(self, model_id="merge-test-model"):
+        self.model_id = model_id
+
+    def encode(self, texts):
+        return np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32)
+
+
+def write_export(
+    root: Path, name: str, document_id: str, producer: str, *,
+    embedder=None, embedding_text=None,
+) -> Path:
     output = root / name
     output.mkdir(parents=True)
     prefix = f"{producer}:{document_id}"
@@ -22,18 +35,25 @@ def write_export(root: Path, name: str, document_id: str, producer: str) -> Path
         "document_id": document_id, "text": "完整章节", "body_text": "完整章节",
         "provenance": {"producer": producer},
     }
+    embedding_text = embedding_text or document_id + " 正文"
     unit = {
         "schema_version": "retrieval-unit.v1", "unit_id": prefix + ":c1",
         "document_id": document_id, "parent_id": parent["parent_id"],
-        "embedding_text": document_id + " 正文", "body_text": "正文",
+        "embedding_text": embedding_text, "body_text": "正文",
+        "content_hash": text_content_hash(embedding_text),
         "provenance": {"producer": producer},
     }
+    vectorization = {}
+    if embedder is not None:
+        units, vectorization = attach_content_addressed_vectors([unit], embedder, output)
+        unit = units[0]
     (output / "retrieval-units.jsonl").write_text(json.dumps(unit, ensure_ascii=False) + "\n", encoding="utf-8")
     (output / "retrieval-parents.jsonl").write_text(json.dumps(parent, ensure_ascii=False) + "\n", encoding="utf-8")
     (output / "manifest.json").write_text(json.dumps({
         "schema_version": "retrieval-preparation.v1", "document_id": document_id,
         "producer": producer, "source_chunks_sha256": "abc",
         "unit_count": 1, "parent_count": 1,
+        "vectorization_performed": embedder is not None, **vectorization,
     }), encoding="utf-8")
     return output
 
@@ -106,3 +126,50 @@ def test_merge_cli_then_existing_build_input_contract(tmp_path):
     assert (output / "retrieval-parents.jsonl").is_file()
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["merge_complete"] is True and len(manifest["inputs"]) == 2
+
+
+def test_vectorized_merge_deduplicates_identical_vectors_and_preserves_refs(tmp_path):
+    first = write_export(
+        tmp_path, "one", "doc1", "chapter_tree",
+        embedder=TinyMergeEmbedder(), embedding_text="共同正文",
+    )
+    second = write_export(
+        tmp_path, "two", "doc2", "chapter_tree",
+        embedder=TinyMergeEmbedder(), embedding_text="共同正文",
+    )
+    output = tmp_path / "merged-vectors"
+    manifest = merge_retrieval_exports([first, second], output)
+    units = read_jsonl(output / "retrieval-units.jsonl")
+    assert manifest["vectorization_performed"] is True
+    assert manifest["embedding_model"] == "merge-test-model"
+    assert manifest["embedding_dimension"] == 2
+    assert manifest["unique_vector_count"] == 1
+    assert units[0]["vector_ref"] == units[1]["vector_ref"]
+    assert len(list((output / "vectors").glob("*.npy"))) == 1
+    assert np.load(output / units[0]["vector_ref"]["path"], allow_pickle=False).shape == (2,)
+
+
+def test_vectorized_merge_rejects_conflicts_and_mixed_contracts(tmp_path):
+    first = write_export(
+        tmp_path, "one", "doc1", "chapter_tree",
+        embedder=TinyMergeEmbedder(), embedding_text="共同正文",
+    )
+    conflict = write_export(
+        tmp_path, "two", "doc2", "chapter_tree",
+        embedder=TinyMergeEmbedder(), embedding_text="共同正文",
+    )
+    ref = read_jsonl(conflict / "retrieval-units.jsonl")[0]["vector_ref"]
+    np.save(conflict / ref["path"], np.asarray([9.0, 9.0], dtype=np.float32))
+    with pytest.raises(ValueError, match="merge_conflicting_vector_content"):
+        merge_retrieval_exports([first, conflict], tmp_path / "conflict-output")
+
+    other_model = write_export(
+        tmp_path, "three", "doc3", "chapter_tree",
+        embedder=TinyMergeEmbedder("another-model"), embedding_text="另一正文",
+    )
+    with pytest.raises(ValueError, match="merge_mixed_embedding_model_or_dimension"):
+        merge_retrieval_exports([first, other_model], tmp_path / "model-output")
+
+    plain = write_export(tmp_path, "four", "doc4", "chapter_tree")
+    with pytest.raises(ValueError, match="merge_mixed_vectorization_state"):
+        merge_retrieval_exports([first, plain], tmp_path / "mixed-output")

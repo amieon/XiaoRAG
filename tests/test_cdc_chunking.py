@@ -15,6 +15,7 @@ from doc_chunking.cdc import split_cdc
 from doc_chunking.engine import chunk_document, load_config, write_source_snapshot
 from doc_chunking.validation import validate_result
 from hybrid_retrieval.adapter import adapt_structural_chunks
+from hybrid_retrieval.embedding import attach_content_addressed_vectors
 from versioning import publish_version
 from test_chapter_chunking import ir_with_texts
 
@@ -97,7 +98,7 @@ class TinyEmbedder:
         return np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32)
 
 
-def write_export(root: Path, name: str, result, source: Path) -> Path:
+def write_export(root: Path, name: str, result, source: Path, embedder) -> Path:
     output = root / name
     output.mkdir()
     source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -109,8 +110,11 @@ def write_export(root: Path, name: str, result, source: Path) -> Path:
         chunks, producer="chapter_tree",
         security={"classification": "internal", "allowed_principals": ["group:dev"]},
     )
+    units, vectorization = attach_content_addressed_vectors(
+        adapted["retrieval_units"], embedder, output,
+    )
     for filename, records in (
-        ("retrieval-units.jsonl", adapted["retrieval_units"]),
+        ("retrieval-units.jsonl", units),
         ("retrieval-parents.jsonl", adapted["parents"]),
     ):
         (output / filename).write_text(
@@ -127,6 +131,7 @@ def write_export(root: Path, name: str, result, source: Path) -> Path:
             "".join(json.dumps(chunk, sort_keys=True) for chunk in chunks).encode("utf-8")
         ).hexdigest(),
         "chunking": chunks[0]["metadata"]["chunking"],
+        "vectorization_performed": True, **vectorization,
     }), encoding="utf-8")
     return output
 
@@ -148,17 +153,19 @@ def test_version_publishing_reuses_cdc_suffix_vectors_and_records_algorithm(tmp_
     store = tmp_path / "store"
     embedder = TinyEmbedder()
     source.write_text("版本零", encoding="utf-8")
-    export0 = write_export(tmp_path, "export0", old, source)
-    publish_version(export0, store, embedder=embedder)
+    export0 = write_export(tmp_path, "export0", old, source, embedder)
+    publish_version(export0, store)
     old_units, _ = read_version_units(store, 0)
     source.write_text("版本一", encoding="utf-8")
-    export1 = write_export(tmp_path, "export1", new, source)
-    result = publish_version(export1, store, embedder=embedder)
+    export1 = write_export(tmp_path, "export1", new, source, embedder)
+    result = publish_version(export1, store)
     new_units, manifest = read_version_units(store, 1)
     old_by_text = {unit["body_text"]: unit for unit in old_units}
     assert result["reused_from_previous_count"] == len(old_units) - 1
-    assert result["newly_encoded_text_count"] == 1
-    assert len(embedder.calls) == 2 and len(embedder.calls[1]) == 1
+    assert result["newly_copied_vector_count"] == 1
+    assert len(embedder.calls) == 2
+    assert len(embedder.calls[0]) == len(old_units)
+    assert len(embedder.calls[1]) == len(new_units)
     for unit in new_units[1:]:
         assert unit["vector_ref"] == old_by_text[unit["body_text"]]["vector_ref"]
     assert manifest["chunking"]["algorithm"] == "cdc-natural-text-v1"

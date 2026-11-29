@@ -1,9 +1,29 @@
 """稠密向量编码与精确 Top-K；真实模型通过可选 sentence-transformers 加载。"""
 from __future__ import annotations
 
+import hashlib
+import os
+from pathlib import Path
 from typing import Sequence
+from uuid import uuid4
 
 import numpy as np
+
+
+VECTOR_STORE_VERSION = "local-content-addressed-npy-v1"
+
+
+def text_content_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def content_addressed_vector_ref(model_id: str, content_hash: str) -> dict[str, str]:
+    vector_id = "vec_" + hashlib.sha256((model_id + "\0" + content_hash).encode("utf-8")).hexdigest()
+    return {
+        "backend": "local_npy", "store_version": VECTOR_STORE_VERSION,
+        "embedding_model": model_id, "vector_id": vector_id,
+        "path": f"vectors/{vector_id}.npy",
+    }
 
 
 class SentenceTransformerEmbedder:
@@ -48,6 +68,58 @@ def _validated_vectors(vectors) -> np.ndarray:
     if not np.isfinite(result).all():
         raise ValueError("embedding_vectors_contain_nonfinite_values")
     return result
+
+
+def attach_content_addressed_vectors(
+    units: Sequence[dict], embedder, output: str | Path,
+) -> tuple[list[dict], dict]:
+    """在构建期为去重正文生成向量；发布期只消费这些文件，不再运行模型。"""
+    model_id = getattr(embedder, "model_id", None)
+    if not isinstance(model_id, str) or not model_id:
+        raise ValueError("embedder_model_id_required")
+    output = Path(output)
+    unique = {}
+    hashes = []
+    for unit in units:
+        text = unit.get("embedding_text")
+        if not isinstance(text, str) or not text:
+            raise ValueError("embedding_text_required")
+        content_hash = text_content_hash(text)
+        if unit.get("content_hash") != content_hash:
+            raise ValueError("embedding_unit_content_hash_mismatch")
+        previous = unique.setdefault(content_hash, text)
+        if previous != text:
+            raise ValueError("embedding_content_hash_collision")
+        hashes.append(content_hash)
+    texts = list(unique.values())
+    vectors = _validated_vectors(embedder.encode(texts))
+    if vectors.shape[0] != len(texts):
+        raise ValueError("embedding_count_mismatch")
+
+    refs = {}
+    for content_hash, vector in zip(unique, vectors):
+        ref = content_addressed_vector_ref(model_id, content_hash)
+        target = output / ref["path"]
+        if target.exists():
+            raise ValueError("vector_output_already_exists")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f".{target.stem}-{uuid4().hex}.tmp")
+        try:
+            with temporary.open("wb") as stream:
+                np.save(stream, np.asarray(vector, dtype=np.float32), allow_pickle=False)
+            os.replace(temporary, target)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+        refs[content_hash] = ref
+    result = [{**unit, "vector_ref": refs[content_hash]} for unit, content_hash in zip(units, hashes)]
+    return result, {
+        "embedding_model": model_id,
+        "embedding_dimension": int(vectors.shape[1]),
+        "vector_dtype": "float32",
+        "vector_store": VECTOR_STORE_VERSION,
+        "encoded_unique_text_count": len(texts),
+    }
 
 
 def search_dense(

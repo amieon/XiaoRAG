@@ -3,10 +3,12 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -231,3 +233,69 @@ def test_export_cli_batch_uses_only_passed_nonempty_documents_and_merges(tmp_pat
         "no_nonempty_retrieval_units",
     }
     assert not (output / "documents" / "全空正文").exists()
+
+
+def test_export_cli_precomputes_content_addressed_vectors_offline_and_deduplicates(tmp_path):
+    records = chunks()
+    duplicate = deepcopy(records[1])
+    duplicate["chunk_id"] = "doc1:p00001:c0002"
+    records[0]["child_ids"].append(duplicate["chunk_id"])
+    records.append(duplicate)
+    source = tmp_path / "chunks.jsonl"
+    source.write_text("".join(
+        json.dumps(item, ensure_ascii=False) + "\n" for item in records
+    ), encoding="utf-8")
+    original = tmp_path / "向量原件.txt"
+    attach_original(source, "doc1", original, "包含预计算向量的完整原件")
+    policy = tmp_path / "security.json"
+    policy.write_text(json.dumps(SECURITY, ensure_ascii=False), encoding="utf-8")
+
+    fake_modules = tmp_path / "fake-modules"
+    fake_modules.mkdir()
+    model_log = tmp_path / "fake-model-calls.jsonl"
+    (fake_modules / "sentence_transformers.py").write_text(
+        "import json, os\n"
+        "import numpy as np\n"
+        "class SentenceTransformer:\n"
+        "    def __init__(self, model_id, device='cpu', local_files_only=False):\n"
+        "        assert local_files_only is True\n"
+        "        self.model_id = model_id\n"
+        "        with open(os.environ['FAKE_MODEL_LOG'], 'a', encoding='utf-8') as f:\n"
+        "            f.write(json.dumps({'event': 'init', 'model': model_id}) + '\\n')\n"
+        "    def encode(self, texts, **kwargs):\n"
+        "        with open(os.environ['FAKE_MODEL_LOG'], 'a', encoding='utf-8') as f:\n"
+        "            f.write(json.dumps({'event': 'encode', 'texts': list(texts)}) + '\\n')\n"
+        "        return np.asarray([[float(len(text)), 1.0, 0.0, -1.0] for text in texts], dtype=np.float32)\n",
+        encoding="utf-8",
+    )
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(fake_modules) + os.pathsep + str(ROOT / "src")
+    environment["FAKE_MODEL_LOG"] = str(model_log)
+    output = tmp_path / "vectorized"
+    completed = subprocess.run([
+        sys.executable, str(ROOT / "scripts" / "export_retrieval_units.py"),
+        "--input", str(source), "--security", str(policy),
+        "--producer", "chapter_tree", "--output", str(output),
+        "--model", "offline-export-test-model", "--device", "cpu", "--batch-size", "8",
+    ], cwd=ROOT, env=environment, text=True, capture_output=True, check=True)
+    assert json.loads(completed.stdout)["status"] == "passed"
+
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["vectorization_performed"] is True
+    assert manifest["embedding_model"] == "offline-export-test-model"
+    assert manifest["embedding_dimension"] == 4
+    assert manifest["encoded_unique_text_count"] == 1
+    units = [json.loads(line) for line in (
+        output / "retrieval-units.jsonl"
+    ).read_text(encoding="utf-8").splitlines()]
+    assert len(units) == 2
+    assert units[0]["vector_ref"] == units[1]["vector_ref"]
+    ref = units[0]["vector_ref"]
+    assert ref["embedding_model"] == "offline-export-test-model"
+    assert ref["backend"] == "local_npy"
+    vector = np.load(output / ref["path"], allow_pickle=False)
+    assert vector.shape == (4,) and vector.dtype == np.float32
+    assert np.isfinite(vector).all()
+    calls = [json.loads(line) for line in model_log.read_text(encoding="utf-8").splitlines()]
+    assert [call["event"] for call in calls] == ["init", "encode"]
+    assert len(calls[1]["texts"]) == 1

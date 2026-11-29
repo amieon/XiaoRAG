@@ -1,8 +1,10 @@
 """把多个单文档检索单元导出合并为一份可建库语料，不改写记录。"""
 from __future__ import annotations
 
+import filecmp
 import json
 from pathlib import Path
+import shutil
 from typing import Any, Sequence
 
 from .adapter import PRODUCERS
@@ -46,6 +48,10 @@ def merge_retrieval_exports(
     parents: list[dict[str, Any]] = []
     input_summaries = []
     document_producers = set()
+    vector_sources = {}
+    vectorization_states = []
+    embedding_models = set()
+    embedding_dimensions = set()
     for directory in directories:
         manifest_path = directory / "manifest.json"
         units_path = directory / "retrieval-units.jsonl"
@@ -83,6 +89,36 @@ def merge_retrieval_exports(
             if record.get("document_id") != document_id or (record.get("provenance") or {}).get("producer") != producer:
                 raise ValueError("merge_parent_document_or_producer_mismatch")
             _required_string(record, "parent_id", "merge_parent_id_required")
+
+        has_vectors = manifest.get("vectorization_performed") is True
+        if has_vectors != all(isinstance(record.get("vector_ref"), dict) for record in current_units):
+            raise ValueError("merge_vectorization_manifest_or_refs_mismatch")
+        vectorization_states.append(has_vectors)
+        if has_vectors:
+            model = _required_string(manifest, "embedding_model", "merge_embedding_model_required")
+            dimension = manifest.get("embedding_dimension")
+            if type(dimension) is not int or dimension < 1:
+                raise ValueError("merge_embedding_dimension_invalid")
+            embedding_models.add(model)
+            embedding_dimensions.add(dimension)
+            for record in current_units:
+                ref = record["vector_ref"]
+                vector_id = _required_string(ref, "vector_id", "merge_vector_id_required")
+                relative = _required_string(ref, "path", "merge_vector_path_required")
+                candidate = Path(relative)
+                if candidate.is_absolute() or ".." in candidate.parts:
+                    raise ValueError("merge_vector_path_escapes_input")
+                source = (directory / candidate).resolve()
+                try:
+                    source.relative_to(directory)
+                except ValueError as exc:
+                    raise ValueError("merge_vector_path_escapes_input") from exc
+                if not source.is_file():
+                    raise ValueError("merge_vector_file_missing")
+                previous = vector_sources.get(vector_id)
+                if previous is not None and not filecmp.cmp(previous[1], source, shallow=False):
+                    raise ValueError("merge_conflicting_vector_content")
+                vector_sources[vector_id] = (ref, source)
         units.extend(current_units)
         parents.extend(current_parents)
         input_summaries.append({
@@ -90,6 +126,11 @@ def merge_retrieval_exports(
             "source_chunks_sha256": manifest.get("source_chunks_sha256"),
             "unit_count": len(current_units), "parent_count": len(current_parents),
         })
+
+    if any(vectorization_states) and not all(vectorization_states):
+        raise ValueError("merge_mixed_vectorization_state")
+    if len(embedding_models) > 1 or len(embedding_dimensions) > 1:
+        raise ValueError("merge_mixed_embedding_model_or_dimension")
 
     # unit 与 parent 共用命中装配命名空间，跨类型 ID 冲突也拒绝。
     seen: dict[str, str] = {}
@@ -122,10 +163,21 @@ def merge_retrieval_exports(
         "producer_document_count": len(input_summaries), "producer_counts": producer_counts,
         "unit_count": len(units), "parent_count": len(parents),
         "records_rewritten": False, "embedding_field": "embedding_text",
+        "vectorization_performed": bool(vectorization_states and vectorization_states[0]),
         "inputs": input_summaries,
     }
+    if manifest["vectorization_performed"]:
+        manifest.update({
+            "embedding_model": next(iter(embedding_models)),
+            "embedding_dimension": next(iter(embedding_dimensions)),
+            "unique_vector_count": len(vector_sources),
+        })
     # 所有输入与全局关系校验完成后才写出，避免留下看似可用的半成品。
     output.mkdir(parents=True, exist_ok=True)
+    for ref, source in vector_sources.values():
+        target = output / ref["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
     _write_jsonl(output / "retrieval-units.jsonl", units)
     _write_jsonl(output / "retrieval-parents.jsonl", parents)
     _write_json(output / "manifest.json", manifest)

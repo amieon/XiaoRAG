@@ -355,18 +355,20 @@ python scripts/build_chunks_batch.py --input var/full-exp01 --predictions var/fu
 执行导出：
 
 ```bat
-.venv\Scripts\python.exe scripts\export_retrieval_units.py --input "var\chunks-exp01\chunks.jsonl" --security "security.json" --producer chapter_tree --output "var\retrieval-units-exp01"
+.venv\Scripts\python.exe scripts\export_retrieval_units.py --input "var\chunks-exp01\chunks.jsonl" --security "security.json" --producer chapter_tree --output "var\retrieval-units-exp01" --model "models\bge-small-zh-v1.5" --device cpu --batch-size 16
 ```
 
-学长输出使用同一命令，仅把 `--producer` 改为 `senior_strategy`。输出 `retrieval-units.jsonl`、`retrieval-parents.jsonl`、`manifest.json` 和 `source/original.<扩展名>`；清单除完整 `chunking` 配置外，还包含 `source_path`、`source_sha256` 和 `source_snapshot`。导出器从切块目录复制固定原件并再次校验哈希，不读取一份另行指定的当前源文件。M2 只对 child 的 `embedding_text` 向量化，命中后按命名空间内的 `parent_id` 取父块。适配器先按原始 chunks 校验父子成员、重复 ID 和来源定位，再过滤空白 child：其 ID 写入 `self_check.excluded_empty_child_ids`，只剩空白 child 的 parent 同步排除并记录，不产生悬空 parent 或伪造正文；原始 `chunks.jsonl` 不变。权限／密级缺失时失败关闭，不默认公开。
+学长输出使用同一命令，仅把 `--producer` 改为 `senior_strategy`。提供 `--model` 时，导出器在构建期对去重后的 child `embedding_text` 编码，输出 `retrieval-units.jsonl`、`retrieval-parents.jsonl`、`manifest.json`、`source/original.<扩展名>` 和 `vectors/vec_*.npy`；每个 unit 的 `vector_ref` 指向对应向量。清单除完整 `chunking` 配置外，还包含 `source_path`、`source_sha256`、`source_snapshot`、模型、维度、`vectorization_performed=True` 和实际编码的去重正文数。默认只加载本地或已缓存模型，确需下载时显式添加 `--allow-model-download`。
+
+省略 `--model` 仍保留旧的纯文本导出，可供 `build_retrieval_index.py` 自行编码建索引，但这种目录不能直接用于版本发布。导出器从切块目录复制固定原件并再次校验哈希，不读取一份另行指定的当前源文件。M2 只对 child 的 `embedding_text` 向量化，命中后按命名空间内的 `parent_id` 取父块。适配器先按原始 chunks 校验父子成员、重复 ID 和来源定位，再过滤空白 child：其 ID 写入 `self_check.excluded_empty_child_ids`，只剩空白 child 的 parent 同步排除并记录，不产生悬空 parent 或伪造正文；原始 `chunks.jsonl` 不变。权限／密级缺失时失败关闭，不默认公开。
 
 `--input` 也可以直接传批量切块根目录，不需要逐文档命令或 PowerShell／bash 循环：
 
 ```bat
-python scripts/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu05" --security "security.json" --producer chapter_tree --output "var/full-exp01/retrieval-qwen-gpu06"
+python scripts/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu05" --security "security.json" --producer chapter_tree --output "var/full-exp01/retrieval-qwen-gpu06" --model "models/bge-small-zh-v1.5" --device cpu --batch-size 16
 ```
 
-批量模式只消费同目录 `self_check.json` 中 `integrity.status=passed` 且非空的 `chunks.jsonl`；失败、未通过校验和空分块文件在 `batch-manifest.json` 中明确记录为 skipped，不混入语料。上游 `batch-manifest.json` 中没有 chunks 的切块失败文档也会记为 `upstream_chunk_failed`；通过完整性校验但全部 child 均为空白文本的文档记为 `no_nonempty_retrieval_units`，不会送入合并器。单文档导出保存在 `documents/`，自动合并后的建库输入位于 `merged/retrieval-units.jsonl` 和 `merged/retrieval-parents.jsonl`。其他选中文档若导出失败则整个任务失败关闭，不把静默缺文档的合并结果标记为完整。
+批量模式只消费同目录 `self_check.json` 中 `integrity.status=passed` 且非空的 `chunks.jsonl`；失败、未通过校验和空分块文件在 `batch-manifest.json` 中明确记录为 skipped，不混入语料。上游 `batch-manifest.json` 中没有 chunks 的切块失败文档也会记为 `upstream_chunk_failed`；通过完整性校验但全部 child 均为空白文本的文档记为 `no_nonempty_retrieval_units`，不会送入合并器。整个批次只创建一个嵌入器并复用；单文档导出保存在 `documents/`，自动合并后的建库输入位于 `merged/`。向量化合并会保留各 unit 的 `vector_ref`，同一 `vector_id` 只复制一份；混合向量化状态、模型或维度，以及同 ID 不同向量字节都会失败。其他选中文档若导出失败则整个任务失败关闭，不把静默缺文档的合并结果标记为完整。
 
 ### 合并多文档建库语料
 
@@ -386,7 +388,7 @@ python scripts/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu
 
 ## 稠密向量与 BM25 建库查询
 
-两路召回消费同一份 `retrieval-unit.v1`，但查询彼此独立，当前不做 RRF、权限过滤或 Agent 调用。先单独安装检索依赖；真实稠密检索需要 `sentence-transformers` 和可访问的嵌入模型，模型或依赖缺失会明确失败，不会用随机向量兜底。模型加载默认 `local_files_only=True`：本地路径和已缓存模型 ID 均可使用，不会联网检查或下载；只有建库／版本发布命令显式添加 `--allow-model-download` 才允许下载，查询始终离线。例如已有 `models/bge-small-zh-v1.5` 时直接将 `--model` 指向该目录：
+两路召回消费同一份 `retrieval-unit.v1`，但查询彼此独立，当前不做 RRF、权限过滤或 Agent 调用。先单独安装检索依赖；真实稠密检索需要 `sentence-transformers` 和可访问的嵌入模型，模型或依赖缺失会明确失败，不会用随机向量兜底。模型加载默认 `local_files_only=True`：本地路径和已缓存模型 ID 均可使用，不会联网检查或下载；只有建库或向量化导出命令显式添加 `--allow-model-download` 才允许下载，查询与版本发布始终离线。例如已有 `models/bge-small-zh-v1.5` 时直接将 `--model` 指向该目录：
 
 ```bat
 .venv\Scripts\python.exe -m pip install -r requirements-retrieval.txt
@@ -560,15 +562,15 @@ set MILVUS_URI=var\milvus\retrieval.db
 
 ## 版本与增量管理：完整快照与向量复用
 
-当前实现的是普通线性版本：构建清单中同一规范化绝对路径对应同一个 `document_key`，固定原件 SHA-256 变化时发布下一 `revision`，从 `r000000` 开始；路径和内容都未变则返回 `status=unchanged`，不创建版本，也不编码。移动或改名默认是新文档，后续若需保留身份应显式换绑，不能仅凭内容猜测。
+当前实现的是普通线性版本：构建清单中同一规范化绝对路径对应同一个 `document_key`，固定原件 SHA-256 变化时发布下一 `revision`，从 `r000000` 开始；路径和原件内容都未变则返回 `status=unchanged`，不创建版本、不复制向量。移动或改名默认是新文档，后续若需保留身份应显式换绑，不能仅凭内容猜测。
 
-每次发布只消费一份自包含的单文档 `retrieval-preparation.v1` 导出。`--input` 同时提供原始路径、原件哈希、固定原件、全部 units／parents 和清单；发布器不再接受 `--source`，也不会读取外部“当前源文件”。`--input` 只读，`--store` 是唯一写入位置，旧版本由版本库自己的 `current.json` 自动提供，不需要传入旧结果目录：
+每次发布只消费一份自包含、已在构建期完成向量化的单文档 `retrieval-preparation.v1` 导出。`--input` 同时提供原始路径、原件哈希、固定原件、全部 units／parents、预计算 NPY 向量和清单；发布器不接受 `--source`、`--model` 或设备参数，不加载模型，也不读取外部“当前源文件”。`--input` 只读，`--store` 是唯一写入位置，旧版本由版本库自己的 `current.json` 自动提供，不需要传入旧结果目录：
 
 ```bat
-.venv\Scripts\python.exe scripts\publish_document_version.py --input "var\retrieval-units-exp01" --store "var\knowledge-version-store" --model "本地嵌入模型路径或模型ID" --device cpu --batch-size 16
+.venv\Scripts\python.exe scripts\publish_document_version.py --input "var\retrieval-units-exp01" --store "var\knowledge-version-store"
 ```
 
-首次发布前需对文档完整执行解析、标题预测、切块和检索导出；后续更新只对新版文档执行同一构建流程，再把新导出目录交给发布器。旧的三文件导出没有固定原件，不能直接用于此入口；可用已有 DocumentIR 和标题预测重新执行切块与导出，不必重跑 OCR 或模型。发布前会验证快照路径不能逃逸输入目录、文件大小和 SHA-256；缺件或篡改会在提交版本前失败，输入目录不会被修改。
+首次发布前需对文档完整执行解析、标题预测、切块和带 `--model` 的检索导出；后续更新只对新版文档执行同一构建流程，再把新导出目录交给发布器。旧的三文件导出没有固定原件或预计算向量，不能直接用于此入口；可用已有 DocumentIR 和标题预测重新执行切块与导出，不必重跑 OCR 或标题模型，但导出阶段仍需运行嵌入模型。发布前会验证快照与向量路径不能逃逸输入目录、原件大小和 SHA-256、`content_hash`、unit 与 `vector_ref` 绑定、模型／维度／存储格式，以及 NPY 的形状、dtype 和有限数值；缺件或非法输入会在提交版本前失败，输入目录不会被修改。无模型的发布器能检查文件与绑定是否完整合法，但不能独立证明向量在语义上确实由该正文算出。
 
 版本库结构如下：
 
@@ -587,11 +589,11 @@ knowledge-version-store/
       ...
 ```
 
-parent 的 `parent_key` 来自 `producer + title_path + 同路径出现序号`，空标题路径记为 `<root>`；child 的 `unit_key` 只是 parent 内的顺序坐标。当前不把它当作可靠语义身份，也不做复杂单元匹配。向量复用只看 `content_hash + embedding_model`：正文相同且模型相同，即使 child 移动到其他 parent，也原样复用上一版的 `vector_ref`；正文变化、新增或换模型则生成新 `vector_id`。同版重复正文只编码一次，其他文档已写入全局向量池的相同正文也可复用。
+parent 的 `parent_key` 来自 `producer + title_path + 同路径出现序号`，空标题路径记为 `<root>`；child 的 `unit_key` 只是 parent 内的顺序坐标。当前不把它当作可靠语义身份，也不做复杂单元匹配。向量复用只看 `content_hash + embedding_model`：正文相同且模型相同，即使 child 移动到其他 parent，也原样复用上一版的 `vector_ref`，不复制 NPY；正文变化、新增或换模型则使用上游已经算好的新向量，复制到版本库对应的新 `vector_id`。同版重复正文在导出阶段只编码一次，发布阶段只复制一次；其他文档已写入全局向量池的相同正文也直接复用。
 
-`vector_ref` 显式记录后端、存储格式、模型、`vector_id` 和相对路径；版本只保存完整快照，不保存 diff、JSON Patch 或 `changes.json`，需要比较时现场计算。版本发布不会再次切块，而是消费 `build_chunks.py` 已经生成的 CDC children，并把导出清单中的 `chunking` 配置原样写入版本 manifest。因此局部文字修改后，远处内容相同的 child 可以继续按哈希复用向量。当前尚未实现分支 merge、Milvus／pgvector 的版本索引同步，也不把本地 NPY 向量池伪装成线上向量数据库。若编码或校验失败，不提交新版本；全局内容寻址向量可能留下未被版本引用的缓存，可按引用情况另行回收。
+`vector_ref` 显式记录后端、存储格式、模型、`vector_id` 和相对路径；版本只保存完整快照，不保存 diff、JSON Patch 或 `changes.json`，需要比较时现场计算。版本发布不会再次切块，而是消费 `build_chunks.py` 已经生成的 CDC children，并把导出清单中的 `chunking` 配置原样写入版本 manifest。因此局部文字修改后，远处内容相同的 child 可以继续按哈希复用向量。当前尚未实现分支 merge、Milvus／pgvector 的版本索引同步，也不把本地 NPY 向量池伪装成线上向量数据库。若输入校验或复制失败，不提交新版本；全局内容寻址向量可能留下未被版本引用的缓存，可按引用情况另行回收。
 
-清单中的 `reused_from_previous_count` 和 `reused_from_global_count` 按 child 数统计，`newly_encoded_text_count` 按实际编码的去重正文数统计。源文件未变时直接沿用当前版本清单，因此即使命令指定另一个模型，也不会为相同源文件制造新版本。
+清单中的 `reused_from_previous_count` 和 `reused_from_global_count` 按 child 数统计，`newly_copied_vector_count` 按本次实际复制进版本库的去重向量数统计，不再有 `newly_encoded_text_count`。固定原件未变时直接沿用当前版本清单，因此即使新导出使用另一个嵌入模型，也不会为相同原件制造新版本。
 
 ## 从已有 DocumentIR 离线生成知识单元
 
@@ -690,9 +692,10 @@ ZIP/TAR 使用 `archive_security.py` 中的单一公开入口 `iter_archive_docu
 
 ## 验证状态与当前边界
 
-- 当前全量回归为 215 项测试及 18 个子测试通过，新增四种交互模式的路由、单路 Top-K 参数隔离、BM25 无数据库／无嵌入模型运行、dense 无本地索引运行、模式必需参数拒绝和旧命令自动兼容回归；同时覆盖 Cross-Encoder 默认离线、显式下载、query／document 成对批处理、标量分数校验、非有限分数拒绝、重排后保留 RRF 原排名，以及交互流程先取 RRF Top-30 再输出重排 Top-10 的回归；同时覆盖 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双生产者统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
+- 当前全量回归为 220 项测试及 18 个子测试通过，新增四种交互模式的路由、单路 Top-K 参数隔离、BM25 无数据库／无嵌入模型运行、dense 无本地索引运行、模式必需参数拒绝和旧命令自动兼容回归；同时覆盖 Cross-Encoder 默认离线、显式下载、query／document 成对批处理、标量分数校验、非有限分数拒绝、重排后保留 RRF 原排名，以及交互流程先取 RRF Top-30 再输出重排 Top-10 的回归；同时覆盖 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双生产者统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
 - 自包含版本发布回归覆盖：切块与导出携带固定原件、外部原件后续变化不影响已构建输入、缺失或篡改原件失败关闭、发布前后 input 全文件哈希不变、store 不能嵌套在 input 内，以及只传新 input＋store 时自动读取旧版本并复用向量。
-- CDC 冒烟样例将 80 个短句切成 14 个 child；只在开头编号增加一个字符后，第一个 child 改变，后续 13 个 child 正文完全不变。对应版本发布只编码 1 个新 child，其余 13 个 `vector_ref` 完全复用。该样例验证局部稳定性与数据流，不代表所有文档都只会改变一个块。
+- 构建期向量化回归覆盖：离线假模型导出、重复正文去重编码、NPY 形状与 dtype、`vector_ref` 绑定、批量合并去重与冲突拒绝；发布回归覆盖纯文本导出拒绝、缺向量、错误引用、非法形状／dtype／非有限数值失败关闭，以及换模型时不复用旧向量。发布 CLI 只接收 input＋store，测试未加载真实嵌入模型，也不代表真实模型精度。
+- CDC 冒烟样例将 80 个短句切成 14 个 child；只在开头编号增加一个字符后，第一个 child 改变，后续 13 个 child 正文完全不变。两版导出分别完成上游编码后，对应版本发布只复制 1 个新 child 的现成向量，其余 13 个 `vector_ref` 完全复用。该样例验证局部稳定性与数据流，不代表所有文档都只会改变一个块。
 - 已用显式小型向量完成索引构建、BM25 独立查询及版本发布 CLI 冒烟，并用真实 Milvus Lite 文件库完成 FLAT+COSINE 建库、加载和 Top-K 查询；这些结果只验证算法和存储数据流。真实 `sentence-transformers` 模型尚未在本次环境中完成加载、检索精度或批量性能验证。
 - 已用真实 TXT 输入完成 `run_parser.py --build-knowledge-units` 端到端样例，并完成 1 轮预热、2 轮正式计时的基准冒烟验证。
 - 已在 Windows、RTX 4070 Laptop 8GB 上完成单页真实模型冒烟：布局模型、VLM 和轻量 OCR 均成功加载，一页产生 8 条区域路由且全部由轻量 OCR 识别，阅读顺序状态为 `confirmed`。该次 VLM 只加载未参与识别；单页成功不等于多栏精度、整本速度或显存峰值已经验收。

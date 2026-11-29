@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from doc_chunking.engine import read_source_snapshot
 from hybrid_retrieval.adapter import PRODUCERS, adapt_structural_chunks
+from hybrid_retrieval.embedding import SentenceTransformerEmbedder, attach_content_addressed_vectors
 from hybrid_retrieval.merge import merge_retrieval_exports
 
 
@@ -49,7 +50,7 @@ def _read_chunks(path: Path) -> tuple[bytes, list[dict]]:
 
 def _export_chunks(
     raw: bytes, chunks: list[dict], *, security: dict, producer: str, output: Path,
-    source_dir: Path,
+    source_dir: Path, embedder=None,
 ) -> dict:
     result = adapt_structural_chunks(chunks, security=security, producer=producer)
     if not result["retrieval_units"]:
@@ -71,7 +72,11 @@ def _export_chunks(
     shutil.copyfile(fixed_original, snapshot_target)
     if _sha256_file(snapshot_target) != source_metadata["source_sha256"]:
         raise ValueError("exported_source_snapshot_hash_mismatch")
-    _write_jsonl(output / "retrieval-units.jsonl", result["retrieval_units"])
+    units = result["retrieval_units"]
+    vectorization = {}
+    if embedder is not None:
+        units, vectorization = attach_content_addressed_vectors(units, embedder, output)
+    _write_jsonl(output / "retrieval-units.jsonl", units)
     _write_jsonl(output / "retrieval-parents.jsonl", result["parents"])
     manifest = {
         "schema_version": "retrieval-preparation.v1",
@@ -81,7 +86,8 @@ def _export_chunks(
         "source_snapshot": snapshot,
         "source_chunks_sha256": hashlib.sha256(raw).hexdigest(),
         "unit_count": len(result["retrieval_units"]), "parent_count": len(result["parents"]),
-        "embedding_field": "embedding_text", "vectorization_performed": False,
+        "embedding_field": "embedding_text", "vectorization_performed": embedder is not None,
+        **vectorization,
         "chunking": chunking,
         "retrieval_weight_training_performed": False,
         "self_check": result["self_check"],
@@ -98,7 +104,7 @@ def _passed_integrity(chunks_path: Path) -> bool:
         return False
 
 
-def _export_batch(input_root: Path, security: dict, producer: str, output: Path) -> dict:
+def _export_batch(input_root: Path, security: dict, producer: str, output: Path, *, embedder=None) -> dict:
     input_root = input_root.resolve()
     output = output.resolve()
     chunks_paths = sorted(
@@ -133,7 +139,7 @@ def _export_batch(input_root: Path, security: dict, producer: str, output: Path)
         try:
             manifest = _export_chunks(
                 raw, chunks, security=security, producer=producer, output=export_dir,
-                source_dir=chunks_path.parent,
+                source_dir=chunks_path.parent, embedder=embedder,
             )
         except ValueError as exc:
             if str(exc) != "no_nonempty_retrieval_units":
@@ -160,6 +166,8 @@ def _export_batch(input_root: Path, security: dict, producer: str, output: Path)
     batch_manifest = {
         "schema_version": "retrieval-batch-preparation.v1", "status": "passed",
         "input_root": str(input_root), "producer": producer,
+        "embedding_model": getattr(embedder, "model_id", None),
+        "vectorization_performed": embedder is not None,
         "discovered_chunk_file_count": len(chunks_paths),
         "exported_document_count": len(exports), "skipped_documents": skipped,
         "documents": documents, "merge": merged,
@@ -174,6 +182,15 @@ def main() -> None:
     parser.add_argument("--security", required=True, type=Path, help="显式权限策略 JSON")
     parser.add_argument("--producer", required=True, choices=sorted(PRODUCERS))
     parser.add_argument("--output", required=True, type=Path, help="新的空输出目录")
+    parser.add_argument(
+        "--model", help="提供则在构建期生成内容寻址向量；版本发布输入必须使用该模式",
+    )
+    parser.add_argument(
+        "--allow-model-download", action="store_true",
+        help="显式允许从模型站下载；默认 local_files_only=True，不联网",
+    )
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--batch-size", type=int, default=16)
     args = parser.parse_args()
     if not args.input.exists():
         parser.error("输入 chunks.jsonl 或切块批次目录不存在")
@@ -181,10 +198,18 @@ def main() -> None:
         parser.error("权限策略 JSON 不存在")
     if args.output.exists() and any(args.output.iterdir()):
         parser.error("输出目录必须为空，避免混合两次实验产物")
+    if args.allow_model_download and not args.model:
+        parser.error("--allow-model-download 需要同时提供 --model")
     try:
         security = json.loads(args.security.read_text(encoding="utf-8-sig"))
+        embedder = None
+        if args.model:
+            embedder = SentenceTransformerEmbedder(
+                args.model, device=args.device, batch_size=args.batch_size,
+                allow_download=args.allow_model_download,
+            )
         if args.input.is_dir():
-            result = _export_batch(args.input, security, args.producer, args.output)
+            result = _export_batch(args.input, security, args.producer, args.output, embedder=embedder)
             merged = result["merge"]
             summary = {
                 "status": "passed", "mode": "batch",
@@ -201,7 +226,7 @@ def main() -> None:
             raw, chunks = _read_chunks(args.input)
             manifest = _export_chunks(
                 raw, chunks, security=security, producer=args.producer, output=args.output,
-                source_dir=args.input.parent,
+                source_dir=args.input.parent, embedder=embedder,
             )
             summary = {
                 "document_id": manifest["document_id"], "producer": manifest["producer"],

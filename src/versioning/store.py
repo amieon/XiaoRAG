@@ -14,11 +14,13 @@ from uuid import uuid4
 from filelock import FileLock
 import numpy as np
 
+from hybrid_retrieval.embedding import (
+    VECTOR_STORE_VERSION, content_addressed_vector_ref, text_content_hash,
+)
 from hybrid_retrieval.index import read_jsonl
 
 
 VERSION_SCHEMA = "document-knowledge-version.v1"
-VECTOR_STORE_VERSION = "local-content-addressed-npy-v1"
 
 
 def _sha256_bytes(value: bytes) -> str:
@@ -85,7 +87,7 @@ def _read_export(export_dir: Path):
         text = unit.get("embedding_text")
         if not isinstance(text, str) or not text:
             raise ValueError("versioning_unit_embedding_text_required")
-        if unit.get("content_hash") != _sha256_bytes(text.encode("utf-8")):
+        if unit.get("content_hash") != text_content_hash(text):
             raise ValueError("versioning_unit_content_hash_mismatch")
 
     # 文档身份和原件必须来自同一份自包含构建包，不再由调用者另传当前源文件。
@@ -122,20 +124,50 @@ def _read_export(export_dir: Path):
         raise ValueError("versioning_source_snapshot_content_mismatch")
     manifest["source_path"] = str(Path(source_path).resolve())
     manifest["source_sha256"] = source_sha256
-    return manifest, units, parents, snapshot_path
+    model_id, dimension, input_vectors = _read_input_vectors(export_dir, manifest, units)
+    return manifest, units, parents, snapshot_path, model_id, dimension, input_vectors
 
 
-def _vector_id(model_id: str, content_hash: str) -> str:
-    return "vec_" + _sha256_bytes((model_id + "\0" + content_hash).encode("utf-8"))
+def _vector_ref(model_id: str, content_hash: str) -> dict[str, str]:
+    return content_addressed_vector_ref(model_id, content_hash)
 
 
-def _vector_ref(store: Path, model_id: str, content_hash: str) -> dict[str, str]:
-    vector_id = _vector_id(model_id, content_hash)
-    return {
-        "backend": "local_npy", "store_version": VECTOR_STORE_VERSION,
-        "embedding_model": model_id, "vector_id": vector_id,
-        "path": f"vectors/{vector_id}.npy",
-    }
+def _read_input_vectors(export_dir: Path, manifest: dict, units: list[dict]):
+    """验证上游向量的文件与绑定；不重新编码，也不声称能证明语义等价。"""
+    if manifest.get("vectorization_performed") is not True:
+        raise ValueError("versioning_requires_precomputed_vectors_from_export")
+    model_id = manifest.get("embedding_model")
+    dimension = manifest.get("embedding_dimension")
+    if not isinstance(model_id, str) or not model_id:
+        raise ValueError("versioning_export_embedding_model_required")
+    if type(dimension) is not int or dimension < 1:
+        raise ValueError("versioning_export_embedding_dimension_invalid")
+    if manifest.get("vector_store") != VECTOR_STORE_VERSION or manifest.get("vector_dtype") != "float32":
+        raise ValueError("versioning_export_vector_format_mismatch")
+
+    paths = {}
+    for unit in units:
+        content_hash = unit["content_hash"]
+        ref = unit.get("vector_ref")
+        expected = _vector_ref(model_id, content_hash)
+        if not isinstance(ref, dict) or any(ref.get(key) != value for key, value in expected.items()):
+            raise ValueError("versioning_unit_vector_ref_mismatch")
+        if content_hash in paths:
+            continue
+        path = (export_dir / expected["path"]).resolve()
+        try:
+            path.relative_to(export_dir)
+        except ValueError as exc:
+            raise ValueError("versioning_vector_path_escapes_input") from exc
+        if not path.is_file():
+            raise ValueError("versioning_input_vector_file_missing")
+        vector = np.load(path, allow_pickle=False)
+        if not isinstance(vector, np.ndarray) or vector.ndim != 1 or vector.shape != (dimension,):
+            raise ValueError("versioning_input_vector_shape_mismatch")
+        if vector.dtype != np.float32 or not np.isfinite(vector).all():
+            raise ValueError("versioning_input_vector_values_invalid")
+        paths[content_hash] = path
+    return model_id, dimension, paths
 
 
 def _previous_reuse(previous_units: list[dict], store: Path, model_id: str):
@@ -146,7 +178,7 @@ def _previous_reuse(previous_units: list[dict], store: Path, model_id: str):
         ref = unit.get("vector_ref") or {}
         if not isinstance(content_hash, str) or ref.get("embedding_model") != model_id:
             continue
-        expected = _vector_ref(store, model_id, content_hash)
+        expected = _vector_ref(model_id, content_hash)
         if all(ref.get(key) == value for key, value in expected.items()) and (
             store / expected["path"]
         ).is_file():
@@ -205,17 +237,15 @@ def _versioned_records(document_key, revision, units, parents, vector_refs):
     return versioned_units, versioned_parents
 
 
-def publish_version(
-    export_dir: str | Path, store: str | Path, *, embedder,
-) -> dict[str, Any]:
-    """只读自包含构建目录并发布完整快照；store 是唯一写入位置。"""
+def publish_version(export_dir: str | Path, store: str | Path) -> dict[str, Any]:
+    """只读带预计算向量的构建目录；复用旧引用或复制现成向量，不加载模型。"""
     export_dir, store = Path(export_dir).resolve(), Path(store).resolve()
     if store == export_dir or export_dir in store.parents:
         raise ValueError("versioning_store_must_be_outside_readonly_input")
-    model_id = getattr(embedder, "model_id", None)
-    if not isinstance(model_id, str) or not model_id:
-        raise ValueError("versioning_embedder_model_id_required")
-    export_manifest, units, parents, fixed_original = _read_export(export_dir)
+    (
+        export_manifest, units, parents, fixed_original,
+        model_id, dimension, input_vectors,
+    ) = _read_export(export_dir)
     source_path = export_manifest["source_path"]
     source_sha256 = export_manifest["source_sha256"]
     document_key = _document_key(Path(source_path))
@@ -243,46 +273,32 @@ def publish_version(
 
         reusable = _previous_reuse(previous_units, store, model_id)
         vector_refs = {}
-        reused_previous = reused_global = 0
-        texts_to_encode, hashes_to_encode = [], []
-        global_hashes = set()
-        pending_hashes = set()
+        reused_previous = reused_global = newly_copied = 0
         for unit in units:
             content_hash = unit["content_hash"]
             if content_hash in reusable:
                 vector_refs[content_hash] = reusable[content_hash]
                 reused_previous += 1
                 continue
-            if content_hash in global_hashes:
-                # 同版重复正文共享一个向量，但复用计数按 child 数统计。
+            if content_hash in vector_refs:
+                # 同版重复正文共享一个向量，复用计数仍按 child 数统计。
                 reused_global += 1
                 continue
-            if content_hash in pending_hashes:
-                continue
-            ref = _vector_ref(store, model_id, content_hash)
-            if (store / ref["path"]).is_file():
-                vector_refs[content_hash] = ref
-                global_hashes.add(content_hash)
+            ref = _vector_ref(model_id, content_hash)
+            target = store / ref["path"]
+            vector_refs[content_hash] = ref
+            if target.is_file():
                 reused_global += 1
-            else:
-                texts_to_encode.append(unit["embedding_text"])
-                hashes_to_encode.append(content_hash)
-                pending_hashes.add(content_hash)
-
-        if texts_to_encode:
-            encoded = np.asarray(embedder.encode(texts_to_encode), dtype=np.float32)
-            if encoded.ndim != 2 or encoded.shape[0] != len(texts_to_encode) or encoded.shape[1] < 1 or not np.isfinite(encoded).all():
-                raise ValueError("versioning_invalid_embedding_matrix")
-            for content_hash, text, vector in zip(hashes_to_encode, texts_to_encode, encoded):
-                ref = _vector_ref(store, model_id, content_hash)
-                target = store / ref["path"]
-                # 内容寻址记录不可变；已存在则复用，不写第二份。
-                if not target.exists():
-                    temporary = target.with_name(f".{target.stem}-{uuid4().hex}.tmp")
-                    with temporary.open("wb") as stream:
-                        np.save(stream, vector, allow_pickle=False)
-                    os.replace(temporary, target)
-                vector_refs[content_hash] = ref
+                continue
+            # 上游已经完成编码；这里只复制现有文件，不加载模型，也不重新计算向量。
+            temporary = target.with_name(f".{target.stem}-{uuid4().hex}.tmp")
+            try:
+                shutil.copyfile(input_vectors[content_hash], temporary)
+                os.replace(temporary, target)
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
+            newly_copied += 1
 
         versioned_units, versioned_parents = _versioned_records(
             document_key, revision, units, parents, vector_refs,
@@ -297,10 +313,11 @@ def publish_version(
             "snapshot_complete": True, "diff_persisted": False,
             "chunking": export_manifest.get("chunking"),
             "unit_count": len(versioned_units), "parent_count": len(versioned_parents),
-            "embedding_model": model_id, "vector_store": VECTOR_STORE_VERSION,
+            "embedding_model": model_id, "embedding_dimension": dimension,
+            "vector_store": VECTOR_STORE_VERSION, "vectors_precomputed": True,
             "reused_from_previous_count": reused_previous,
             "reused_from_global_count": reused_global,
-            "newly_encoded_text_count": len(texts_to_encode),
+            "newly_copied_vector_count": newly_copied,
         }
         staging = versions_root / f".staging-{uuid4().hex}"
         final = _version_dir(document_root, revision)
