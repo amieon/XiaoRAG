@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 from typing import Any
 
 from chapter_tree.tree import ChapterTreeConfig, build_chapter_tree
@@ -17,6 +19,108 @@ from .prepare import prepare_document
 
 
 CLAUSE_RE = re.compile(r"^第\s*([0-9一二三四五六七八九十百千万零〇两]+)\s*条(?:\s|$|[：:，,。])")
+SOURCE_SNAPSHOT_SCHEMA = "document-source-snapshot.v1"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _snapshot_path(root: Path, relative: str) -> Path:
+    if not isinstance(relative, str) or not relative:
+        raise ValueError("source_snapshot_path_required")
+    candidate = Path(relative)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise ValueError("source_snapshot_path_must_stay_inside_build_directory")
+    root = root.resolve()
+    resolved = (root / candidate).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("source_snapshot_path_must_stay_inside_build_directory") from exc
+    if not resolved.is_file():
+        raise ValueError("source_snapshot_file_missing")
+    return resolved
+
+
+def write_source_snapshot(ir: dict, source_manifest: dict | None, output: Path) -> dict | None:
+    """把本次解析对应的原件固定进切块目录；无来源信息的合成 IR 仍可用于普通切块测试。"""
+    source_path = ir.get("source_path")
+    source_manifest = source_manifest or {}
+    origin = ir.get("source") if isinstance(ir.get("source"), dict) else {}
+    claims = [value for value in (
+        ir.get("content_hash"), origin.get("sha256"), source_manifest.get("source_sha256"),
+    ) if value is not None]
+    if source_path is None:
+        if claims:
+            raise ValueError("source_snapshot_path_required")
+        return None
+    if not isinstance(source_path, str) or not source_path or not claims:
+        raise ValueError("source_snapshot_path_and_hash_required")
+    if any(not isinstance(value, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", value) for value in claims):
+        raise ValueError("invalid_source_sha256")
+    if len({value.lower() for value in claims}) != 1:
+        raise ValueError("original_source_hash_claim_mismatch")
+
+    source = Path(source_path).resolve()
+    if not source.is_file():
+        raise ValueError("source_snapshot_original_file_missing")
+    actual_hash = _sha256_file(source)
+    if actual_hash != claims[0].lower():
+        raise ValueError("source_snapshot_original_hash_mismatch")
+    relative = f"source/original{source.suffix.lower() or '.bin'}"
+    target = output / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, target)
+    if _sha256_file(target) != actual_hash:
+        raise ValueError("source_snapshot_copy_hash_mismatch")
+    metadata = {
+        "schema_version": SOURCE_SNAPSHOT_SCHEMA,
+        "document_id": ir["document_id"],
+        "source_path": str(source),
+        "source_sha256": actual_hash,
+        "source_snapshot": {
+            "path": relative, "sha256": actual_hash, "size_bytes": target.stat().st_size,
+        },
+    }
+    (output / "source.json").write_text(
+        json.dumps(metadata, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    return metadata
+
+
+def read_source_snapshot(directory: Path) -> tuple[dict, Path]:
+    """读取并重新校验固定原件，不信任调用者提供的路径或哈希。"""
+    path = directory / "source.json"
+    if not path.is_file():
+        raise ValueError("versionable_export_requires_source.json_and_fixed_original")
+    metadata = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(metadata, dict) or metadata.get("schema_version") != SOURCE_SNAPSHOT_SCHEMA:
+        raise ValueError("unsupported_source_snapshot_schema")
+    source_path = metadata.get("source_path")
+    source_hash = metadata.get("source_sha256")
+    snapshot = metadata.get("source_snapshot")
+    if not isinstance(source_path, str) or not source_path:
+        raise ValueError("source_snapshot_source_path_required")
+    if not isinstance(source_hash, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", source_hash):
+        raise ValueError("source_snapshot_invalid_sha256")
+    if not isinstance(snapshot, dict):
+        raise ValueError("source_snapshot_metadata_required")
+    snapshot_hash = snapshot.get("sha256")
+    if not isinstance(snapshot_hash, str) or snapshot_hash.lower() != source_hash.lower():
+        raise ValueError("source_snapshot_hash_claim_mismatch")
+    size = snapshot.get("size_bytes")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise ValueError("source_snapshot_invalid_size")
+    original = _snapshot_path(directory, snapshot.get("path"))
+    if original.stat().st_size != size or _sha256_file(original) != source_hash.lower():
+        raise ValueError("source_snapshot_content_hash_mismatch")
+    return metadata, original
 
 
 def load_config(path=None):

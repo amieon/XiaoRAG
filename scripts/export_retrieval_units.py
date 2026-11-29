@@ -6,13 +6,23 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from doc_chunking.engine import read_source_snapshot
 from hybrid_retrieval.adapter import PRODUCERS, adapt_structural_chunks
 from hybrid_retrieval.merge import merge_retrieval_exports
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _write_json(path: Path, value) -> None:
@@ -37,10 +47,16 @@ def _read_chunks(path: Path) -> tuple[bytes, list[dict]]:
     return raw, chunks
 
 
-def _export_chunks(raw: bytes, chunks: list[dict], *, security: dict, producer: str, output: Path) -> dict:
+def _export_chunks(
+    raw: bytes, chunks: list[dict], *, security: dict, producer: str, output: Path,
+    source_dir: Path,
+) -> dict:
     result = adapt_structural_chunks(chunks, security=security, producer=producer)
     if not result["retrieval_units"]:
         raise ValueError("no_nonempty_retrieval_units")
+    source_metadata, fixed_original = read_source_snapshot(source_dir)
+    if source_metadata.get("document_id") != result["document_id"]:
+        raise ValueError("source_snapshot_document_id_mismatch")
     chunking_values = {
         json.dumps(chunk.get("metadata", {}).get("chunking"), ensure_ascii=False, sort_keys=True)
         for chunk in chunks
@@ -49,11 +65,20 @@ def _export_chunks(raw: bytes, chunks: list[dict], *, security: dict, producer: 
         raise ValueError("chunks_inconsistent_chunking_configuration")
     chunking = json.loads(chunking_values.pop())
     output.mkdir(parents=True, exist_ok=True)
+    snapshot = source_metadata["source_snapshot"]
+    snapshot_target = output / snapshot["path"]
+    snapshot_target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(fixed_original, snapshot_target)
+    if _sha256_file(snapshot_target) != source_metadata["source_sha256"]:
+        raise ValueError("exported_source_snapshot_hash_mismatch")
     _write_jsonl(output / "retrieval-units.jsonl", result["retrieval_units"])
     _write_jsonl(output / "retrieval-parents.jsonl", result["parents"])
     manifest = {
         "schema_version": "retrieval-preparation.v1",
         "document_id": result["document_id"], "producer": result["producer"],
+        "source_path": source_metadata["source_path"],
+        "source_sha256": source_metadata["source_sha256"],
+        "source_snapshot": snapshot,
         "source_chunks_sha256": hashlib.sha256(raw).hexdigest(),
         "unit_count": len(result["retrieval_units"]), "parent_count": len(result["parents"]),
         "embedding_field": "embedding_text", "vectorization_performed": False,
@@ -108,6 +133,7 @@ def _export_batch(input_root: Path, security: dict, producer: str, output: Path)
         try:
             manifest = _export_chunks(
                 raw, chunks, security=security, producer=producer, output=export_dir,
+                source_dir=chunks_path.parent,
             )
         except ValueError as exc:
             if str(exc) != "no_nonempty_retrieval_units":
@@ -175,6 +201,7 @@ def main() -> None:
             raw, chunks = _read_chunks(args.input)
             manifest = _export_chunks(
                 raw, chunks, security=security, producer=args.producer, output=args.output,
+                source_dir=args.input.parent,
             )
             summary = {
                 "document_id": manifest["document_id"], "producer": manifest["producer"],

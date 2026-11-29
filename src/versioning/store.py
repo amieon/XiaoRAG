@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 from typing import Any
 from uuid import uuid4
@@ -86,7 +87,42 @@ def _read_export(export_dir: Path):
             raise ValueError("versioning_unit_embedding_text_required")
         if unit.get("content_hash") != _sha256_bytes(text.encode("utf-8")):
             raise ValueError("versioning_unit_content_hash_mismatch")
-    return manifest, units, parents
+
+    # 文档身份和原件必须来自同一份自包含构建包，不再由调用者另传当前源文件。
+    source_path = manifest.get("source_path")
+    source_sha256 = manifest.get("source_sha256")
+    snapshot = manifest.get("source_snapshot")
+    if not isinstance(source_path, str) or not source_path or not Path(source_path).is_absolute():
+        raise ValueError("versioning_source_path_must_be_absolute")
+    if not isinstance(source_sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", source_sha256):
+        raise ValueError("versioning_source_sha256_invalid")
+    source_sha256 = source_sha256.lower()
+    if not isinstance(snapshot, dict):
+        raise ValueError("versioning_source_snapshot_required")
+    snapshot_hash = snapshot.get("sha256")
+    if not isinstance(snapshot_hash, str) or snapshot_hash.lower() != source_sha256:
+        raise ValueError("versioning_source_snapshot_hash_claim_mismatch")
+    size = snapshot.get("size_bytes")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise ValueError("versioning_source_snapshot_size_invalid")
+    relative = snapshot.get("path")
+    if not isinstance(relative, str) or not relative:
+        raise ValueError("versioning_source_snapshot_path_required")
+    candidate = Path(relative)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise ValueError("versioning_source_snapshot_path_escapes_input")
+    snapshot_path = (export_dir / candidate).resolve()
+    try:
+        snapshot_path.relative_to(export_dir)
+    except ValueError as exc:
+        raise ValueError("versioning_source_snapshot_path_escapes_input") from exc
+    if not snapshot_path.is_file():
+        raise ValueError("versioning_source_snapshot_file_missing")
+    if snapshot_path.stat().st_size != size or _sha256_file(snapshot_path) != source_sha256:
+        raise ValueError("versioning_source_snapshot_content_mismatch")
+    manifest["source_path"] = str(Path(source_path).resolve())
+    manifest["source_sha256"] = source_sha256
+    return manifest, units, parents, snapshot_path
 
 
 def _vector_id(model_id: str, content_hash: str) -> str:
@@ -170,18 +206,19 @@ def _versioned_records(document_key, revision, units, parents, vector_refs):
 
 
 def publish_version(
-    source: str | Path, export_dir: str | Path, store: str | Path, *, embedder,
+    export_dir: str | Path, store: str | Path, *, embedder,
 ) -> dict[str, Any]:
-    """发布线性新版本；完整保存快照，不生成或保存 diff。"""
-    source, export_dir, store = Path(source).resolve(), Path(export_dir).resolve(), Path(store).resolve()
-    if not source.is_file():
-        raise FileNotFoundError(source)
+    """只读自包含构建目录并发布完整快照；store 是唯一写入位置。"""
+    export_dir, store = Path(export_dir).resolve(), Path(store).resolve()
+    if store == export_dir or export_dir in store.parents:
+        raise ValueError("versioning_store_must_be_outside_readonly_input")
     model_id = getattr(embedder, "model_id", None)
     if not isinstance(model_id, str) or not model_id:
         raise ValueError("versioning_embedder_model_id_required")
-    source_sha256 = _sha256_file(source)
-    export_manifest, units, parents = _read_export(export_dir)
-    document_key = _document_key(source)
+    export_manifest, units, parents, fixed_original = _read_export(export_dir)
+    source_path = export_manifest["source_path"]
+    source_sha256 = export_manifest["source_sha256"]
+    document_key = _document_key(Path(source_path))
     document_root = store / "documents" / document_key
     document_root.mkdir(parents=True, exist_ok=True)
     (store / "vectors").mkdir(parents=True, exist_ok=True)
@@ -253,7 +290,8 @@ def publish_version(
         version_id = f"{document_key}:r{revision:06d}:{source_sha256[:16]}"
         manifest = {
             "schema_version": VERSION_SCHEMA, "status": "created",
-            "document_key": document_key, "source_path": str(source), "source_sha256": source_sha256,
+            "document_key": document_key, "source_path": source_path, "source_sha256": source_sha256,
+            "source_snapshot": export_manifest["source_snapshot"],
             "revision": revision, "version_id": version_id,
             "previous_version_id": current["version_id"] if current else None,
             "snapshot_complete": True, "diff_persisted": False,
@@ -268,9 +306,9 @@ def publish_version(
         final = _version_dir(document_root, revision)
         try:
             staging.mkdir(parents=True, exist_ok=False)
-            source_target = staging / "source" / ("original" + source.suffix.lower())
+            source_target = staging / export_manifest["source_snapshot"]["path"]
             source_target.parent.mkdir(parents=True)
-            shutil.copyfile(source, source_target)
+            shutil.copyfile(fixed_original, source_target)
             _write_jsonl(staging / "retrieval-units.jsonl", versioned_units)
             _write_jsonl(staging / "retrieval-parents.jsonl", versioned_parents)
             _write_json(staging / "manifest.json", manifest)

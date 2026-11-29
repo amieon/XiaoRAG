@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -11,6 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from doc_chunking.engine import write_source_snapshot
 from hybrid_retrieval.adapter import adapt_structural_chunks
 
 
@@ -42,6 +44,14 @@ def chunks():
         "metadata": {"split_reasons": ["whole_block"], "oversize_character_budget": False},
     }
     return [parent, child]
+
+
+def attach_original(chunks_path: Path, document_id: str, original: Path, text: str):
+    original.write_text(text, encoding="utf-8")
+    return write_source_snapshot({
+        "document_id": document_id, "source_path": str(original.resolve()),
+        "content_hash": hashlib.sha256(original.read_bytes()).hexdigest(),
+    }, {}, chunks_path.parent)
 
 
 def test_both_producers_share_schema_and_only_ids_and_provenance_differ():
@@ -132,6 +142,8 @@ def test_dangling_parent_and_missing_source_are_rejected():
 def test_export_cli_round_trip(tmp_path):
     source = tmp_path / "chunks.jsonl"
     source.write_text("".join(json.dumps(item, ensure_ascii=False) + "\n" for item in chunks()), encoding="utf-8")
+    original = tmp_path / "受管原文.txt"
+    attach_original(source, "doc1", original, "用于发布的完整原件")
     policy = tmp_path / "security.json"
     policy.write_text(json.dumps(SECURITY, ensure_ascii=False), encoding="utf-8")
     output = tmp_path / "out"
@@ -147,6 +159,9 @@ def test_export_cli_round_trip(tmp_path):
     assert unit["parent_id"] == parent["parent_id"]
     assert manifest["embedding_field"] == "embedding_text"
     assert manifest["vectorization_performed"] is False
+    assert manifest["source_path"] == str(original.resolve())
+    assert manifest["source_sha256"] == hashlib.sha256(original.read_bytes()).hexdigest()
+    assert (output / manifest["source_snapshot"]["path"]).read_text(encoding="utf-8") == "用于发布的完整原件"
 
 
 def test_export_cli_batch_uses_only_passed_nonempty_documents_and_merges(tmp_path):
@@ -163,6 +178,11 @@ def test_export_cli_batch_uses_only_passed_nonempty_documents_and_merges(tmp_pat
         (directory / "self_check.json").write_text(json.dumps({
             "integrity": {"status": integrity},
         }), encoding="utf-8")
+        if records and any(record.get("text") for record in records):
+            attach_original(
+                directory / "chunks.jsonl", records[0]["document_id"],
+                tmp_path / f"{name}-原件.txt", f"{name}的完整原件",
+            )
 
     second = json.loads(json.dumps(chunks()))
     for record in second:

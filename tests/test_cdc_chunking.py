@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from doc_chunking.cdc import split_cdc
-from doc_chunking.engine import chunk_document, load_config
+from doc_chunking.engine import chunk_document, load_config, write_source_snapshot
 from doc_chunking.validation import validate_result
 from hybrid_retrieval.adapter import adapt_structural_chunks
 from versioning import publish_version
@@ -97,9 +97,13 @@ class TinyEmbedder:
         return np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32)
 
 
-def write_export(root: Path, name: str, result) -> Path:
+def write_export(root: Path, name: str, result, source: Path) -> Path:
     output = root / name
     output.mkdir()
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    source_metadata = write_source_snapshot({
+        "document_id": "chunks", "source_path": str(source.resolve()), "content_hash": source_hash,
+    }, {}, output)
     chunks = result["parents"] + result["children"]
     adapted = adapt_structural_chunks(
         chunks, producer="chapter_tree",
@@ -116,6 +120,9 @@ def write_export(root: Path, name: str, result) -> Path:
         "schema_version": "retrieval-preparation.v1", "document_id": "chunks",
         "producer": "chapter_tree", "unit_count": len(adapted["retrieval_units"]),
         "parent_count": len(adapted["parents"]),
+        "source_path": source_metadata["source_path"],
+        "source_sha256": source_metadata["source_sha256"],
+        "source_snapshot": source_metadata["source_snapshot"],
         "source_chunks_sha256": hashlib.sha256(
             "".join(json.dumps(chunk, sort_keys=True) for chunk in chunks).encode("utf-8")
         ).hexdigest(),
@@ -137,16 +144,16 @@ def test_version_publishing_reuses_cdc_suffix_vectors_and_records_algorithm(tmp_
     changed = text.replace("第000节", "第0000节", 1)
     old = chunk_document(ir_with_texts([("b0", text, {})]), config=cdc_config())
     new = chunk_document(ir_with_texts([("b0", changed, {})]), config=cdc_config())
-    export0 = write_export(tmp_path, "export0", old)
-    export1 = write_export(tmp_path, "export1", new)
     source = tmp_path / "document.txt"
     store = tmp_path / "store"
     embedder = TinyEmbedder()
     source.write_text("版本零", encoding="utf-8")
-    publish_version(source, export0, store, embedder=embedder)
+    export0 = write_export(tmp_path, "export0", old, source)
+    publish_version(export0, store, embedder=embedder)
     old_units, _ = read_version_units(store, 0)
     source.write_text("版本一", encoding="utf-8")
-    result = publish_version(source, export1, store, embedder=embedder)
+    export1 = write_export(tmp_path, "export1", new, source)
+    result = publish_version(export1, store, embedder=embedder)
     new_units, manifest = read_version_units(store, 1)
     old_by_text = {unit["body_text"]: unit for unit in old_units}
     assert result["reused_from_previous_count"] == len(old_units) - 1

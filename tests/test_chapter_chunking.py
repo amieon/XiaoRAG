@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -150,6 +151,10 @@ def test_excluded_block_predictions_are_scoped_but_unknown_ids_still_fail():
 
 def test_chunk_cli_emits_structural_chunks_and_tree(tmp_path):
     ir = ir_with_texts([("b0", "第一章 总则", {}), ("b1", "第一条 正文。", {})])
+    original = tmp_path / "original.txt"
+    original.write_text("完整原始文件", encoding="utf-8")
+    ir["source_path"] = str(original.resolve())
+    ir["content_hash"] = hashlib.sha256(original.read_bytes()).hexdigest()
     source = tmp_path / "document.json"
     source.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
     output = tmp_path / "out"
@@ -163,3 +168,7 @@ def test_chunk_cli_emits_structural_chunks_and_tree(tmp_path):
     assert len(lines) == 2
     assert {json.loads(line)["level"] for line in lines} == {"parent", "child"}
     assert json.loads((output / "self_check.json").read_text(encoding="utf-8"))["integrity"]["status"] == "passed"
+    source_manifest = json.loads((output / "source.json").read_text(encoding="utf-8"))
+    assert source_manifest["source_path"] == str(original.resolve())
+    assert source_manifest["source_sha256"] == ir["content_hash"]
+    assert (output / "source/original.txt").read_bytes() == original.read_bytes()

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from chapter_tree.tree import ChapterTreeConfig
-from doc_chunking.engine import chunk_document, load_config
+from doc_chunking.engine import chunk_document, load_config, write_source_snapshot
 from doc_chunking.validation import validate_result
 
 OUTPUT_FILES = (
@@ -146,6 +146,7 @@ def main() -> None:
             )
             integrity = validate_result(result, ir, native)
             output.mkdir(parents=True, exist_ok=True)
+            source_snapshot = write_source_snapshot(ir, source_manifest, output)
             chunks = result["parents"] + result["children"]
             (output / "chunks.jsonl").write_text(
                 "".join(json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n" for item in chunks),
@@ -158,7 +159,7 @@ def main() -> None:
             records.append({
                 "document": name, "document_id": document_id, "status": "success",
                 "parent_count": len(result["parents"]), "child_count": len(result["children"]),
-                "output": str(output),
+                "source_snapshot": source_snapshot is not None, "output": str(output),
             })
             print(f"  成功：parents={len(result['parents'])}, children={len(result['children'])}", flush=True)
         except Exception as exc:

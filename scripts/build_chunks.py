@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from chapter_tree.tree import ChapterTreeConfig
-from doc_chunking.engine import chunk_document, load_config
+from doc_chunking.engine import chunk_document, load_config, write_source_snapshot
 from doc_chunking.validation import validate_result
 
 
@@ -68,6 +68,7 @@ def main() -> None:
         parser.error(str(exc))
         return
     args.output.mkdir(parents=True, exist_ok=True)
+    source_snapshot = write_source_snapshot(ir, manifest, args.output)
     chunks = result["parents"] + result["children"]
     (args.output / "chunks.jsonl").write_text(
         "".join(json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n" for item in chunks),
@@ -81,6 +82,7 @@ def main() -> None:
         "document_id": result["document_id"], "strategy": result["decision"]["strategy"],
         "parent_count": len(result["parents"]), "child_count": len(result["children"]),
         "chunks": str(args.output / "chunks.jsonl"),
+        "source_snapshot": source_snapshot is not None,
         "integrity": integrity["status"],
     }, ensure_ascii=False, indent=2))
 
