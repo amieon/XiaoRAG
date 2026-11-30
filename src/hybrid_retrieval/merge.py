@@ -9,6 +9,7 @@ from typing import Any, Sequence
 
 from .adapter import PRODUCERS
 from .index import read_jsonl
+from document_identity import DOCUMENT_IDENTITY_SCHEME
 
 
 MERGE_SCHEMA = "retrieval-merge.v1"
@@ -62,6 +63,8 @@ def merge_retrieval_exports(
         if manifest.get("schema_version") != "retrieval-preparation.v1":
             raise ValueError(f"merge_unsupported_input_manifest:{directory}")
         document_id = _required_string(manifest, "document_id", "merge_document_id_required")
+        if manifest.get("identity_scheme") != DOCUMENT_IDENTITY_SCHEME:
+            raise ValueError(f"merge_requires_source-path-sha256-v1:{directory}")
         producer = _required_string(manifest, "producer", "merge_producer_required")
         if producer not in PRODUCERS:
             raise ValueError("merge_unknown_producer")

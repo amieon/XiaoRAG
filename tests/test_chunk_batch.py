@@ -74,6 +74,17 @@ def test_python_batch_continues_after_failure_and_resumes_completed_documents(tm
     assert manifest["success_count"] == 1 and manifest["skipped_count"] == 3
     assert manifest["failure_count"] == 0 and manifest["status"] == "success"
 
+    changed_ir_path = source / "甲" / "results" / "document.json"
+    changed_ir = json.loads(changed_ir_path.read_text(encoding="utf-8"))
+    changed_ir["pages"][0]["blocks"][0]["text"] = "同一路径的新内容"
+    changed_ir_path.write_text(json.dumps(changed_ir, ensure_ascii=False), encoding="utf-8")
+    stale = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
+    assert stale.returncode == 1, stale.stdout + stale.stderr
+    stale_manifest = json.loads((output / "batch-manifest.json").read_text(encoding="utf-8"))
+    assert stale_manifest["skipped_count"] == 3
+    assert [row["document"] for row in stale_manifest["documents"] if row["status"] == "failed"] == ["甲"]
+    assert "拒绝复用陈旧产物" in stale.stdout
+
 
 def test_python_batch_allows_empty_or_fully_excluded_ir_without_predictions(tmp_path):
     source = tmp_path / "输入"

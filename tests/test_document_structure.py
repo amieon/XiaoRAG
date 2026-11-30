@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import io
 import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -12,7 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 import classify_headings
-from chapter_tree.heading_classifier import HeadingExample, load_heading_examples
+from chapter_tree.heading_classifier import (
+    HeadingExample, heading_input_fingerprint, load_heading_examples,
+)
 from chapter_tree.heading_hierarchy import predict_document_structure
 from chapter_tree.tree import build_chapter_tree
 
@@ -126,9 +130,18 @@ class DocumentStructureTests(unittest.TestCase):
         classifier = FakeClassifier()
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "predictions.jsonl"
+            fingerprint_args = SimpleNamespace(
+                mode="zero-shot", model=None, local_model="fake", base_url=None,
+                max_tokens=4096, max_length=None, disable_thinking=False,
+                without_response_format=False, hierarchy_mode="none",
+            )
             completed = {
                 "block_id": "a0", "document_id": "doc_a", "label": "heading",
                 "heading_level": 1, "hierarchy_source": "document_root",
+                "input_fingerprint": heading_input_fingerprint([items[0]]),
+                "run_fingerprint": classify_headings._run_fingerprint(
+                    classifier, fingerprint_args,
+                ),
             }
             output.write_text(json.dumps(completed) + "\n", encoding="utf-8")
             arguments = [
@@ -153,6 +166,41 @@ class DocumentStructureTests(unittest.TestCase):
         self.assertEqual(classifier.seen_documents, [{"doc_b"}])
         self.assertEqual(classifier.release_memory_calls, 1)
         self.assertEqual([row["document_id"] for row in rows], ["doc_a", "doc_b"])
+
+    def test_resume_fingerprint_rejects_stale_content_model_and_incomplete_rows(self):
+        current = example("a0", "doc_a", "MYSQL", "paragraph_title")
+        fingerprint = heading_input_fingerprint([current])
+        row = {
+            "block_id": "a0", "document_id": "doc_a", "label": "heading",
+            "input_fingerprint": fingerprint, "run_fingerprint": "run-a",
+        }
+        grouped = {"doc_a": [current]}
+        self.assertEqual(
+            classify_headings._completed_checkpoint_documents([row], grouped, "run-a"),
+            {"doc_a"},
+        )
+        changed = example("a0", "doc_a", "MYSQL2", "paragraph_title")
+        with self.assertRaisesRegex(ValueError, "stale_input_or_model"):
+            classify_headings._completed_checkpoint_documents(
+                [row], {"doc_a": [changed]}, "run-a",
+            )
+        with self.assertRaisesRegex(ValueError, "stale_input_or_model"):
+            classify_headings._completed_checkpoint_documents(
+                [row], grouped, "run-b",
+            )
+        with self.assertRaisesRegex(ValueError, "incomplete_or_duplicate"):
+            classify_headings._completed_checkpoint_documents(
+                [row, row], grouped, "run-a",
+            )
+
+    def test_heading_fingerprint_ignores_experiment_directory_but_not_model_input(self):
+        first = example("a0", "doc_a", "正文", "text")
+        moved = replace(
+            first, source_page_result="another-experiment/page_result.json",
+        )
+        self.assertEqual(
+            heading_input_fingerprint([first]), heading_input_fingerprint([moved]),
+        )
 
     def test_native_only_json_ir_is_loaded_for_qwen_without_duplicating_ocr_pages(self):
         with tempfile.TemporaryDirectory() as temporary:

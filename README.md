@@ -12,6 +12,7 @@ DocumentIR → 知识单元构建（语义树、知识单元、证据定位） �
 ## 代码结构
 
 ```text
+src/document_identity.py  # 路径定逻辑文档；原件 SHA-256 只定内容版本
 src/chapter_tree/
   reading_order.py        # 保留上游区域顺序并生成审计元数据，不做坐标重排
   context.py              # 构造前后 crop 原文窗口
@@ -54,6 +55,7 @@ src/doc_parser/
   runtime_pool.py         # 显存准入、页级并行、顺序回收
   orchestration.py        # 文件/文件夹入口、CPU 并行、失败隔离、知识单元主链接入
   document_ir.py          # 核心 IR 数据模型与校验
+  text_diff.py            # 稳定块文本对齐、字符编辑与全文 unified diff
   knowledge_units.py      # 标题栈、题注合并、长度切分、位置表与硬校验
 scripts/
   run_parser.py                # 解析生产 CLI，可直接生成知识单元
@@ -61,6 +63,7 @@ scripts/
   diff_recent_versions.py      # 输出最近两个 revision 的文本或 JSON 差异
   diff_heading_predictions.py  # 按 block_id 比较两次标题／层级预测，忽略路径噪声
   diff_chapter_trees.py        # 归一化 document_id 后比较两版章节树的真实字段差异
+  diff_document_texts.py       # 两版 DocumentIR 全文、稳定块文本和字符级编辑比较
   build_knowledge_units.py     # 已有 DocumentIR 的独立/批量知识单元 CLI
   light_ocr_worker.py          # 常驻轻量 OCR 子进程
   benchmark_parser.py          # 预热、重复计时、源码快照与实验清单
@@ -85,6 +88,22 @@ config/
   knowledge_units.json    # 知识单元切分与复核参数
 tests/                        # 无模型单元与 CLI 端到端测试
 ```
+
+## 当前身份模型与破坏性切换
+
+当前版本已一次性废弃“原件 SHA-256 派生 document_id”的旧产物，不做读取兼容或自动迁移：
+
+```text
+规范化原始绝对路径 → identity_scheme=source-path-sha256-v1 → 稳定 document_id
+document_id＋页号／块序号 → page_id／block_id
+原件 SHA-256 → content_hash／source_sha256 → 内容版本与 unchanged／revision 判断
+真实模型输入＋模型／生成／层级配置 → Qwen 续跑指纹
+DocumentIR＋该文档预测＋切块／层级配置 → 切块续跑指纹
+```
+
+因此，同一路径的小改不再引发全局 ID 换血；但位置 ID 不是跨版本语义块身份，OCR 增删、重排或重新分块后，对应位置的块仍可能变化。`section_id` 暂时仍按当版节点创建顺序生成，不冒充跨版稳定章节身份。
+
+**本次切换必须使用全新的解析、预测、切块、检索导出、索引、数据库 schema 和版本库目录。** 旧 JSONL、旧 chunks、旧检索导出及旧版本库不能混入新主线；缺少新身份字段或指纹的检查点会失败关闭。程序不会自动删除用户旧文件，也不会改写原始文档。若中途中断，只能对同一轮新产物使用 `--resume`；输入或配置发生变化时换新输出目录重跑。
 
 ## 安装与无模型预处理
 
@@ -246,7 +265,7 @@ AutoAWQ 与 PyTorch／Transformers 存在版本耦合，安装器若试图大幅
 
 层级提示词不再用不存在的 `h003` 作输出示例，避免小模型照抄。流式请求只向模型提供当前标题文本，不提供当前 `hXXX` 编号；该编号仅留在程序内部用于映射和诊断，避免模型把自己选成父节点。模型能看到的父节点 ID 仅来自 `active_path`。若模型仍返回非法父节点或非法 JSON，程序会把当前标题、真实 `block_id` 和合法候选 ID 回喂，默认最多纠正重试 2 次；纠正提示不包含当前标题编号、虚构或占位 `parent_id`。只有返回活动路径中的已有 ID 才接受，持续非法仍失败关闭，并在异常中列出诊断信息，不会静默改挂 root。重试日志会输出到终端。
 
-层级预测按文档落盘：每份文档完整分类和恢复层级后立即写入目标 JSONL 并 flush，终端打印 `checkpoint saved`。任务中断后，对同一输入、模型、参数和输出文件增加 `--resume`，程序会读取已完成 `document_id` 并跳过，只处理剩余文档；不会把不同实验混入同一检查点。非续跑模式仍拒绝覆盖已有输出。
+层级预测按文档落盘：每份文档完整分类和恢复层级后立即写入目标 JSONL 并 flush，终端打印 `checkpoint saved`。每行同时保存 `input_fingerprint` 与 `run_fingerprint`：前者绑定该文档全部真实模型输入但排除实验目录路径，后者绑定模型、端点摘要和层级／生成参数。任务中断后，对同一输入、模型、参数和输出文件增加 `--resume`，只有块集合完整且两个指纹都相同的文档才跳过；内容、模型配置变化或检查点行不完整都会明确失败，不会复用陈旧预测。旧版没有指纹的预测文件不能续跑。非续跑模式仍拒绝覆盖已有输出。
 
 批量预测文件可直接传给任一单文档切块命令；下游只读取当前 `document_id` 的预测，旧版缺少 `document_id` 的预测仍执行严格未知块校验：
 
@@ -342,7 +361,7 @@ DOCX 自动列表项及显式续段、表格、公式和代码保持原子单元
 python scripts/build_chunks_batch.py --input var/full-exp01 --predictions var/full-exp01/heading-qwen-streaming-gpu04.jsonl --output-root var/full-exp01/chunks-qwen-gpu05 --mode hybrid
 ```
 
-根目录的 `batch-manifest.json` 保存输入、预测 SHA256、每份文档状态和错误。若文档已有不完整的失败目录，程序不会自动删除或复用；换一个新 `--output-root` 即可。仍有正文块而预测缺失或覆盖不完整时失败关闭，并报告缺失数量和块 ID，不静默退回无 Qwen 的建树。真正的空 IR，或所有块均被明确排除的文档，没有可预测正文，可以合法输出零 parent／child 并通过完整性校验。新增检查文件后，DocumentIR 数量可以大于旧预测覆盖数；先用同一 `classify_headings.py --resume` 补齐新增文档，再续跑批量切块。
+根目录的 `batch-manifest.json` 保存输入、预测 SHA256、每份文档状态和错误。`self_check.json` 另存 `checkpoint_fingerprint`，绑定当前 DocumentIR、该文档预测及切块／层级配置；只有完整性通过且指纹一致才跳过，指纹变化会拒绝陈旧产物并要求新输出目录。若文档已有不完整的失败目录，程序不会自动删除或复用；换一个新 `--output-root` 即可。仍有正文块而预测缺失或覆盖不完整时失败关闭，并报告缺失数量和块 ID，不静默退回无 Qwen 的建树。真正的空 IR，或所有块均被明确排除的文档，没有可预测正文，可以合法输出零 parent／child 并通过完整性校验。新增检查文件后，DocumentIR 数量可以大于旧预测覆盖数；先用同一 `classify_headings.py --resume` 补齐新增文档，再续跑批量切块。
 
 输出 `chunks.jsonl`（全部 parent 在前、child 在后）、`chapter-tree.json`、`preprocessing.json`、`decision.json` 和 `self_check.json`。对带 `source_path`／`content_hash` 的正式 DocumentIR，还会输出 `source.json` 和 `source/original.<扩展名>`：原件在切块时固定，清单记录规范化原始路径、SHA-256、快照相对路径和字节数；当前原件与 DocumentIR 哈希不一致时失败，不生成可发布构建包。每个 group 必定有一个 parent 和至少一个 child；短组父子正文相同是正常行为。Qwen 预测先按完整 IR 校验，真正不存在的块 ID 仍然失败；页眉、页脚、目录等已排除块上的合法预测不会送入章节树，数量记录在 `decision.json` 的 `prediction_input_count` 和 `prediction_excluded_count`。空字符串 IR 块不参与 CDC 文本渲染，以免产生仅含分隔符的伪正文；其原始来源通过 `source_only_empty_block_ids` 挂到同组 child，不增加检索文字。校验器会检查正文切片无缝无重叠、父子成员、来源定位、字符区间和 JSON Pointer；`child_source_coverage` 失败时会报告 parent、缺失块和多余块。PPT／Excel 继续走显式格式通道，不套章节树。
 
@@ -385,7 +404,7 @@ python scripts/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu
 .venv\Scripts\python.exe scripts\merge_retrieval_units.py --inputs "var\retrieval-units-docA" "var\retrieval-units-docB" "var\retrieval-units-docA-senior" --output "var\retrieval-merged-exp01"
 ```
 
-输入顺序就是合并后的记录顺序，所有记录原样保留。同一文档可以同时包含 `chapter_tree` 和 `senior_strategy` 两套结果；同一 `producer+document_id` 重复输入会被拒绝，避免误把两个版本混入同一索引。合并器还检查输入清单与数量、记录 schema、document/producer 一致性、unit／parent 全局 ID 冲突、悬空 parent、跨文档错误父子引用和无 child 的 parent。全部校验通过后才开始写出，输出目录必须为空。
+输入顺序就是合并后的记录顺序，所有记录原样保留。每份输入清单必须显式标记 `identity_scheme=source-path-sha256-v1`，旧导出直接拒绝。同一文档可以同时包含 `chapter_tree` 和 `senior_strategy` 两套结果；同一 `producer+document_id` 重复输入会被拒绝，避免误把两个版本混入同一索引。合并器还检查输入清单与数量、记录 schema、document/producer 一致性、unit／parent 全局 ID 冲突、悬空 parent、跨文档错误父子引用和无 child 的 parent。全部校验通过后才开始写出，输出目录必须为空。
 
 输出仍是 `retrieval-units.jsonl`、`retrieval-parents.jsonl` 和 `manifest.json`。清单记录每个输入的文档、producer、源 chunks 哈希和数量，以及总文档数、producer 分布和 `merge_complete=True`，可以直接作为下一步建库输入：
 
@@ -622,7 +641,7 @@ py -3.12 -m venv .venv-ocr
 .venv\Scripts\python.exe scripts\diff_heading_predictions.py --old "var\build-exp01\headings.jsonl" --new "var\build-exp02\headings.jsonl" --json --output "var\heading-diff.json"
 ```
 
-`prediction_changed_block_count=0` 且存在共同块时，表示共同块的模型预测字段一致，即使原始文件路径不同；非零时可直接查看 `label`、`heading_level`、`hierarchy_parent_id` 等字段的新旧值。带层级字段时 `heading_level` 归入层级差异，否则归入标题分类。当前解析器的 `document_id` 取自原件 SHA-256 前 16 位，原件小改也会使文档、页、块及 parent 引用中的 ID 全部变化；若大量块仅新增／仅旧版，说明块身份或上游 IR 没有对齐，不能把无法配对的块算成模型预测变化。零共同块时文本和 JSON 会明确报告 `no_common_blocks／无法判断`，不会声称预测一致，也不会按行号猜测对应关系。`--include-source-paths` 可恢复路径字段的普通比较；`--output` 不覆盖已有文件，两个输入始终只读。要严格隔离 Qwen，仍应让两次 `classify_headings.py` 消费同一个已固定的 `parsed` 目录，而不是重新解析 DOCX。
+`prediction_changed_block_count=0` 且存在共同块时，表示共同块的模型预测字段一致，即使原始文件路径不同；非零时可直接查看 `label`、`heading_level`、`hierarchy_parent_id` 等字段的新旧值。带层级字段时 `heading_level` 归入层级差异，否则归入标题分类。当前解析器和 DOCX 专线都以规范化原始绝对路径生成稳定 `document_id`，因此同一路径的 `MYSQL → MYSQL2` 小改不会再换血文档、页、块及 parent 引用；块数量、页序或重新分块发生真实变化时，仍只会增删对应位置块。若大量块仅新增／仅旧版，说明块身份或上游 IR 没有对齐，不能把无法配对的块算成模型预测变化。零共同块时文本和 JSON 会明确报告 `no_common_blocks／无法判断`，不会声称预测一致，也不会按行号猜测对应关系。`--include-source-paths` 可恢复路径字段的普通比较；`--output` 不覆盖已有文件，两个输入始终只读。要严格隔离 Qwen，仍应让两次 `classify_headings.py` 消费同一个已固定的 `parsed` 目录，而不是重新解析 DOCX。
 
 两版 `chapter-tree.json` 的 raw diff 也会被同一文档 ID 换血放大，因为节点、父子引用、块决策和警告会反复引用它。使用章节树比较器：
 
@@ -632,9 +651,31 @@ py -3.12 -m venv .venv-ocr
 
 它只在两份内存副本中把各自的 `document_id` 子串归一为同一个占位符，再递归比较剩余 JSON；不改写章节树，不按标题相似度或行号猜对应关系，也不抹掉 section 序号、标题、层级、title_path、stats 等真实变化。`normalized_equal=true` 表示除该 ID 外完全一致；否则逐条给出 JSON Pointer、旧值和新值。它回答的是“去掉已知 ID 噪声后还有哪些字段不同”，不会把所有非 ID 差异自动判为语义错误。可用 `--limit` 控制文本展开数量，或用 `--json --output "var\chapter-tree-diff.json"` 保存不覆盖的完整报告。
 
+标题和章节树不变后，可继续比较两版解析后的全文。不要直接 diff DOCX 二进制或整份 DocumentIR JSON；`diff_document_texts.py` 只读取正文块，按稳定 `block_id` 统计改文本、新增、删除和阅读顺序变化，并按页号／`reading_order` 拼接全文生成 unified diff：
+
+```bat
+.venv\Scripts\python.exe scripts\diff_document_texts.py --old "var\build-sql-exp03\parsed\documents\sql.docx\results\document.json" --new "var\build-sql-exp04\parsed\documents\sql.docx\results\document.json"
+```
+
+例如 `MYSQL → MYSQL2` 会同时报告共同块 203、改文本块 1，以及该块 `insert 旧[5,5] "" → 新[5,6] "2"`，终端后半部分显示 `-MYSQL`／`+MYSQL2`。`character_edits` 的区间是各块原文的 Unicode 字符区间；全文拼接时块间加入一个换行，不混入 bbox、模型响应、配置等 JSON 元数据。原件 DOCX 容器哈希变化但抽取正文相同，会明确显示“全文文本完全一致”。两版必须是同一稳定 `document_id`，不按行号猜测不同逻辑文档的对应关系。
+
+保存人读 `.diff` 报告：
+
+```bat
+.venv\Scripts\python.exe scripts\diff_document_texts.py --old "var\build-sql-exp03\parsed\documents\sql.docx\results\document.json" --new "var\build-sql-exp04\parsed\documents\sql.docx\results\document.json" --output "var\sql-full-text.diff"
+```
+
+保存包含所有变化块、增删块、字符编辑和 unified diff 的 JSON：
+
+```bat
+.venv\Scripts\python.exe scripts\diff_document_texts.py --old "var\build-sql-exp03\parsed\documents\sql.docx\results\document.json" --new "var\build-sql-exp04\parsed\documents\sql.docx\results\document.json" --json --output "var\sql-full-text.json"
+```
+
+`--context` 控制 unified diff 上下文行数，`--limit` 控制摘要最多展开的变化／增删块数。`--output` 不覆盖已有文件，两个输入始终只读。该工具要求 DocumentIR 显式携带 `identity_scheme=source-path-sha256-v1`，不消费旧身份产物。
+
 ## 版本与增量管理：完整快照与向量复用
 
-当前实现的是普通线性版本：构建清单中同一规范化绝对路径对应同一个 `document_key`，固定原件 SHA-256 变化时发布下一 `revision`，从 `r000000` 开始；路径和原件内容都未变则返回 `status=unchanged`，不创建版本、不复制向量。移动或改名默认是新文档，后续若需保留身份应显式换绑，不能仅凭内容猜测。
+当前实现的是普通线性版本：解析器与版本库共用 `src/document_identity.py`，同一规范化绝对路径对应同一个 `document_key/document_id`，固定原件 SHA-256 只作为 `content_hash/source_sha256`；原件内容变化时发布下一 `revision`，从 `r000000` 开始；路径和原件内容都未变则返回 `status=unchanged`，不创建版本、不复制向量。移动或改名默认是新文档，后续若需保留身份应显式换绑，不能仅凭内容猜测。DocumentIR 0.2、原件快照与导出清单显式携带 `identity_scheme=source-path-sha256-v1`，发布器同时校验 `document_id == document_key_for_source(source_path)`。
 
 每次发布只消费一份自包含、已在构建期完成向量化的单文档 `retrieval-preparation.v1` 导出。`--input` 同时提供原始路径、原件哈希、固定原件、全部 units／parents、预计算 NPY 向量和清单；发布器不接受 `--source`、`--model` 或设备参数，不加载模型，也不读取外部“当前源文件”。`--input` 只读，`--store` 是唯一写入位置，旧版本由版本库自己的 `current.json` 自动提供，不需要传入旧结果目录：
 
@@ -764,7 +805,8 @@ ZIP/TAR 使用 `archive_security.py` 中的单一公开入口 `iter_archive_docu
 
 ## 验证状态与当前边界
 
-- 当前全量回归为 237 项测试及 18 个子测试通过，新增四种交互模式的路由、单路 Top-K 参数隔离、BM25 无数据库／无嵌入模型运行、dense 无本地索引运行、模式必需参数拒绝和旧命令自动兼容回归；同时覆盖 Cross-Encoder 默认离线、显式下载、query／document 成对批处理、标量分数校验、非有限分数拒绝、重排后保留 RRF 原排名，以及交互流程先取 RRF Top-30 再输出重排 Top-10 的回归；同时覆盖 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双生产者统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
+- 全文比较回归覆盖：`MYSQL → MYSQL2` 的稳定块对齐与字符插入区间、原件容器哈希变化但全文相同、同 ID 块重排、真实增删块、不同逻辑文档拒绝、文本／JSON 报告与输入只读。路径身份回归覆盖：同一路径 `MYSQL → MYSQL2` 后 document/page/block ID 不变而原件 `content_hash` 改变；Qwen 续跑拒绝内容、模型配置变化和不完整检查点，且实验目录不参与输入指纹；批量切块拒绝陈旧 IR；合并与发布拒绝未标记路径身份的旧导出，发布也拒绝接入既存旧版本链；原件 SHA 仍控制 unchanged／新 revision，未变 child 继续复用 `vector_ref`。
+- 当前全量回归为 248 项测试及 18 个子测试通过，新增四种交互模式的路由、单路 Top-K 参数隔离、BM25 无数据库／无嵌入模型运行、dense 无本地索引运行、模式必需参数拒绝和旧命令自动兼容回归；同时覆盖 Cross-Encoder 默认离线、显式下载、query／document 成对批处理、标量分数校验、非有限分数拒绝、重排后保留 RRF 原排名，以及交互流程先取 RRF Top-30 再输出重排 Top-10 的回归；同时覆盖 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双生产者统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
 - 自包含版本发布回归覆盖：切块与导出携带固定原件、外部原件后续变化不影响已构建输入、缺失或篡改原件失败关闭、发布前后 input 全文件哈希不变、store 不能嵌套在 input 内，以及只传新 input＋store 时自动读取旧版本并复用向量。
 - 构建期向量化回归覆盖：离线假模型导出、重复正文去重编码、NPY 形状与 dtype、`vector_ref` 绑定、批量合并去重与冲突拒绝；发布回归覆盖纯文本导出拒绝、缺向量、错误引用、非法形状／dtype／非有限数值失败关闭，以及换模型时不复用旧向量。发布 CLI 只接收 input＋store，测试未加载真实嵌入模型，也不代表真实模型精度。
 - 四阶段编排与版本比较回归覆盖：阶段顺序、参数传递、失败即停、新输出目录、可选逐文档发布、独立 OCR 解释器仅作用于 parse、最近两版增删移动、重复正文位置优先匹配、CLI JSON／文本输出及版本库只读。headings 结构化比较另覆盖路径剥离、行顺序、分类与层级分类、块增删、零共同块与 document_id 换血的不可判定报告、无层级时的 heading_level 归类、重复／缺失 block_id 失败关闭、输入只读和报告不覆盖；章节树比较覆盖纯 document_id 换血归零、MYSQL 单字符小改仅保留 title／title_path 差异、真实新增标题节点不被归一化抹掉、JSON Pointer 报告与 CLI 只读／不覆盖。小样本只验证构建编排和差异数据流，真实 OCR、Qwen 与嵌入模型仍需用本机模型和小数据集运行。

@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from doc_chunking.engine import write_source_snapshot
+from document_identity import DOCUMENT_IDENTITY_SCHEME, document_key_for_source
 from hybrid_retrieval.adapter import adapt_structural_chunks
 
 
@@ -48,10 +49,19 @@ def chunks():
     return [parent, child]
 
 
-def attach_original(chunks_path: Path, document_id: str, original: Path, text: str):
+def attach_original(chunks_path: Path, original: Path, text: str):
     original.write_text(text, encoding="utf-8")
+    document_id = document_key_for_source(original)
+    records = [json.loads(line) for line in chunks_path.read_text(encoding="utf-8").splitlines()]
+    for record in records:
+        record["document_id"] = document_id
+    chunks_path.write_text(
+        "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records),
+        encoding="utf-8",
+    )
     return write_source_snapshot({
-        "document_id": document_id, "source_path": str(original.resolve()),
+        "document_id": document_id, "identity_scheme": DOCUMENT_IDENTITY_SCHEME,
+        "source_path": str(original.resolve()),
         "content_hash": hashlib.sha256(original.read_bytes()).hexdigest(),
     }, {}, chunks_path.parent)
 
@@ -145,7 +155,7 @@ def test_export_cli_round_trip(tmp_path):
     source = tmp_path / "chunks.jsonl"
     source.write_text("".join(json.dumps(item, ensure_ascii=False) + "\n" for item in chunks()), encoding="utf-8")
     original = tmp_path / "受管原文.txt"
-    attach_original(source, "doc1", original, "用于发布的完整原件")
+    attach_original(source, original, "用于发布的完整原件")
     policy = tmp_path / "security.json"
     policy.write_text(json.dumps(SECURITY, ensure_ascii=False), encoding="utf-8")
     output = tmp_path / "out"
@@ -182,7 +192,7 @@ def test_export_cli_batch_uses_only_passed_nonempty_documents_and_merges(tmp_pat
         }), encoding="utf-8")
         if records and any(record.get("text") for record in records):
             attach_original(
-                directory / "chunks.jsonl", records[0]["document_id"],
+                directory / "chunks.jsonl",
                 tmp_path / f"{name}-原件.txt", f"{name}的完整原件",
             )
 
@@ -226,7 +236,10 @@ def test_export_cli_batch_uses_only_passed_nonempty_documents_and_merges(tmp_pat
     units = [json.loads(line) for line in (
         output / "merged" / "retrieval-units.jsonl"
     ).read_text(encoding="utf-8").splitlines()]
-    assert {item["document_id"] for item in units} == {"doc1", "doc2"}
+    assert {item["document_id"] for item in units} == {
+        document_key_for_source(tmp_path / "甲-原件.txt"),
+        document_key_for_source(tmp_path / "乙-原件.txt"),
+    }
     batch = json.loads((output / "batch-manifest.json").read_text(encoding="utf-8"))
     assert {item["reason"] for item in batch["skipped_documents"]} == {
         "integrity_not_passed", "empty_chunk_file", "upstream_chunk_failed",
@@ -246,7 +259,7 @@ def test_export_cli_precomputes_content_addressed_vectors_offline_and_deduplicat
         json.dumps(item, ensure_ascii=False) + "\n" for item in records
     ), encoding="utf-8")
     original = tmp_path / "向量原件.txt"
-    attach_original(source, "doc1", original, "包含预计算向量的完整原件")
+    attach_original(source, original, "包含预计算向量的完整原件")
     policy = tmp_path / "security.json"
     policy.write_text(json.dumps(SECURITY, ensure_ascii=False), encoding="utf-8")
 

@@ -18,6 +18,7 @@ from hybrid_retrieval.embedding import (
     VECTOR_STORE_VERSION, content_addressed_vector_ref, text_content_hash,
 )
 from hybrid_retrieval.index import read_jsonl
+from document_identity import DOCUMENT_IDENTITY_SCHEME, document_key_for_source
 
 
 VERSION_SCHEMA = "document-knowledge-version.v1"
@@ -46,9 +47,7 @@ def _write_jsonl(path: Path, records) -> None:
 
 
 def _document_key(source: Path) -> str:
-    # 默认路径即逻辑文档身份；移动／改名需要后续显式换绑，不能靠内容猜测。
-    normalized = os.path.normcase(str(source.resolve()))
-    return "doc_" + _sha256_bytes(normalized.encode("utf-8"))[:16]
+    return document_key_for_source(source)
 
 
 def _current(document_root: Path) -> dict[str, Any] | None:
@@ -96,6 +95,10 @@ def _read_export(export_dir: Path):
     snapshot = manifest.get("source_snapshot")
     if not isinstance(source_path, str) or not source_path or not Path(source_path).is_absolute():
         raise ValueError("versioning_source_path_must_be_absolute")
+    if manifest.get("identity_scheme") != DOCUMENT_IDENTITY_SCHEME:
+        raise ValueError("versioning_requires_source-path-sha256-v1")
+    if document_id != document_key_for_source(source_path):
+        raise ValueError("versioning_export_document_identity_mismatch")
     if not isinstance(source_sha256, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", source_sha256):
         raise ValueError("versioning_source_sha256_invalid")
     source_sha256 = source_sha256.lower()
@@ -261,6 +264,11 @@ def publish_version(export_dir: str | Path, store: str | Path) -> dict[str, Any]
             raise ValueError("versioning_unpublished_versions_require_repair")
         if current is not None:
             current_manifest = json.loads((_version_dir(document_root, current["revision"]) / "manifest.json").read_text(encoding="utf-8-sig"))
+            if (
+                current_manifest.get("identity_scheme") != DOCUMENT_IDENTITY_SCHEME
+                or current_manifest.get("document_id") != document_key
+            ):
+                raise ValueError("versioning_existing_store_requires_source-path-sha256-v1")
             if current_manifest["source_sha256"] == source_sha256:
                 return {**current_manifest, "status": "unchanged"}
             revision = int(current["revision"]) + 1
@@ -306,7 +314,9 @@ def publish_version(export_dir: str | Path, store: str | Path) -> dict[str, Any]
         version_id = f"{document_key}:r{revision:06d}:{source_sha256[:16]}"
         manifest = {
             "schema_version": VERSION_SCHEMA, "status": "created",
-            "document_key": document_key, "source_path": source_path, "source_sha256": source_sha256,
+            "document_key": document_key, "document_id": document_key,
+            "identity_scheme": DOCUMENT_IDENTITY_SCHEME,
+            "source_path": source_path, "source_sha256": source_sha256,
             "source_snapshot": export_manifest["source_snapshot"],
             "revision": revision, "version_id": version_id,
             "previous_version_id": current["version_id"] if current else None,

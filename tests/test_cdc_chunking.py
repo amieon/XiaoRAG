@@ -101,9 +101,15 @@ class TinyEmbedder:
 def write_export(root: Path, name: str, result, source: Path, embedder) -> Path:
     output = root / name
     output.mkdir()
+    from document_identity import DOCUMENT_IDENTITY_SCHEME, document_key_for_source
     source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    document_id = document_key_for_source(source)
+    result["document_id"] = document_id
+    for chunk in result["parents"] + result["children"]:
+        chunk["document_id"] = document_id
     source_metadata = write_source_snapshot({
-        "document_id": "chunks", "source_path": str(source.resolve()), "content_hash": source_hash,
+        "document_id": document_id, "identity_scheme": DOCUMENT_IDENTITY_SCHEME,
+        "source_path": str(source.resolve()), "content_hash": source_hash,
     }, {}, output)
     chunks = result["parents"] + result["children"]
     adapted = adapt_structural_chunks(
@@ -121,7 +127,8 @@ def write_export(root: Path, name: str, result, source: Path, embedder) -> Path:
             "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records), encoding="utf-8",
         )
     (output / "manifest.json").write_text(json.dumps({
-        "schema_version": "retrieval-preparation.v1", "document_id": "chunks",
+        "schema_version": "retrieval-preparation.v1", "document_id": document_id,
+        "identity_scheme": DOCUMENT_IDENTITY_SCHEME,
         "producer": "chapter_tree", "unit_count": len(adapted["retrieval_units"]),
         "parent_count": len(adapted["parents"]),
         "source_path": source_metadata["source_path"],

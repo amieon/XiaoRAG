@@ -11,6 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from document_identity import DOCUMENT_IDENTITY_SCHEME
 from hybrid_retrieval.embedding import attach_content_addressed_vectors, text_content_hash
 from hybrid_retrieval.merge import merge_retrieval_exports
 
@@ -51,6 +52,7 @@ def write_export(
     (output / "retrieval-parents.jsonl").write_text(json.dumps(parent, ensure_ascii=False) + "\n", encoding="utf-8")
     (output / "manifest.json").write_text(json.dumps({
         "schema_version": "retrieval-preparation.v1", "document_id": document_id,
+        "identity_scheme": DOCUMENT_IDENTITY_SCHEME,
         "producer": producer, "source_chunks_sha256": "abc",
         "unit_count": 1, "parent_count": 1,
         "vectorization_performed": embedder is not None, **vectorization,
@@ -173,3 +175,13 @@ def test_vectorized_merge_rejects_conflicts_and_mixed_contracts(tmp_path):
     plain = write_export(tmp_path, "four", "doc4", "chapter_tree")
     with pytest.raises(ValueError, match="merge_mixed_vectorization_state"):
         merge_retrieval_exports([first, plain], tmp_path / "mixed-output")
+
+
+def test_merge_rejects_export_without_explicit_path_identity(tmp_path):
+    legacy = write_export(tmp_path, "legacy", "doc1", "chapter_tree")
+    manifest_path = legacy / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest.pop("identity_scheme")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="requires_source-path-sha256-v1"):
+        merge_retrieval_exports([legacy], tmp_path / "out")

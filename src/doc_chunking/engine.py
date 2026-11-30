@@ -12,6 +12,7 @@ from typing import Any
 
 from chapter_tree.tree import ChapterTreeConfig, build_chapter_tree
 from chapter_tree.groups import chapter_tree_to_groups
+from document_identity import DOCUMENT_IDENTITY_SCHEME, document_key_for_source
 
 from .cdc import split_cdc
 from .model import normalize_document, unique_refs
@@ -67,6 +68,10 @@ def write_source_snapshot(ir: dict, source_manifest: dict | None, output: Path) 
         raise ValueError("original_source_hash_claim_mismatch")
 
     source = Path(source_path).resolve()
+    if ir.get("identity_scheme") != DOCUMENT_IDENTITY_SCHEME:
+        raise ValueError("source_snapshot_requires_source-path-sha256-v1")
+    if ir.get("document_id") != document_key_for_source(source):
+        raise ValueError("source_snapshot_document_identity_mismatch")
     if not source.is_file():
         raise ValueError("source_snapshot_original_file_missing")
     actual_hash = _sha256_file(source)
@@ -81,6 +86,7 @@ def write_source_snapshot(ir: dict, source_manifest: dict | None, output: Path) 
     metadata = {
         "schema_version": SOURCE_SNAPSHOT_SCHEMA,
         "document_id": ir["document_id"],
+        "identity_scheme": DOCUMENT_IDENTITY_SCHEME,
         "source_path": str(source),
         "source_sha256": actual_hash,
         "source_snapshot": {
@@ -107,6 +113,10 @@ def read_source_snapshot(directory: Path) -> tuple[dict, Path]:
     snapshot = metadata.get("source_snapshot")
     if not isinstance(source_path, str) or not source_path:
         raise ValueError("source_snapshot_source_path_required")
+    if metadata.get("identity_scheme") != DOCUMENT_IDENTITY_SCHEME:
+        raise ValueError("source_snapshot_requires_source-path-sha256-v1")
+    if metadata.get("document_id") != document_key_for_source(source_path):
+        raise ValueError("source_snapshot_document_identity_mismatch")
     if not isinstance(source_hash, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", source_hash):
         raise ValueError("source_snapshot_invalid_sha256")
     if not isinstance(snapshot, dict):

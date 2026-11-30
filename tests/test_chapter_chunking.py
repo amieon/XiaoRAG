@@ -153,7 +153,10 @@ def test_chunk_cli_emits_structural_chunks_and_tree(tmp_path):
     ir = ir_with_texts([("b0", "第一章 总则", {}), ("b1", "第一条 正文。", {})])
     original = tmp_path / "original.txt"
     original.write_text("完整原始文件", encoding="utf-8")
+    from document_identity import DOCUMENT_IDENTITY_SCHEME, document_key_for_source
     ir["source_path"] = str(original.resolve())
+    ir["identity_scheme"] = DOCUMENT_IDENTITY_SCHEME
+    ir["document_id"] = document_key_for_source(original)
     ir["content_hash"] = hashlib.sha256(original.read_bytes()).hexdigest()
     source = tmp_path / "document.json"
     source.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")

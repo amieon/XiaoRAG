@@ -24,6 +24,7 @@ from .pipeline import (
     PageParseResult,
 )
 from .runtime_pool import PageRuntimePool, resolve_cpu_workers
+from document_identity import document_key_for_source
 
 
 BATCH_SCHEMA_VERSION = "document-folder-batch.v2"
@@ -193,7 +194,7 @@ def run_document(
         source, output_root, dpi=dpi, office_converter=office_converter, max_pages=max_pages,
     )
     _progress(f"prepared {source.name}: visual_pages={prepared.get('page_count', 0)}")
-    document_id = "doc_" + prepared["source_sha256"][:16]
+    document_id = document_key_for_source(source)
     page_inputs = _collect_pages(output_root)
     results_root = output_root / "results"
     results_root.mkdir(parents=True, exist_ok=True)

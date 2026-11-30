@@ -10,6 +10,8 @@ python scripts/classify_headings.py --input var/parsed --mode transformer --mode
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,13 +23,60 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from chapter_tree.heading_classifier import (
-    TransformerHeadingClassifier, load_heading_examples,
+    TransformerHeadingClassifier, heading_input_fingerprint, load_heading_examples,
 )
 from chapter_tree.heading_hierarchy import HIERARCHY_MODES, predict_document_structure
 from chapter_tree.local_hf_classifier import LocalHFHeadingClassifier
 from chapter_tree.native_classifier import NativeHeadingClassifier
 from chapter_tree.zero_shot_classifier import OpenAICompatibleHeadingClassifier
 from doc_parser.native_text import reflow_native_documents
+
+
+CHECKPOINT_CONTRACT = "heading-checkpoint.v2"
+
+
+def _run_fingerprint(classifier, args) -> str:
+    endpoint = args.base_url or os.environ.get("HEADING_MODEL_BASE_URL", "")
+    payload = {
+        "contract": CHECKPOINT_CONTRACT,
+        "mode": args.mode,
+        "classifier": type(classifier).__name__,
+        "model": getattr(classifier, "model", args.model),
+        "local_model": str(Path(args.local_model).resolve()) if args.local_model else None,
+        "remote_endpoint_sha256": hashlib.sha256(endpoint.encode("utf-8")).hexdigest() if endpoint else None,
+        "max_tokens": args.max_tokens,
+        "max_length": args.max_length,
+        "disable_thinking": args.disable_thinking,
+        "use_response_format": not args.without_response_format,
+        "hierarchy_mode": args.hierarchy_mode,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _completed_checkpoint_documents(resumed, grouped, run_fingerprint: str) -> set[str]:
+    """只跳过完整且输入／模型配置完全一致的文档；其余一律失败关闭。"""
+    rows_by_document = defaultdict(list)
+    for row in resumed:
+        rows_by_document[row["document_id"]].append(row)
+    completed = set()
+    for document_id, rows in rows_by_document.items():
+        current = grouped.get(document_id)
+        if not current:
+            raise ValueError(f"heading_resume_document_not_in_current_input:{document_id}")
+        input_fingerprint = heading_input_fingerprint(current)
+        if any(
+            row.get("input_fingerprint") != input_fingerprint
+            or row.get("run_fingerprint") != run_fingerprint
+            for row in rows
+        ):
+            raise ValueError(f"heading_resume_stale_input_or_model:{document_id}")
+        expected_ids = [item.block_id for item in current]
+        actual_ids = [row.get("block_id") for row in rows]
+        if len(actual_ids) != len(set(actual_ids)) or set(actual_ids) != set(expected_ids):
+            raise ValueError(f"heading_resume_incomplete_or_duplicate_document:{document_id}")
+        completed.add(document_id)
+    return completed
 
 
 def main() -> None:
@@ -86,7 +135,6 @@ def main() -> None:
                 if not isinstance(row, dict) or not isinstance(row.get("document_id"), str):
                     raise ValueError(f"Invalid resume prediction at line {line_number}")
                 resumed_predictions.append(row)
-    completed_document_ids = {row["document_id"] for row in resumed_predictions}
     examples = load_heading_examples(args.input)
     if args.mode == "native":
         classifier = NativeHeadingClassifier()
@@ -114,12 +162,16 @@ def main() -> None:
         classifier = TransformerHeadingClassifier(
             args.model, device=args.device, max_length=args.max_length,
         )
+    grouped = defaultdict(list)
+    for example in examples:
+        grouped[example.document_id].append(example)
+    run_fingerprint = _run_fingerprint(classifier, args)
+    completed_document_ids = _completed_checkpoint_documents(
+        resumed_predictions, grouped, run_fingerprint,
+    )
     output.parent.mkdir(parents=True, exist_ok=True)
     predictions = list(resumed_predictions)
     if args.hierarchy_mode:
-        grouped = {}
-        for example in examples:
-            grouped.setdefault(example.document_id, []).append(example)
         with output.open("a" if args.resume else "x", encoding="utf-8") as stream:
             for document_id, document_examples in grouped.items():
                 if document_id in completed_document_ids:
@@ -130,7 +182,12 @@ def main() -> None:
                         document_examples, classifier,
                         batch_size=args.batch_size, hierarchy_mode=args.hierarchy_mode,
                     )
+                    input_fingerprint = heading_input_fingerprint(document_examples)
                     for prediction in document_predictions:
+                        prediction.update({
+                            "input_fingerprint": input_fingerprint,
+                            "run_fingerprint": run_fingerprint,
+                        })
                         stream.write(json.dumps(prediction, ensure_ascii=False) + "\n")
                     stream.flush()
                 finally:
@@ -146,6 +203,11 @@ def main() -> None:
                 )
     else:
         predictions = classifier.predict(examples, batch_size=args.batch_size)
+        for prediction in predictions:
+            prediction.update({
+                "input_fingerprint": heading_input_fingerprint(grouped[prediction["document_id"]]),
+                "run_fingerprint": run_fingerprint,
+            })
         with output.open("x", encoding="utf-8") as stream:
             for prediction in predictions:
                 stream.write(json.dumps(prediction, ensure_ascii=False) + "\n")

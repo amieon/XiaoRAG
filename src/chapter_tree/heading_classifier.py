@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -40,6 +41,24 @@ class HeadingExample:
     source_page_result: str
     label: str | None = None
     native_structures: list[dict[str, Any]] = field(default_factory=list)
+
+
+def heading_input_fingerprint(examples: Sequence[HeadingExample]) -> str:
+    """指纹绑定真实模型输入；实验目录等 source_page_result 路径不参与。"""
+    rows = [{
+        "block_id": item.block_id,
+        "page_id": item.page_id,
+        "document_id": item.document_id,
+        "text": item.text,
+        "context": item.context,
+        "raw_label": item.raw_label,
+        "reading_order": item.reading_order,
+        "native_structures": item.native_structures,
+    } for item in examples]
+    encoded = json.dumps(
+        rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:

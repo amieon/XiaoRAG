@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from chapter_tree.heading_classifier import HEADING_LABEL, HeadingExample
+from document_identity import document_key_for_source
 
 from .docx_numbering import DocxNumbering
 from .document_ir import Block, DocumentIR, Page, SourceRef
@@ -40,7 +41,7 @@ def native_docx_to_ir(source: str | Path) -> DocumentIR:
     numbering = DocxNumbering(document)
     paragraph_indices = {paragraph._p: index for index, paragraph in enumerate(document.paragraphs)}
     digest = _source_sha256(path)
-    document_id = "doc_" + digest[:16]
+    document_id = document_key_for_source(path)
     page_id = document_id + "_p0001"
     blocks: list[Block] = []
     paragraph_count = table_count = 0

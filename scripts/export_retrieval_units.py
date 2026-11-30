@@ -81,6 +81,7 @@ def _export_chunks(
     manifest = {
         "schema_version": "retrieval-preparation.v1",
         "document_id": result["document_id"], "producer": result["producer"],
+        "identity_scheme": source_metadata["identity_scheme"],
         "source_path": source_metadata["source_path"],
         "source_sha256": source_metadata["source_sha256"],
         "source_snapshot": snapshot,

@@ -12,7 +12,10 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 
-SCHEMA_VERSION = "0.1"
+from document_identity import DOCUMENT_IDENTITY_SCHEME
+
+
+SCHEMA_VERSION = "0.2"
 
 
 class DocumentIRValidationError(ValueError):
@@ -155,6 +158,7 @@ class DocumentIR:
     document_id: str
     pages: list[Page]
     schema_version: str = SCHEMA_VERSION
+    identity_scheme: str | None = DOCUMENT_IDENTITY_SCHEME
     source_path: str | None = None
     content_hash: str | None = None
     mime_type: str | None = None
@@ -167,6 +171,8 @@ class DocumentIR:
             raise DocumentIRValidationError("document_id is required")
         if not self.schema_version:
             raise DocumentIRValidationError("schema_version is required")
+        if self.identity_scheme not in (None, DOCUMENT_IDENTITY_SCHEME):
+            raise DocumentIRValidationError("unsupported document identity_scheme")
         seen_pages: set[str] = set()
         seen_objects: set[str] = set()
         for page in self.pages:
@@ -227,6 +233,7 @@ class DocumentIR:
             document_id=value["document_id"],
             pages=pages,
             schema_version=value.get("schema_version", SCHEMA_VERSION),
+            identity_scheme=value.get("identity_scheme"),
             source_path=value.get("source_path"),
             content_hash=value.get("content_hash"),
             mime_type=value.get("mime_type"),

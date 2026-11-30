@@ -13,6 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from document_identity import DOCUMENT_IDENTITY_SCHEME, document_key_for_source
 from hybrid_retrieval.embedding import attach_content_addressed_vectors
 from versioning import publish_version
 
@@ -39,9 +40,10 @@ def read_jsonl(path: Path):
 
 def write_export(
     root: Path, name: str, parent_specs, source: Path,
-    document_id="source-doc", model_id="tiny-version-vectors",
+    document_id=None, model_id="tiny-version-vectors",
 ) -> Path:
     """parent_specs: [(title_path, [child_text, ...]), ...]；原件在导出时固定。"""
+    document_id = document_id or document_key_for_source(source)
     output = root / name
     output.mkdir(parents=True)
     source_bytes = source.read_bytes()
@@ -77,6 +79,7 @@ def write_export(
     )
     (output / "manifest.json").write_text(json.dumps({
         "schema_version": "retrieval-preparation.v1", "document_id": document_id,
+        "identity_scheme": DOCUMENT_IDENTITY_SCHEME,
         "producer": "chapter_tree", "unit_count": len(units), "parent_count": len(parents),
         "source_path": str(source.resolve()), "source_sha256": source_hash,
         "source_snapshot": {
@@ -341,3 +344,35 @@ def test_publish_cli_needs_only_input_and_store(tmp_path):
     assert result["status"] == "created" and result["revision"] == 0
     assert result["newly_copied_vector_count"] == 1
     assert result["embedding_model"] == "upstream-precomputed-model"
+
+
+def test_publish_rejects_existing_legacy_version_chain(tmp_path):
+    source = tmp_path / "legacy-chain.txt"
+    source.write_text("版本零", encoding="utf-8")
+    store = tmp_path / "store"
+    first = write_export(tmp_path, "first", [(["章节"], ["正文零"])], source)
+    publish_version(first, store)
+    current_path = next((store / "documents").glob("doc_*/current.json"))
+    current = json.loads(current_path.read_text(encoding="utf-8"))
+    manifest_path = current_path.parent / "versions" / "r000000" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest.pop("identity_scheme")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    source.write_text("版本一", encoding="utf-8")
+    second = write_export(tmp_path, "second", [(["章节"], ["正文一"])], source)
+    with pytest.raises(ValueError, match="existing_store_requires_source-path-sha256-v1"):
+        publish_version(second, store)
+    assert json.loads(current_path.read_text(encoding="utf-8")) == current
+
+
+def test_publish_rejects_export_without_explicit_path_identity(tmp_path):
+    source = tmp_path / "legacy.txt"
+    source.write_text("旧产物", encoding="utf-8")
+    export = write_export(tmp_path, "legacy-export", [(["章节"], ["正文"])], source)
+    manifest_path = export / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest.pop("identity_scheme")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="requires_source-path-sha256-v1"):
+        publish_version(export, tmp_path / "store")

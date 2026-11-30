@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
@@ -42,14 +43,32 @@ def _document_output(document_path: Path, input_root: Path, output_root: Path) -
     return name, output_root / relative
 
 
-def _completed(output: Path) -> bool:
+def _checkpoint_fingerprint(ir, predictions, config, tree_config) -> str:
+    payload = {
+        "contract": "chunk-checkpoint.v2",
+        "document_ir": ir,
+        "predictions": predictions,
+        "chunking_config": config,
+        "tree_config": asdict(tree_config),
+    }
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _completion_status(output: Path, fingerprint: str) -> str:
     if not all((output / name).is_file() for name in OUTPUT_FILES):
-        return False
+        return "incomplete"
     try:
         check = _read_json(output / "self_check.json")
-        return check.get("integrity", {}).get("status") == "passed"
+        if check.get("integrity", {}).get("status") != "passed":
+            return "incomplete"
+        if check.get("checkpoint_fingerprint") != fingerprint:
+            return "stale"
+        return "complete"
     except (OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
-        return False
+        return "incomplete"
 
 
 def main() -> None:
@@ -122,10 +141,21 @@ def main() -> None:
     for index, document_path in enumerate(documents, 1):
         name, output = _document_output(document_path, input_root, output_root)
         print(f"[{index}/{len(documents)}] {name}", flush=True)
-        if _completed(output):
+        ir = _read_json(document_path)
+        document_id = ir["document_id"]
+        predictions = predictions_by_document.get(document_id, [])
+        checkpoint_fingerprint = _checkpoint_fingerprint(ir, predictions, config, tree_config)
+        completion = _completion_status(output, checkpoint_fingerprint)
+        if completion == "complete":
             records.append({"document": name, "status": "skipped", "output": str(output)})
             save_manifest("running")
-            print("  已完成，跳过", flush=True)
+            print("  输入与配置指纹一致，跳过", flush=True)
+            continue
+        if completion == "stale":
+            message = "输出完整但 DocumentIR、预测或配置指纹已变化；请换用新输出根目录，拒绝复用陈旧产物"
+            records.append({"document": name, "status": "failed", "error": message})
+            save_manifest("running")
+            print(f"  失败：{message}", flush=True)
             continue
         if output.exists() and any(output.iterdir()):
             message = "输出目录存在但没有完整通过的产物；请换用新输出根目录或手动清理该失败目录"
@@ -134,9 +164,6 @@ def main() -> None:
             print(f"  失败：{message}", flush=True)
             continue
         try:
-            ir = _read_json(document_path)
-            document_id = ir["document_id"]
-            predictions = predictions_by_document.get(document_id, [])
             native = _read_json(document_path.parent / "native" / "objects.json")
             source_manifest = _read_json(document_path.parent / "source_manifest.json")
             result = chunk_document(
@@ -155,7 +182,10 @@ def main() -> None:
             _save(output / "chapter-tree.json", result["chapter_tree"])
             _save(output / "preprocessing.json", result["preprocessing"])
             _save(output / "decision.json", result["decision"])
-            _save(output / "self_check.json", {**result["self_check"], "integrity": integrity})
+            _save(output / "self_check.json", {
+                **result["self_check"], "integrity": integrity,
+                "checkpoint_fingerprint": checkpoint_fingerprint,
+            })
             records.append({
                 "document": name, "document_id": document_id, "status": "success",
                 "parent_count": len(result["parents"]), "child_count": len(result["children"]),

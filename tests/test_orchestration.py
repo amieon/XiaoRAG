@@ -166,6 +166,33 @@ class OrchestrationTests(unittest.TestCase):
         rows = [json.loads(line) for line in (knowledge_unit_root / "knowledge-units.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertIn("第一段。", rows[0]["text"])
 
+    def test_same_source_path_keeps_logical_ids_when_content_changes(self):
+        source = self.inputs / "same.txt"
+        source.write_text("MYSQL", encoding="utf-8")
+        run_path(source, self.root / "before", prepare_only=True)
+        before = json.loads(
+            (self.root / "before/results/document.json").read_text(encoding="utf-8")
+        )
+
+        source.write_text("MYSQL2", encoding="utf-8")
+        run_path(source, self.root / "after", prepare_only=True)
+        after = json.loads(
+            (self.root / "after/results/document.json").read_text(encoding="utf-8")
+        )
+
+        self.assertEqual(before["identity_scheme"], "source-path-sha256-v1")
+        self.assertEqual(after["identity_scheme"], "source-path-sha256-v1")
+        self.assertEqual(before["schema_version"], "0.2")
+        self.assertEqual(before["document_id"], after["document_id"])
+        self.assertEqual(before["pages"][0]["page_id"], after["pages"][0]["page_id"])
+        self.assertEqual(
+            before["pages"][0]["blocks"][0]["block_id"],
+            after["pages"][0]["blocks"][0]["block_id"],
+        )
+        self.assertNotEqual(before["content_hash"], after["content_hash"])
+        self.assertEqual(before["pages"][0]["blocks"][0]["text"], "MYSQL")
+        self.assertEqual(after["pages"][0]["blocks"][0]["text"], "MYSQL2")
+
     def test_bad_file_does_not_stop_later_file(self):
         (self.inputs / "a.png").write_bytes(b"broken")
         (self.inputs / "b.txt").write_text("still runs", encoding="utf-8")
