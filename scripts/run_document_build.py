@@ -28,13 +28,14 @@ def _write_json(path: Path, value: Any) -> None:
 def build_stage_commands(args: argparse.Namespace, output: Path) -> list[tuple[str, list[str]]]:
     """只构造参数数组，不经 shell，也不拼接批处理命令。"""
     python = sys.executable
+    ocr_python = str(args.ocr_python.resolve()) if args.ocr_python else python
     parsed = output / "parsed"
     predictions = output / "headings.jsonl"
     chunks = output / "chunks"
     retrieval = output / "retrieval"
 
     parse = [
-        python, str(ROOT / "scripts" / "run_parser.py"),
+        ocr_python, str(ROOT / "scripts" / "run_parser.py"),
         "--input", str(args.input), "--output", str(parsed),
         "--dpi", str(args.dpi),
     ]
@@ -119,6 +120,8 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("pipeline_input_not_found")
     if not security.is_file():
         raise ValueError("pipeline_security_file_not_found")
+    if args.ocr_python and not args.ocr_python.is_file():
+        raise ValueError("pipeline_ocr_python_not_found")
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise ValueError("pipeline_output_must_be_new_or_empty")
     if args.heading_mode == "transformer" and not args.heading_model:
@@ -164,6 +167,8 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         "retrieval": str(output / "retrieval"),
         "document_export_count": len(exports),
         "version_store": str(store) if store else None,
+        "python": sys.executable,
+        "ocr_python": str(args.ocr_python.resolve()) if args.ocr_python else sys.executable,
         "versions": versions,
     }
     _write_json(output / "pipeline-result.json", result)
@@ -192,6 +197,10 @@ def main() -> None:
     parser.add_argument("--producer", choices=("chapter_tree", "senior_strategy"), default="chapter_tree")
     parser.add_argument("--allow-model-download", action="store_true", help="仅显式允许嵌入模型下载")
     parser.add_argument("--store", type=Path, help="可选：发布后两个版本即可用 diff_recent_versions.py 比较")
+    parser.add_argument(
+        "--ocr-python", type=Path,
+        help="可选：独立 OCR 环境的 python.exe；仅 parse 使用，Qwen／嵌入仍用当前解释器",
+    )
     parser.add_argument("--parser-config", type=Path)
     parser.add_argument("--chunk-config", type=Path)
     parser.add_argument("--dpi", type=int, default=150)

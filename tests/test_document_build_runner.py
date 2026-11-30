@@ -43,6 +43,7 @@ def options(tmp_path: Path, **overrides):
         "producer": "chapter_tree",
         "allow_model_download": False,
         "store": None,
+        "ocr_python": None,
         "parser_config": None,
         "chunk_config": None,
         "dpi": 150,
@@ -108,6 +109,19 @@ def test_runner_executes_four_stages_in_order_and_optionally_publishes(tmp_path,
     assert len(published) == 1 and published[0][1] == store.resolve()
     assert result["versions"][0]["status"] == "created"
     assert json.loads((tmp_path / "run" / "pipeline-result.json").read_text(encoding="utf-8")) == result
+
+
+def test_runner_can_isolate_ocr_interpreter_without_changing_other_stages(tmp_path, monkeypatch):
+    calls, fake_run = fake_successful_stages(tmp_path)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    ocr_python = tmp_path / "ocr-env" / "Scripts" / "python.exe"
+    ocr_python.parent.mkdir(parents=True)
+    ocr_python.write_text("test placeholder", encoding="utf-8")
+    result = runner.run_pipeline(options(tmp_path, ocr_python=ocr_python))
+    assert calls[0][0] == str(ocr_python.resolve())
+    assert all(command[0] == runner.sys.executable for command in calls[1:])
+    assert result["python"] == runner.sys.executable
+    assert result["ocr_python"] == str(ocr_python.resolve())
 
 
 def test_runner_stops_at_failed_stage_and_rejects_mixed_output(tmp_path, monkeypatch):
