@@ -21,6 +21,7 @@ src/chapter_tree/
   local_hf_classifier.py  # Transformers 直读 models/ 下 HF 原始或量化模型目录
   heading_hierarchy.py    # none／streaming／streaming-context／global 父子关系恢复
   heading_diff.py         # 两份 headings JSONL 的块对齐、路径剥离与分类／层级差异
+  tree_diff.py            # 章节树的 document_id 归一化与 JSON 字段级差异
   tree.py                 # 原生／上游标题与显式编号构建确定性章节树
   groups.py               # 章节树转两层父子分块可消费的 flat groups
 src/doc_chunking/
@@ -59,6 +60,7 @@ scripts/
   run_document_build.py        # 串行运行前四阶段，可选发布全部单文档版本
   diff_recent_versions.py      # 输出最近两个 revision 的文本或 JSON 差异
   diff_heading_predictions.py  # 按 block_id 比较两次标题／层级预测，忽略路径噪声
+  diff_chapter_trees.py        # 归一化 document_id 后比较两版章节树的真实字段差异
   build_knowledge_units.py     # 已有 DocumentIR 的独立/批量知识单元 CLI
   light_ocr_worker.py          # 常驻轻量 OCR 子进程
   benchmark_parser.py          # 预热、重复计时、源码快照与实验清单
@@ -620,7 +622,15 @@ py -3.12 -m venv .venv-ocr
 .venv\Scripts\python.exe scripts\diff_heading_predictions.py --old "var\build-exp01\headings.jsonl" --new "var\build-exp02\headings.jsonl" --json --output "var\heading-diff.json"
 ```
 
-`prediction_changed_block_count=0` 表示共同块的模型预测字段一致，即使原始文件路径不同；非零时可直接查看 `label`、`heading_level`、`hierarchy_parent_id` 等字段的新旧值。带层级字段时 `heading_level` 归入层级差异，否则归入标题分类。若大量块仅新增／仅旧版，说明块身份或上游 IR 没有对齐，不能把无法配对的块算成模型预测变化。`--include-source-paths` 可恢复路径字段的普通比较；`--output` 不覆盖已有文件，两个输入始终只读。要严格隔离 Qwen，仍应让两次 `classify_headings.py` 消费同一个已固定的 `parsed` 目录，而不是重新解析 DOCX。
+`prediction_changed_block_count=0` 且存在共同块时，表示共同块的模型预测字段一致，即使原始文件路径不同；非零时可直接查看 `label`、`heading_level`、`hierarchy_parent_id` 等字段的新旧值。带层级字段时 `heading_level` 归入层级差异，否则归入标题分类。当前解析器的 `document_id` 取自原件 SHA-256 前 16 位，原件小改也会使文档、页、块及 parent 引用中的 ID 全部变化；若大量块仅新增／仅旧版，说明块身份或上游 IR 没有对齐，不能把无法配对的块算成模型预测变化。零共同块时文本和 JSON 会明确报告 `no_common_blocks／无法判断`，不会声称预测一致，也不会按行号猜测对应关系。`--include-source-paths` 可恢复路径字段的普通比较；`--output` 不覆盖已有文件，两个输入始终只读。要严格隔离 Qwen，仍应让两次 `classify_headings.py` 消费同一个已固定的 `parsed` 目录，而不是重新解析 DOCX。
+
+两版 `chapter-tree.json` 的 raw diff 也会被同一文档 ID 换血放大，因为节点、父子引用、块决策和警告会反复引用它。使用章节树比较器：
+
+```bat
+.venv\Scripts\python.exe scripts\diff_chapter_trees.py --old "var\build-sql-exp01\chunks\documents\sql.docx\chapter-tree.json" --new "var\build-sql-exp02\chunks\documents\sql.docx\chapter-tree.json"
+```
+
+它只在两份内存副本中把各自的 `document_id` 子串归一为同一个占位符，再递归比较剩余 JSON；不改写章节树，不按标题相似度或行号猜对应关系，也不抹掉 section 序号、标题、层级、title_path、stats 等真实变化。`normalized_equal=true` 表示除该 ID 外完全一致；否则逐条给出 JSON Pointer、旧值和新值。它回答的是“去掉已知 ID 噪声后还有哪些字段不同”，不会把所有非 ID 差异自动判为语义错误。可用 `--limit` 控制文本展开数量，或用 `--json --output "var\chapter-tree-diff.json"` 保存不覆盖的完整报告。
 
 ## 版本与增量管理：完整快照与向量复用
 
@@ -754,10 +764,10 @@ ZIP/TAR 使用 `archive_security.py` 中的单一公开入口 `iter_archive_docu
 
 ## 验证状态与当前边界
 
-- 当前全量回归为 232 项测试及 18 个子测试通过，新增四种交互模式的路由、单路 Top-K 参数隔离、BM25 无数据库／无嵌入模型运行、dense 无本地索引运行、模式必需参数拒绝和旧命令自动兼容回归；同时覆盖 Cross-Encoder 默认离线、显式下载、query／document 成对批处理、标量分数校验、非有限分数拒绝、重排后保留 RRF 原排名，以及交互流程先取 RRF Top-30 再输出重排 Top-10 的回归；同时覆盖 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双生产者统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
+- 当前全量回归为 237 项测试及 18 个子测试通过，新增四种交互模式的路由、单路 Top-K 参数隔离、BM25 无数据库／无嵌入模型运行、dense 无本地索引运行、模式必需参数拒绝和旧命令自动兼容回归；同时覆盖 Cross-Encoder 默认离线、显式下载、query／document 成对批处理、标量分数校验、非有限分数拒绝、重排后保留 RRF 原排名，以及交互流程先取 RRF Top-30 再输出重排 Top-10 的回归；同时覆盖 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双生产者统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
 - 自包含版本发布回归覆盖：切块与导出携带固定原件、外部原件后续变化不影响已构建输入、缺失或篡改原件失败关闭、发布前后 input 全文件哈希不变、store 不能嵌套在 input 内，以及只传新 input＋store 时自动读取旧版本并复用向量。
 - 构建期向量化回归覆盖：离线假模型导出、重复正文去重编码、NPY 形状与 dtype、`vector_ref` 绑定、批量合并去重与冲突拒绝；发布回归覆盖纯文本导出拒绝、缺向量、错误引用、非法形状／dtype／非有限数值失败关闭，以及换模型时不复用旧向量。发布 CLI 只接收 input＋store，测试未加载真实嵌入模型，也不代表真实模型精度。
-- 四阶段编排与版本比较回归覆盖：阶段顺序、参数传递、失败即停、新输出目录、可选逐文档发布、独立 OCR 解释器仅作用于 parse、最近两版增删移动、重复正文位置优先匹配、CLI JSON／文本输出及版本库只读。headings 结构化比较另覆盖路径剥离、行顺序、分类与层级分类、块增删、无层级时的 heading_level 归类、重复／缺失 block_id 失败关闭、输入只读和报告不覆盖。小样本只验证构建编排和差异数据流，真实 OCR、Qwen 与嵌入模型仍需用本机模型和小数据集运行。
+- 四阶段编排与版本比较回归覆盖：阶段顺序、参数传递、失败即停、新输出目录、可选逐文档发布、独立 OCR 解释器仅作用于 parse、最近两版增删移动、重复正文位置优先匹配、CLI JSON／文本输出及版本库只读。headings 结构化比较另覆盖路径剥离、行顺序、分类与层级分类、块增删、零共同块与 document_id 换血的不可判定报告、无层级时的 heading_level 归类、重复／缺失 block_id 失败关闭、输入只读和报告不覆盖；章节树比较覆盖纯 document_id 换血归零、MYSQL 单字符小改仅保留 title／title_path 差异、真实新增标题节点不被归一化抹掉、JSON Pointer 报告与 CLI 只读／不覆盖。小样本只验证构建编排和差异数据流，真实 OCR、Qwen 与嵌入模型仍需用本机模型和小数据集运行。
 - CDC 冒烟样例将 80 个短句切成 14 个 child；只在开头编号增加一个字符后，第一个 child 改变，后续 13 个 child 正文完全不变。两版导出分别完成上游编码后，对应版本发布只复制 1 个新 child 的现成向量，其余 13 个 `vector_ref` 完全复用。该样例验证局部稳定性与数据流，不代表所有文档都只会改变一个块。
 - 已用显式小型向量完成索引构建、BM25 独立查询及版本发布 CLI 冒烟，并用真实 Milvus Lite 文件库完成 FLAT+COSINE 建库、加载和 Top-K 查询；这些结果只验证算法和存储数据流。真实 `sentence-transformers` 模型尚未在本次环境中完成加载、检索精度或批量性能验证。
 - 已用真实 TXT 输入完成 `run_parser.py --build-knowledge-units` 端到端样例，并完成 1 轮预热、2 轮正式计时的基准冒烟验证。
