@@ -14,6 +14,7 @@ from doc_parser.document_ir import DocumentIR
 from doc_parser.pipeline import (
     ParserConfig,
     RegionPipeline,
+    build_regions,
     public_result_dict,
 )
 from doc_parser.routing import GateConfig, Region, VisualGate
@@ -171,6 +172,28 @@ class PipelineTests(unittest.TestCase):
             result.page.blocks[0].metadata["native_structures"][0]["heading_level"], 2,
         )
 
+    def test_build_regions_applies_native_bbox_tolerance_from_config(self):
+        image = np.full((1000, 1200, 3), 255, dtype=np.uint8)
+        layout = {"boxes": [{
+            "label": "text", "coordinate": [181.0, 465.0, 1053.0, 824.0],
+        }]}
+        native_blocks = [{
+            "block_id": "rendered_text_p0004_0005",
+            "bbox": [187.4, 461.16, 1052.08, 494.13],
+            "text": "information_schema 数据库是MySQL2 自带的，MySQL 5 以下没有这个数",
+        }]
+        regions = build_regions(image, layout, native_blocks=native_blocks)
+        self.assertEqual(
+            regions[0].metadata["native_block_ids"], ["rendered_text_p0004_0005"],
+        )
+        self.assertIn("MySQL2", regions[0].metadata["native_text"])
+
+        strict = build_regions(
+            image, layout, native_blocks=native_blocks,
+            config=ParserConfig(native_bbox_tolerance=0),
+        )
+        self.assertIsNone(strict[0].metadata["native_text"])
+
     def test_pipeline_preserves_upstream_order_and_writes_crop_context(self):
         backend = FakeBackend([
             {"label": "text", "coordinate": [90, 10, 150, 25]},
@@ -209,12 +232,16 @@ class PipelineTests(unittest.TestCase):
         config = ParserConfig.from_dict({
             "gate": {"formula_overlap_threshold": 0.3},
             "ocr_pixel_limits": [1000, 2000],
+            "native_bbox_tolerance": 6.0,
         })
         self.assertEqual(config.gate.formula_overlap_threshold, 0.3)
         self.assertEqual(config.gate.risk_threshold, GateConfig().risk_threshold)
         self.assertEqual(config.ocr_pixel_limits, (1000, 2000))
+        self.assertEqual(config.native_bbox_tolerance, 6.0)
         restored = ParserConfig.from_dict(config.to_dict())
         self.assertEqual(restored, config)
+        with self.assertRaisesRegex(ValueError, "native_bbox_tolerance"):
+            ParserConfig(native_bbox_tolerance=-1)
 
 
 if __name__ == "__main__":

@@ -201,6 +201,27 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(metadata[0]["native_text"], "Already extracted")
         self.assertIsNone(metadata[1]["native_text"])
 
+    def test_native_text_allows_small_boundary_rounding_but_not_real_undercoverage(self):
+        native = [{
+            "block_id": "rendered_text_p0004_0005",
+            "bbox": [187.4, 461.16, 1052.08, 494.13],
+            "text": "information_schema 数据库是MySQL2 自带的，MySQL 5 以下没有这个数",
+        }]
+        metadata = [{"box": [181.0, 465.0, 1053.0, 824.0]}]
+        attach_native_text(metadata, native)
+        self.assertEqual(
+            metadata[0]["native_block_ids"], ["rendered_text_p0004_0005"],
+        )
+        self.assertIn("MySQL2", metadata[0]["native_text"])
+
+        strict = [{"box": [181.0, 465.0, 1053.0, 824.0]}]
+        attach_native_text(strict, native, bbox_tolerance=0)
+        self.assertIsNone(strict[0]["native_text"])
+
+        substantial_clip = [{"box": [181.0, 475.0, 1053.0, 824.0]}]
+        attach_native_text(substantial_clip, native)
+        self.assertIsNone(substantial_clip[0]["native_text"])
+
 
 if __name__ == "__main__":
     unittest.main()

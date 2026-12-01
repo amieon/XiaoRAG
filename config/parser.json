@@ -11,6 +11,7 @@
   "crop_context_chars": 300,
   "min_layout_box_side": 6.0,
   "native_min_coverage": 0.9,
+  "native_bbox_tolerance": 4.0,
   "max_new_tokens": 4096,
   "save_region_images": true,
   "drop_layout_labels": ["reference"],

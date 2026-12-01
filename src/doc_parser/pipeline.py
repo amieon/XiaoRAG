@@ -51,6 +51,7 @@ class ParserConfig:
     crop_context_chars: int = 300
     min_layout_box_side: float = 6.0
     native_min_coverage: float = 0.9
+    native_bbox_tolerance: float = 4.0
     max_new_tokens: int = 4096
     save_region_images: bool = True
     drop_layout_labels: tuple[str, ...] = ("reference",)
@@ -81,6 +82,13 @@ class ParserConfig:
             raise ValueError("min_layout_box_side must be at least 1 pixel")
         if not 0 <= self.native_min_coverage <= 1:
             raise ValueError("native_min_coverage must be in [0, 1]")
+        if (
+            isinstance(self.native_bbox_tolerance, bool)
+            or not isinstance(self.native_bbox_tolerance, (int, float))
+            or not math.isfinite(self.native_bbox_tolerance)
+            or self.native_bbox_tolerance < 0
+        ):
+            raise ValueError("native_bbox_tolerance must be a non-negative finite number")
         if self.max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
         for name in ("cpu_workers", "gpu_workers"):
@@ -297,7 +305,10 @@ def build_regions(
         blocks.append(block)
 
     contexts = page_contexts(blocks, detectors)
-    attach_native_text(contexts, native_blocks, config.native_min_coverage)
+    attach_native_text(
+        contexts, native_blocks, config.native_min_coverage,
+        bbox_tolerance=config.native_bbox_tolerance,
+    )
     regions: list[PageRegion] = []
     for index, (block, metadata) in enumerate(zip(blocks, contexts)):
         label = block["label"]

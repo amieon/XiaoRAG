@@ -215,8 +215,18 @@ def route_visual_groups(
             ))
     return records
 
-def attach_native_text(metadata, native_blocks, minimum_coverage=0.9):
-    """Attach only native text boxes almost fully contained by an OCR crop."""
+def attach_native_text(
+    metadata, native_blocks, minimum_coverage=0.9, *, bbox_tolerance=4.0,
+):
+    """Attach native text with strict coverage plus a small coordinate-tolerance margin.
+
+    版面框与 PDF 文本框来自不同引擎，边界可能有数像素取整／基线差异。容差只用于
+    覆盖率计算，不扩大实际 crop，也不替代 minimum_coverage 的大面积包含要求。
+    """
+    if isinstance(bbox_tolerance, bool) or not isinstance(bbox_tolerance, (int, float)):
+        raise ValueError("native bbox_tolerance must be a non-negative finite number")
+    if not math.isfinite(bbox_tolerance) or bbox_tolerance < 0:
+        raise ValueError("native bbox_tolerance must be a non-negative finite number")
     for item in metadata:
         item["native_text"] = None
         item["native_block_ids"] = []
@@ -236,8 +246,19 @@ def attach_native_text(metadata, native_blocks, minimum_coverage=0.9):
                 0.0, float(native_box[3]) - float(native_box[1]))
             if native_area <= 0:
                 continue
-            overlap = max(0.0, min(float(box[2]), float(native_box[2])) - max(float(box[0]), float(native_box[0]))) * max(
-                0.0, min(float(box[3]), float(native_box[3])) - max(float(box[1]), float(native_box[1])))
+            tolerant_box = (
+                float(box[0]) - bbox_tolerance, float(box[1]) - bbox_tolerance,
+                float(box[2]) + bbox_tolerance, float(box[3]) + bbox_tolerance,
+            )
+            overlap = max(
+                0.0,
+                min(tolerant_box[2], float(native_box[2]))
+                - max(tolerant_box[0], float(native_box[0])),
+            ) * max(
+                0.0,
+                min(tolerant_box[3], float(native_box[3]))
+                - max(tolerant_box[1], float(native_box[1])),
+            )
             if overlap / native_area >= minimum_coverage:
                 matched.append(block)
         if matched:
