@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -18,6 +19,40 @@ from .process_output import decode_process_output
 
 SCHEMA_VERSION = "page-package.v1"
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp"}
+MUPDF_WORKER_TIMEOUT_SECONDS = 600
+
+
+class NativeProcessError(RuntimeError):
+    """A native worker exited instead of returning a Python parsing result."""
+
+    def __init__(
+        self,
+        stage: str,
+        source_path: str,
+        *,
+        page_no: int | None = None,
+        exit_code: int | None = None,
+        timed_out: bool = False,
+        detail: str = "",
+    ) -> None:
+        self.stage = stage
+        self.source_path = source_path
+        self.page_no = page_no
+        self.exit_code = exit_code
+        self.returncode = exit_code
+        self.timed_out = timed_out
+        parts = [f"native_process_failed:{stage}", f"source={source_path}"]
+        if page_no is not None:
+            parts.append(f"page={page_no}")
+        if timed_out:
+            parts.append(f"timeout={MUPDF_WORKER_TIMEOUT_SECONDS}s")
+        elif exit_code is not None:
+            parts.append(f"exit={exit_code}")
+            parts.append(f"hex=0x{exit_code & 0xFFFFFFFF:08X}")
+        normalized_detail = " ".join(detail.split())[-1000:]
+        if normalized_detail:
+            parts.append(f"detail={normalized_detail}")
+        super().__init__(":".join(parts))
 
 
 def _write_json(path: Path, value: object) -> None:
@@ -278,6 +313,138 @@ def _office_visible_blocks(pdf_path: Path, page_no: int, scale: float) -> list[d
         return result
 
 
+def _office_visible_blocks_isolated(
+    pdf_path: Path,
+    page_numbers: list[int],
+    scale: float,
+    *,
+    source_path: str,
+    artifact_dir: Path,
+) -> dict[int, list[dict]]:
+    """Extract all Office PDF pages in one disposable native worker.
+
+    MuPDF diagnostics are preserved even when extraction succeeds. A native
+    fail-fast cannot be caught in-process, so a non-zero worker exit is turned
+    into a Python exception with the original source and last started page.
+    """
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    log_path = artifact_dir / "mupdf-worker.log"
+    report_path = artifact_dir / "mupdf-worker.json"
+    worker = Path(__file__).with_name("mupdf_worker.py")
+    with tempfile.TemporaryDirectory(prefix="mupdf-request-") as request_dir:
+        request_path = Path(request_dir) / "request.json"
+        events_path = Path(request_dir) / "events.jsonl"
+        _write_json(request_path, {
+            "pdf_path": str(pdf_path),
+            "page_numbers": page_numbers,
+            "scale": scale,
+        })
+        timed_out = False
+        try:
+            completed = subprocess.run(
+                [sys.executable, str(worker), str(request_path), str(events_path)],
+                capture_output=True,
+                timeout=MUPDF_WORKER_TIMEOUT_SECONDS,
+                check=False,
+            )
+            returncode = completed.returncode
+            stdout = completed.stdout
+            stderr = completed.stderr
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            returncode = None
+            stdout = exc.stdout
+            stderr = exc.stderr
+        event_output = (
+            events_path.read_text(encoding="utf-8") if events_path.is_file() else ""
+        )
+
+    stdout_diagnostics = _decode_process_output(stdout)
+    stderr_diagnostics = _decode_process_output(stderr)
+    diagnostics = stdout_diagnostics
+    if stderr_diagnostics:
+        if diagnostics and not diagnostics.endswith("\n"):
+            diagnostics += "\n"
+        diagnostics += stderr_diagnostics
+    log_path.write_text(diagnostics, encoding="utf-8")
+    events = []
+    malformed_output = []
+    for line in event_output.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            malformed_output.append(line)
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+        else:
+            malformed_output.append(line)
+    current_page = next(
+        (
+            int(event["page_no"])
+            for event in reversed(events)
+            if event.get("event") == "page_start" and isinstance(event.get("page_no"), int)
+        ),
+        None,
+    )
+    results = {
+        int(event["page_no"]): event["blocks"]
+        for event in events
+        if event.get("event") == "page_result"
+        and isinstance(event.get("page_no"), int)
+        and isinstance(event.get("blocks"), list)
+    }
+    report = {
+        "schema_version": "office-text-extraction.v1",
+        "engine": "MuPDF",
+        "isolation": "subprocess",
+        "source_path": source_path,
+        "requested_pages": page_numbers,
+        "completed_pages": sorted(results),
+        "last_started_page": current_page,
+        "status": "failed" if timed_out or returncode else "success",
+        "exit_code": returncode,
+        "timed_out": timed_out,
+        "diagnostic_log": log_path.name,
+        "diagnostic_count": sum(bool(line.strip()) for line in diagnostics.splitlines()),
+    }
+    if timed_out or returncode:
+        _write_json(report_path, report)
+        raise NativeProcessError(
+            "office_text_extraction",
+            source_path,
+            page_no=current_page,
+            exit_code=returncode,
+            timed_out=timed_out,
+            detail=diagnostics[-2000:],
+        )
+
+    expected_pages = set(page_numbers)
+    done = any(event.get("event") == "done" for event in events)
+    if malformed_output or not done or set(results) != expected_pages:
+        report.update({
+            "status": "failed",
+            "error_type": "NativeWorkerProtocolError",
+            "malformed_output": malformed_output[-10:],
+        })
+        _write_json(report_path, report)
+        raise RuntimeError(
+            "native_worker_protocol_failed:office_text_extraction:"
+            f"source={source_path}:page={current_page or 'unknown'}"
+        )
+
+    _write_json(report_path, report)
+    if diagnostics.strip():
+        print(
+            f"[mupdf] diagnostics preserved for {source_path}:\n{diagnostics.rstrip()}",
+            file=sys.stderr,
+            flush=True,
+        )
+    return results
+
+
 def _attach_docx_native_structure(native_blocks: list[dict], native: dict) -> list[dict]:
     """唯一同文对齐标题和列表；自动编号允许去掉已解析的渲染前缀后匹配。"""
     if native.get("format") != "docx":
@@ -489,9 +656,26 @@ def _prepare_leaf(source: str | Path, output: str | Path, *, dpi: int = 150,
                         pdf_for_pages, output / "pages", dpi, max_pages=max_pages,
                     )
                     scale = dpi / 72.0
+                    office_native_blocks = (
+                        _office_visible_blocks_isolated(
+                            pdf_for_pages,
+                            [page["page_no"] for page in rendered],
+                            scale,
+                            source_path=source_name or str(source),
+                            artifact_dir=output / "native",
+                        )
+                        if office_generated else {}
+                    )
+                    if office_generated:
+                        manifest["native_text_extraction"] = {
+                            "engine": "MuPDF",
+                            "isolation": "subprocess",
+                            "report": "native/mupdf-worker.json",
+                            "diagnostic_log": "native/mupdf-worker.log",
+                        }
                     for page in rendered:
                         native_blocks = (_attach_docx_native_structure(
-                            _office_visible_blocks(pdf_for_pages, page["page_no"] - 1, scale), native,
+                            office_native_blocks.get(page["page_no"], []), native,
                         ) if office_generated else [])
                         page_no = page["page_no"]
                         page_id = f"p{page_no:04d}"

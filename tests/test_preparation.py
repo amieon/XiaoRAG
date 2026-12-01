@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from doc_parser.preparation import (
-    _attach_docx_native_structure, _extract_docx, _extract_native,
+    NativeProcessError, _attach_docx_native_structure, _extract_docx,
+    _extract_native, _office_visible_blocks, _office_visible_blocks_isolated,
     _render_office, detect_format, prepare_document,
 )
 from doc_parser.routing import attach_native_text
@@ -185,11 +186,98 @@ class PreparationTests(unittest.TestCase):
 
             with patch("doc_parser.preparation._render_office", return_value=root / "slides.pdf") as convert, \
                     patch("doc_parser.preparation._render_pdf", side_effect=fake_pdf), \
-                    patch("doc_parser.preparation._office_visible_blocks", return_value=[]):
+                    patch("doc_parser.preparation._office_visible_blocks_isolated", return_value={1: []}):
                 manifest = prepare_document(source, output)
             self.assertEqual(manifest["detected_format"], "pps")
             self.assertEqual(manifest["page_count"], 1)
             convert.assert_called_once()
+
+    def test_screen_annotation_diagnostic_is_not_a_parse_failure(self):
+        try:
+            import fitz  # noqa: F401
+            from pypdf import PdfReader, PdfWriter
+            from pypdf.generic import (
+                ArrayObject, DictionaryObject, NameObject, NumberObject,
+                TextStringObject,
+            )
+        except ImportError:
+            self.skipTest("PyMuPDF and pypdf are required for the Screen annotation fixture")
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "screen.pdf"
+            writer = PdfWriter()
+            writer.add_blank_page(width=300, height=300)
+            annotation = DictionaryObject()
+            annotation.update({
+                NameObject("/Type"): NameObject("/Annot"),
+                NameObject("/Subtype"): NameObject("/Screen"),
+                NameObject("/Rect"): ArrayObject([
+                    NumberObject(50), NumberObject(50),
+                    NumberObject(200), NumberObject(200),
+                ]),
+                NameObject("/F"): NumberObject(4),
+                NameObject("/Contents"): TextStringObject("media screen"),
+            })
+            writer.add_annotation(0, annotation)
+            with source.open("wb") as stream:
+                writer.write(stream)
+            # Keep the fixture honest: it must remain readable as a one-page PDF.
+            self.assertEqual(len(PdfReader(source).pages), 1)
+
+            self.assertEqual(_office_visible_blocks(source, 0, 1.0), [])
+            result = _office_visible_blocks_isolated(
+                source, [1], 1.0,
+                source_path="original.pptx", artifact_dir=root / "artifacts",
+            )
+            self.assertEqual(result, {1: []})
+            report = json.loads(
+                (root / "artifacts/mupdf-worker.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(report["status"], "success")
+            self.assertEqual(report["completed_pages"], [1])
+            self.assertTrue((root / "artifacts/mupdf-worker.log").is_file())
+
+    def test_native_worker_exit_reports_windows_code_source_and_last_page(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            stdout = (
+                json.dumps({"event": "page_start", "page_no": 1}) + "\n"
+                + json.dumps({"event": "page_result", "page_no": 1, "blocks": []}) + "\n"
+                + json.dumps({"event": "page_start", "page_no": 2}) + "\n"
+            ).encode("utf-8")
+
+            def fake_run(command, **kwargs):
+                self.assertTrue(command[1].endswith("mupdf_worker.py"))
+                self.assertFalse(kwargs["check"])
+                Path(command[3]).write_bytes(stdout)
+                return type("Completed", (), {
+                    "returncode": 3221226505,
+                    "stdout": b"",
+                    "stderr": b"native fail-fast",
+                })()
+
+            with patch("doc_parser.preparation.subprocess.run", side_effect=fake_run):
+                with self.assertRaises(NativeProcessError) as caught:
+                    _office_visible_blocks_isolated(
+                        root / "generated.pdf", [1, 2], 2.0,
+                        source_path="broken.pptx", artifact_dir=root / "artifacts",
+                    )
+            error = caught.exception
+            self.assertEqual(error.page_no, 2)
+            self.assertEqual(error.exit_code, 3221226505)
+            self.assertIn("source=broken.pptx", str(error))
+            self.assertIn("hex=0xC0000409", str(error))
+            report = json.loads(
+                (root / "artifacts/mupdf-worker.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["completed_pages"], [1])
+            self.assertEqual(report["last_started_page"], 2)
+            self.assertIn(
+                "native fail-fast",
+                (root / "artifacts/mupdf-worker.log").read_text(encoding="utf-8"),
+            )
 
     def test_native_text_requires_bbox_coverage(self):
         metadata = [{"box": [0, 0, 100, 40]}, {"box": [100, 0, 175, 40]}]

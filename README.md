@@ -55,7 +55,8 @@ src/versioning/
   diff.py                 # 最近两个 revision 的只读正文、父块与向量引用差异
 src/doc_parser/
   docx_native_ir.py         # DOCX 原生段落直读、块到段落下标映射与 Heading 样式回写
-  preparation.py          # 格式识别、原生抽取、Office/PDF/图片页包
+  preparation.py          # 格式识别、原生抽取、Office/PDF/图片页包与原生进程错误
+  mupdf_worker.py         # Office 渲染 PDF 的独立 MuPDF 文本框提取与逐页进度
   docx_numbering.py       # OOXML 自动编号列表、层级与序号提取
   archive_security.py     # 压缩包安全边界、惰性 BFS 展开与来源链
   pipeline.py             # 区域对象、识别编排、crop 上下文、DocumentIR 与 Markdown 导出
@@ -132,6 +133,8 @@ py -m venv .venv
 `--prepare-only` 不加载任何模型。它仍会生成页图、原生对象、页包和 DocumentIR。纯文本、JSON、DOCX、PPTX、XLSX 等可保留原生正文；只有视觉页骨架时还没有可构建的正文块。
 
 TXT/CSV/Markdown 等纯文本按 BOM、UTF-8、GB18030 顺序严格解码，并在 `native/objects.json` 的 `encoding` 记录实际编码；未知编码仍明确失败，不使用替换字符制造乱码。旧 Office（`.doc/.ppt/.pps/.xls`）不是由 Python 库直接读取二进制正文，而是通过 LibreOffice 转 PDF，再抽取文字层并保留页图；`.pps` 是老 PowerPoint 放映格式。LibreOffice 控制台输出按原始字节捕获，再按本地编码、UTF-8、GB18030 解码，避免中文 Windows 的转换日志导致 `UnicodeDecodeError`。
+
+Office 转 PDF 后，PDFium 负责页图，MuPDF 只负责文字框；后者在每个文档的独立子进程中运行，并通过单独的事件文件逐页报告进度。`cannot create appearance stream for Screen annotations` 等原生诊断会保留到 `native/mupdf-worker.log`，摘要写入 `native/mupdf-worker.json`，可继续时不会伪报解析失败。若 MuPDF 直接终止进程，父进程会转为 `NativeProcessError`，错误包含原始源文件、最后开始页、退出码及 Windows 十六进制码；目录批处理将该文档记为 failed 并写 `job-error.json`，随后继续其他文件。此隔离不等于已经证明 Screen 警告就是原崩溃根因，也不覆盖直接 PDF 的 PDFium 渲染或后续 Paddle/OCR 原生终止。
 
 轻量 OCR worker 的 stdin／stdout JSON Lines 协议固定为 UTF-8，父进程以二进制管道读取。Paddle 或原生库绕过 Python 日志重定向、直接写入 stdout 的 GBK／GB18030 中文日志会作为诊断信息解码并跳过，不再触发 `UnicodeDecodeError`；含中文 OCR 正文的响应仍必须是严格 UTF-8 JSON，非法协议立即报错而不是等到超时。编码回退和替换字符只用于外部命令诊断日志，不用于知识正文。
 

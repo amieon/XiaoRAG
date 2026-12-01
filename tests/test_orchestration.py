@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from doc_parser.document_ir import Block, DocumentIR, Page, SourceRef
 from doc_parser.orchestration import run_folder, run_path
 from doc_parser.pipeline import PageParseResult, ParserConfig, write_page_result
+from doc_parser.preparation import NativeProcessError
 
 
 class FakePool:
@@ -201,6 +202,39 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(manifest["counts"]["failed"], 1)
         self.assertEqual(manifest["counts"]["success"], 1)
         self.assertIn("still runs", (self.root / "out/documents/b.txt/results/document.json").read_text(encoding="utf-8"))
+
+    def test_native_worker_failure_is_one_failed_job_and_later_file_continues(self):
+        from doc_parser import orchestration
+
+        (self.inputs / "a.pptx").write_bytes(b"fixture")
+        (self.inputs / "b.txt").write_text("still runs", encoding="utf-8")
+        original = orchestration.run_document
+
+        def fail_first(source, output, **kwargs):
+            if source.name == "a.pptx":
+                raise NativeProcessError(
+                    "office_text_extraction", str(source),
+                    page_no=2, exit_code=3221226505, detail="native fail-fast",
+                )
+            return original(source, output, **kwargs)
+
+        with patch("doc_parser.orchestration.run_document", side_effect=fail_first):
+            manifest = run_folder(
+                self.inputs, self.root / "native-out", prepare_only=True,
+                config=ParserConfig(cpu_workers=1),
+            )
+        self.assertEqual(manifest["status"], "partial")
+        self.assertEqual(manifest["counts"], {"success": 1, "failed": 1, "unsupported": 0})
+        failed = manifest["files"][0]
+        self.assertEqual(failed["error_type"], "NativeProcessError")
+        self.assertIn("page=2", failed["error"])
+        self.assertIn("0xC0000409", failed["error"])
+        error_path = self.root / "native-out/documents/a.pptx/job-error.json"
+        self.assertEqual(json.loads(error_path.read_text(encoding="utf-8")), failed)
+        self.assertIn(
+            "still runs",
+            (self.root / "native-out/documents/b.txt/results/document.json").read_text(encoding="utf-8"),
+        )
 
     def test_run_path_maps_single_file_page_limit_argument(self):
         source = self.inputs / "one.txt"
