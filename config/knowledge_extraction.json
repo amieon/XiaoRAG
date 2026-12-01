@@ -1,0 +1,13 @@
+{
+  "schema_version": "knowledge-extraction-config.v1",
+  "extractor": {
+    "type": "rules",
+    "profile_id": "open-generic-v1",
+    "max_tokens": 4096,
+    "max_retries": 2,
+    "use_response_format": true,
+    "disable_thinking": false,
+    "timeout": 120.0,
+    "device": "auto"
+  }
+}

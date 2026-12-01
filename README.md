@@ -29,6 +29,16 @@ src/doc_chunking/
   cdc.py                  # 有界滚动哈希、内容定义候选点与自然边界吸附
   engine.py               # 章节树 groups → parent/child，CDC 映射原块及列表条款约束
   validation.py           # 父子关系、正文切片、来源与字符区间硬校验
+src/knowledge_extraction/
+  models.py               # 通用 Fact／Relation／Qualifier／Evidence，不含领域字段
+  units.py                # structural-chunk／knowledge-unit 的只读提取输入适配
+  evidence.py             # body_text 逐字匹配、歧义拒绝与 source_refs 字符映射
+  structural.py           # 父子、相邻、显式跨页／题注及唯一编号引用关系
+  base.py                 # AssertionExtractor 接口与非敏感缓存指纹
+  rules.py                # 保守的显式键值行规则提取器
+  llm.py                  # DeepSeek、Qwen 在线及其他 OpenAI 兼容服务
+  local_qwen.py           # Transformers 直读本地 Qwen，禁止联网加载
+  pipeline.py             # 候选 Evidence 硬门禁、拒绝记录与文档派生快照
 src/hybrid_retrieval/
   adapter.py              # 混合检索输入：structural-chunk.v1 → 统一检索单元与 parent 库
   tokenizer.py            # 中文单字＋相邻二元词，英文／数字／版本号完整保留
@@ -74,6 +84,7 @@ scripts/
   build_docx_heading_dataset.py # 无 OCR 的 DOCX 标题补充、章节树和新样式 DOCX 数据集
   build_chapter_tree.py        # DocumentIR 独立构建章节树和结构 groups
   build_chunks.py              # 生成 structural-chunk.v1 两层父子块并硬校验
+  extract_knowledge.py         # 通用 Fact／Relation／Evidence 与结构关系独立提取入口
   export_retrieval_units.py    # 统一双方切块输出，导出 M2 检索单元
   merge_retrieval_units.py     # 多文档 units/parents 合并为一份建库语料
   build_retrieval_index.py     # 同时构建稠密向量与 BM25 本地索引
@@ -88,6 +99,7 @@ scripts/
 config/
   parser.json             # 路由、识别和并行参数
   knowledge_units.json    # 知识单元切分与复核参数
+  knowledge_extraction.json # 通用提取器选择与非敏感运行参数，默认规则模式
 tests/                        # 无模型单元与 CLI 端到端测试
 ```
 
@@ -767,6 +779,35 @@ knowledge-units/
 ```
 
 字段定义、ID 生成和一致性约束见 [知识单元构建与证据定位技术方案](docs/知识单元构建与证据定位技术方案.md)。
+
+## 通用 Fact／Relation 与 Evidence 提取
+
+该模块直接消费现有 `chunks.jsonl` 或 `knowledge-units.jsonl`，只增加派生记录，不改写 DocumentIR、章节树和知识单元。核心模型没有合同、会议纪要等领域字段；`profile_id=open-generic-v1` 只约束通用属性、事件、状态、开放关系和限定条件。
+
+```bat
+.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-structure" --structure-only
+.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-rules" --extractor rules
+.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-deepseek" --extractor deepseek
+.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-qwen" --extractor qwen_online --model "your-qwen-model"
+.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-local" --extractor qwen_local --model-path "models\your-local-qwen"
+.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-other" --extractor openai_compatible --base-url "http://127.0.0.1:8000/v1" --model "your-model"
+```
+
+DeepSeek、Qwen 在线服务和其他 OpenAI 兼容服务共用严格 JSON 协议；Qwen 本地模式使用 Transformers 直读含 `config.json` 的本地目录并设置 `local_files_only=True`。密钥只从 `DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY` 或 `ASSERTION_MODEL_API_KEY` 等环境变量读取，不接受命令行密钥参数，也不进入描述文件。默认文档构建流程不会自动调用这些在线服务。
+
+模型候选只有在 `evidence_quotes` 逐字存在于当前单元 `body_text` 时才发布；重复出现导致定位歧义、引用标题前缀、部分 quote 不存在或缺少 Evidence 的候选全部进入 `rejected.json`。字符偏移由程序计算，`body_parts` 存在时进一步映射到原块 `source_refs`。`source_verified` 仅表示当前单元原文支持，不表示现实世界事实核验或模型精度验收。
+
+确定性结构层只生成父子包含、同父相邻、显式题注归属、DocumentIR 中已接受关系和唯一编号题注引用；不会根据最近图片猜题注，也不会自行猜跨页续段。传入 `--document-ir` 可导出 IR 中已有的显式关系。
+
+```text
+extraction-output/
+  facts.jsonl          # 通过 Evidence 门禁的派生事实
+  relations.jsonl      # 语义关系＋确定性结构关系
+  evidence.jsonl       # 单元正文区间、逐字 quote 与来源块指针
+  rejected.json        # 未发布候选及机器可读拒绝原因
+  diagnostics.json     # 缺失父指针、歧义编号等结构诊断
+  manifest.json        # 单元正文哈希、提取器非敏感描述与计数
+```
 
 ## 并行参数
 
