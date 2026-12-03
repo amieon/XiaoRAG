@@ -116,3 +116,43 @@ def test_python_batch_allows_empty_or_fully_excluded_ir_without_predictions(tmp_
     for name in ("空文档", "纯页眉"):
         check = json.loads((output / name / "self_check.json").read_text(encoding="utf-8"))
         assert check["integrity"]["status"] == "passed"
+
+
+
+def test_native_fixed_batch_needs_no_predictions_and_reuses_its_own_checkpoint(tmp_path):
+    source = tmp_path / "native-input"
+    document_id = write_document(source, "原生文档", "第二章 编号文本不提升为标题")
+    output = tmp_path / "native-output"
+    command = [
+        sys.executable, str(ROOT / "scripts" / "build_chunks_batch.py"),
+        "--input", str(source), "--output-root", str(output),
+        "--structure-strategy", "native_fixed",
+    ]
+    completed = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    manifest = json.loads((output / "batch-manifest.json").read_text(encoding="utf-8"))
+    assert manifest["structure_strategy"] == "native_fixed"
+    assert manifest["predictions"] is None
+    assert manifest["success_count"] == 1
+    groups = json.loads((output / "原生文档" / "chapter-groups.json").read_text(encoding="utf-8"))
+    decision = json.loads((output / "原生文档" / "decision.json").read_text(encoding="utf-8"))
+    assert groups["schema_version"] == "chapter-groups.v1"
+    assert groups["strategy"] == decision["structure_strategy"] == "native_fixed"
+    assert groups["self_check"]["status"] == "passed"
+    assert decision["counts"]["prediction_input_count"] == 0
+
+    resumed = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    manifest = json.loads((output / "batch-manifest.json").read_text(encoding="utf-8"))
+    assert manifest["skipped_count"] == 1 and manifest["success_count"] == 0
+
+    predictions = tmp_path / "不应消费.jsonl"
+    predictions.write_text(json.dumps({
+        "document_id": document_id, "block_id": "b0", "label": "heading",
+    }) + "\n", encoding="utf-8")
+    rejected = subprocess.run(
+        [*command, "--predictions", str(predictions)],
+        cwd=ROOT, text=True, capture_output=True,
+    )
+    assert rejected.returncode != 0
+    assert "native_fixed 不消费 --predictions" in rejected.stderr

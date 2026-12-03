@@ -65,22 +65,33 @@ def _read_export(export_dir: Path):
         raise ValueError("versioning_requires_retrieval-preparation.v1")
     units = read_jsonl(export_dir / "retrieval-units.jsonl")
     parents = read_jsonl(export_dir / "retrieval-parents.jsonl")
-    if not units or not parents or len(units) != manifest.get("unit_count") or len(parents) != manifest.get("parent_count"):
+    assets_path = export_dir / "retrieval-assets.jsonl"
+    assets = read_jsonl(assets_path) if assets_path.is_file() else []
+    if (
+        (not units and not assets)
+        or (bool(units) and not parents)
+        or len(units) != manifest.get("unit_count")
+        or len(parents) != manifest.get("parent_count")
+        or len(assets) != manifest.get("asset_unit_count", 0)
+    ):
         raise ValueError("versioning_export_count_or_content_mismatch")
     if any(unit.get("schema_version") != "retrieval-unit.v1" for unit in units):
         raise ValueError("versioning_requires_retrieval-unit.v1")
     if any(parent.get("schema_version") != "retrieval-parent.v1" for parent in parents):
         raise ValueError("versioning_requires_retrieval-parent.v1")
+    if any(asset.get("schema_version") != "retrieval-asset.v1" for asset in assets):
+        raise ValueError("versioning_requires_retrieval-asset.v1")
     document_id = manifest.get("document_id")
     if any(unit.get("document_id") != document_id for unit in units) or any(
         parent.get("document_id") != document_id for parent in parents
-    ):
+    ) or any(asset.get("document_id") != document_id for asset in assets):
         raise ValueError("versioning_export_document_mismatch")
     unit_ids = [unit.get("unit_id") for unit in units]
     parent_ids = [parent.get("parent_id") for parent in parents]
-    if any(not isinstance(value, str) or not value for value in unit_ids + parent_ids):
+    asset_ids = [asset.get("asset_unit_id") for asset in assets]
+    if any(not isinstance(value, str) or not value for value in unit_ids + parent_ids + asset_ids):
         raise ValueError("versioning_export_ids_require_nonempty_strings")
-    if len(set(unit_ids)) != len(unit_ids) or len(set(parent_ids)) != len(parent_ids):
+    if any(len(set(values)) != len(values) for values in (unit_ids, parent_ids, asset_ids)):
         raise ValueError("versioning_export_duplicate_id")
     for unit in units:
         text = unit.get("embedding_text")
@@ -128,7 +139,7 @@ def _read_export(export_dir: Path):
     manifest["source_path"] = str(Path(source_path).resolve())
     manifest["source_sha256"] = source_sha256
     model_id, dimension, input_vectors = _read_input_vectors(export_dir, manifest, units)
-    return manifest, units, parents, snapshot_path, model_id, dimension, input_vectors
+    return manifest, units, parents, assets, snapshot_path, model_id, dimension, input_vectors
 
 
 def _vector_ref(model_id: str, content_hash: str) -> dict[str, str]:
@@ -137,6 +148,8 @@ def _vector_ref(model_id: str, content_hash: str) -> dict[str, str]:
 
 def _read_input_vectors(export_dir: Path, manifest: dict, units: list[dict]):
     """验证上游向量的文件与绑定；不重新编码，也不声称能证明语义等价。"""
+    if not units and not manifest.get("vectorization_performed"):
+        return None, None, {}
     if manifest.get("vectorization_performed") is not True:
         raise ValueError("versioning_requires_precomputed_vectors_from_export")
     model_id = manifest.get("embedding_model")
@@ -190,7 +203,7 @@ def _previous_reuse(previous_units: list[dict], store: Path, model_id: str):
     return result
 
 
-def _versioned_records(document_key, revision, units, parents, vector_refs):
+def _versioned_records(document_key, revision, units, parents, assets, vector_refs):
     """parent_key 使用章节路径＋同路径出现序号；child 仅保留 parent 内普通序号。"""
     parent_versions = {}
     parent_keys = {}
@@ -237,7 +250,26 @@ def _versioned_records(document_key, revision, units, parents, vector_refs):
         })
     if set(child_ordinals) != set(parent_versions):
         raise ValueError("versioning_parent_without_children")
-    return versioned_units, versioned_parents
+    unit_versions = {
+        source["unit_id"]: versioned["unit_id"]
+        for source, versioned in zip(units, versioned_units)
+    }
+    versioned_assets = []
+    for index, asset in enumerate(assets):
+        source_parent = asset.get("parent_id")
+        if source_parent is not None and source_parent not in parent_versions:
+            raise ValueError("versioning_dangling_asset_parent_id")
+        source_unit = asset.get("unit_id")
+        versioned_assets.append({
+            **asset, "source_document_id": asset["document_id"], "document_id": document_key,
+            "source_asset_unit_id": asset["asset_unit_id"],
+            "asset_unit_id": f"{document_key}:r{revision:06d}:a{index:06d}",
+            "source_unit_id": source_unit, "unit_id": unit_versions.get(source_unit),
+            "source_parent_id": source_parent,
+            "parent_id": parent_versions.get(source_parent) if source_parent is not None else None,
+            "revision": revision,
+        })
+    return versioned_units, versioned_parents, versioned_assets
 
 
 def publish_version(export_dir: str | Path, store: str | Path) -> dict[str, Any]:
@@ -246,7 +278,7 @@ def publish_version(export_dir: str | Path, store: str | Path) -> dict[str, Any]
     if store == export_dir or export_dir in store.parents:
         raise ValueError("versioning_store_must_be_outside_readonly_input")
     (
-        export_manifest, units, parents, fixed_original,
+        export_manifest, units, parents, assets, fixed_original,
         model_id, dimension, input_vectors,
     ) = _read_export(export_dir)
     source_path = export_manifest["source_path"]
@@ -308,8 +340,8 @@ def publish_version(export_dir: str | Path, store: str | Path) -> dict[str, Any]
                     temporary.unlink()
             newly_copied += 1
 
-        versioned_units, versioned_parents = _versioned_records(
-            document_key, revision, units, parents, vector_refs,
+        versioned_units, versioned_parents, versioned_assets = _versioned_records(
+            document_key, revision, units, parents, assets, vector_refs,
         )
         version_id = f"{document_key}:r{revision:06d}:{source_sha256[:16]}"
         manifest = {
@@ -323,8 +355,9 @@ def publish_version(export_dir: str | Path, store: str | Path) -> dict[str, Any]
             "snapshot_complete": True, "diff_persisted": False,
             "chunking": export_manifest.get("chunking"),
             "unit_count": len(versioned_units), "parent_count": len(versioned_parents),
+            "asset_unit_count": len(versioned_assets),
             "embedding_model": model_id, "embedding_dimension": dimension,
-            "vector_store": VECTOR_STORE_VERSION, "vectors_precomputed": True,
+            "vector_store": VECTOR_STORE_VERSION, "vectors_precomputed": bool(units),
             "reused_from_previous_count": reused_previous,
             "reused_from_global_count": reused_global,
             "newly_copied_vector_count": newly_copied,
@@ -338,6 +371,7 @@ def publish_version(export_dir: str | Path, store: str | Path) -> dict[str, Any]
             shutil.copyfile(fixed_original, source_target)
             _write_jsonl(staging / "retrieval-units.jsonl", versioned_units)
             _write_jsonl(staging / "retrieval-parents.jsonl", versioned_parents)
+            _write_jsonl(staging / "retrieval-assets.jsonl", versioned_assets)
             _write_json(staging / "manifest.json", manifest)
             os.replace(staging, final)
             current_tmp = document_root / f".current-{uuid4().hex}.tmp"

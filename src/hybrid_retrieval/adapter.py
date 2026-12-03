@@ -8,7 +8,8 @@ from typing import Any, Iterable
 
 UNIT_SCHEMA = "retrieval-unit.v1"
 PARENT_SCHEMA = "retrieval-parent.v1"
-PRODUCERS = {"senior_strategy", "chapter_tree"}
+ASSET_SCHEMA = "retrieval-asset.v1"
+PRODUCERS = {"native_fixed", "chapter_tree"}
 
 
 def _text_hash(text: str) -> str:
@@ -63,6 +64,29 @@ def _source_fields(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _content_fields(record: dict[str, Any]) -> dict[str, Any]:
+    metadata = record.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        raise ValueError("chunk_metadata_requires_object")
+    kinds = record.get("content_kinds", metadata.get("block_kinds", []))
+    assets = record.get("asset_refs", [])
+    if not isinstance(kinds, list) or any(not isinstance(item, str) for item in kinds):
+        raise ValueError("chunk_content_kinds_require_string_list")
+    if not isinstance(assets, list) or any(not isinstance(item, dict) for item in assets):
+        raise ValueError("chunk_asset_refs_require_object_list")
+    quality_status = record.get("quality_status", "unknown")
+    if quality_status not in {"pass", "review", "fail", "unknown"}:
+        raise ValueError("chunk_quality_status_invalid")
+    return {
+        "content_kinds": list(dict.fromkeys(kinds)),
+        "asset_refs": deepcopy(assets),
+        "quality_status": quality_status,
+        "quality": deepcopy(metadata.get("quality", {"status": quality_status})),
+        "block_metadata": deepcopy(metadata.get("block_metadata", [])),
+        "page_contexts": deepcopy(metadata.get("page_contexts", [])),
+    }
+
+
 def _provenance(record: dict[str, Any], producer: str) -> dict[str, Any]:
     return {
         "producer": producer,
@@ -91,6 +115,9 @@ def adapt_structural_chunks(
     if len(document_ids) != 1:
         raise ValueError("one_adapter_run_requires_one_document")
     document_id = document_ids.pop()
+    for item in records:
+        if item.get("format_channel") == "document" and item.get("strategy") != producer:
+            raise ValueError("chunk_strategy_and_producer_mismatch")
     chunk_ids = [_required_string(item, "chunk_id") for item in records]
     if len(set(chunk_ids)) != len(chunk_ids):
         raise ValueError("duplicate_chunk_id")
@@ -149,6 +176,7 @@ def adapt_structural_chunks(
             "title_path": _string_list(parent, "title_path"),
             "clause_path": _string_list(parent, "clause_path"),
             "kind": parent.get("kind"),
+            **_content_fields(parent),
             "length": deepcopy(parent.get("length")),
             **_source_fields(parent),
             "security": deepcopy(policy),
@@ -175,6 +203,7 @@ def adapt_structural_chunks(
             "title_path": _string_list(child, "title_path"),
             "clause_path": _string_list(child, "clause_path"),
             "kind": child.get("kind"),
+            **_content_fields(child),
             "length": deepcopy(child.get("length")),
             "split_reasons": deepcopy(metadata.get("split_reasons", [])),
             "oversize_character_budget": bool(metadata.get("oversize_character_budget")),
@@ -183,11 +212,35 @@ def adapt_structural_chunks(
             "provenance": _provenance(child, producer),
             "content_hash": _text_hash(embedding_text),
         })
+    asset_units = []
+    for child in children:
+        content = _content_fields(child)
+        if not content["asset_refs"]:
+            continue
+        asset_units.append({
+            "schema_version": ASSET_SCHEMA,
+            "asset_unit_id": namespaced(child["chunk_id"]) + ":assets",
+            "unit_id": namespaced(child["chunk_id"]),
+            "source_chunk_id": child["chunk_id"],
+            "document_id": document_id,
+            "parent_id": namespaced(child["parent_id"]) if child["parent_id"] in indexable_parent_ids else None,
+            "source_parent_id": child["parent_id"],
+            "title_path": _string_list(child, "title_path"),
+            "clause_path": _string_list(child, "clause_path"),
+            "kind": child.get("kind"),
+            **content,
+            "body_text": child.get("body_text", ""),
+            "text_indexed": child["chunk_id"] in {item["chunk_id"] for item in indexable_children},
+            **_source_fields(child),
+            "security": deepcopy(policy),
+            "provenance": _provenance(child, producer),
+        })
     return {
         "document_id": document_id,
         "producer": producer,
         "retrieval_units": retrieval_units,
         "parents": parent_units,
+        "asset_units": asset_units,
         "self_check": {
             "status": "passed", "input_chunk_count": len(records),
             "retrieval_unit_count": len(retrieval_units), "parent_count": len(parent_units),
@@ -195,6 +248,8 @@ def adapt_structural_chunks(
             "excluded_empty_child_ids": excluded_empty_child_ids,
             "excluded_empty_parent_count": len(excluded_empty_parent_ids),
             "excluded_empty_parent_ids": excluded_empty_parent_ids,
+            "asset_unit_count": len(asset_units),
+            "nontext_asset_unit_count": sum(not item["text_indexed"] for item in asset_units),
             "text_rewritten": False, "security_source": "explicit_policy",
         },
     }

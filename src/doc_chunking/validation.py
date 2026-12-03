@@ -5,9 +5,77 @@ import json
 from .model import normalize_document
 
 
+def _quality_status(value):
+    if isinstance(value, dict):
+        value = value.get("status", value.get("quality_status"))
+    if not isinstance(value, str):
+        return None
+    value = value.strip().casefold()
+    value = {"passed": "pass", "ok": "pass", "failed": "fail", "error": "fail"}.get(value, value)
+    return value if value in {"pass", "review", "fail", "unknown"} else "unknown"
+
+
+def _combined_quality(statuses):
+    values = list(statuses)
+    if "fail" in values:
+        return "fail"
+    if "review" in values:
+        return "review"
+    if not values or "unknown" in values:
+        return "unknown"
+    return "pass"
+
+
+def _expected_block_quality(block):
+    metadata = block.get("metadata") or {}
+    values = [_quality_status(metadata.get("quality_status")), _quality_status(metadata.get("quality"))]
+    for ref in block.get("sources", []):
+        page = ref.get("page_metadata") or {}
+        values.extend((_quality_status(page.get("quality_status")), _quality_status(page.get("quality"))))
+    return _combined_quality(value for value in values if value is not None)
+
+
+def _expected_assets(block):
+    metadata = block.get("metadata") or {}
+    values = []
+    if isinstance(metadata.get("asset_path"), str) and metadata["asset_path"]:
+        values.append(("asset_path", metadata["asset_path"]))
+    paths = metadata.get("asset_paths")
+    for path in paths if isinstance(paths, list) else []:
+        if isinstance(path, str) and path:
+            values.append(("asset_paths", path))
+    if block.get("kind") in {"image", "chart", "figure"}:
+        refs = metadata.get("refs")
+        for path in refs if isinstance(refs, list) else []:
+            if isinstance(path, str) and path:
+                values.append(("refs", path))
+    result = []
+    seen = set()
+    for source, path in values:
+        if path in seen:
+            continue
+        seen.add(path)
+        result.append({
+            "block_id": block["block_id"], "kind": block.get("native_kind", block.get("kind")),
+            "path": path, "source_field": source,
+        })
+    return result
+
+
+def _metadata_contains(actual, expected):
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and all(
+            key in actual and _metadata_contains(actual[key], value)
+            for key, value in expected.items()
+        )
+    return actual == expected
+
+
 def validate_result(result, ir, native=None):
     originals = {b.get("block_id", b.get("id")): b for p in ir["pages"] for b in p["blocks"]}
-    canonical = {b["block_id"]: b["sources"][0] for b in normalize_document(ir)}
+    normalized = normalize_document(ir)
+    canonical = {b["block_id"]: b["sources"][0] for b in normalized}
+    canonical_blocks = {b["block_id"]: b for b in normalized}
     parents, children = result["parents"], result["children"]
     all_chunks = parents + children
     ids = [c["chunk_id"] for c in all_chunks]
@@ -74,6 +142,63 @@ def validate_result(result, ir, native=None):
             issues.append("unverified_token_count")
         if set(chunk["source_block_ids"]) != {r["block_id"] for r in chunk["source_refs"]}:
             issues.append("source_id_inventory")
+        source_ids = chunk["source_block_ids"]
+        if all(block_id in canonical_blocks for block_id in source_ids):
+            selected = [canonical_blocks[block_id] for block_id in source_ids]
+            expected_kinds = sorted({block.get("native_kind", block.get("kind")) for block in selected})
+            if chunk.get("content_kinds") != expected_kinds:
+                issues.append("content_kinds_differ_from_ir")
+            expected_assets = [asset for block in selected for asset in _expected_assets(block)]
+            if chunk.get("asset_refs") != expected_assets:
+                issues.append("asset_refs_differ_from_ir")
+
+            entries = chunk["metadata"].get("block_metadata")
+            if not isinstance(entries, list) or len(entries) != len(source_ids):
+                issues.append("block_metadata_coverage")
+                entries = []
+            elif {entry.get("block_id") for entry in entries if isinstance(entry, dict)} != set(source_ids):
+                issues.append("block_metadata_coverage")
+            expected_statuses = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    issues.append("block_metadata_coverage")
+                    continue
+                block = canonical_blocks[entry.get("block_id")]
+                if entry.get("kind") != block.get("kind") or entry.get("native_kind") != block.get("native_kind"):
+                    issues.append("block_metadata_kind")
+                if not _metadata_contains(entry.get("metadata"), block.get("metadata") or {}):
+                    issues.append("block_metadata_lost")
+                status = _expected_block_quality(block)
+                expected_statuses.append({"block_id": block["block_id"], "status": status})
+                if entry.get("quality_status") != status:
+                    issues.append("block_quality_status")
+            expected_quality = _combined_quality(item["status"] for item in expected_statuses)
+            quality = chunk["metadata"].get("quality")
+            if chunk.get("quality_status") != expected_quality:
+                issues.append("chunk_quality_status")
+            if not isinstance(quality, dict) or any((
+                quality.get("status") != expected_quality,
+                quality.get("block_statuses") != expected_statuses,
+                quality.get("unknown_block_count") != sum(
+                    item["status"] == "unknown" for item in expected_statuses
+                ),
+            )):
+                issues.append("quality_metadata")
+
+        expected_pages = []
+        seen_pages = set()
+        for ref in chunk["source_refs"]:
+            unit_id = ref.get("unit_id")
+            if unit_id in seen_pages:
+                continue
+            seen_pages.add(unit_id)
+            expected_pages.append({
+                "unit_id": unit_id, "page_number": ref.get("page_number"),
+                "image_ref": ref.get("page_image_ref"),
+                "metadata": ref.get("page_metadata") or {},
+            })
+        if chunk["metadata"].get("page_contexts") != expected_pages:
+            issues.append("page_contexts_differ_from_source_refs")
         if chunk["metadata"].get("body_rendering") == "ir_blocks":
             parts = chunk["metadata"].get("body_parts", [])
             if "\n\n".join(p["text"] for p in parts) != chunk["body_text"]:
@@ -92,7 +217,10 @@ def validate_result(result, ir, native=None):
                 issues.append("source_block_not_in_ir")
                 continue
             expected = canonical[ref["block_id"]]
-            if any(ref.get(k) != expected.get(k) for k in ("unit_id", "unit_index", "unit_type", "page_number", "bbox", "source_type", "confidence", "native_id")):
+            if any(ref.get(k) != expected.get(k) for k in (
+                "unit_id", "unit_index", "unit_type", "page_number", "bbox",
+                "source_type", "confidence", "native_id", "page_image_ref", "page_metadata",
+            )):
                 issues.append("source_location_differs_from_ir")
             if "char_start" in ref or "char_end" in ref:
                 start, end = ref.get("char_start"), ref.get("char_end")

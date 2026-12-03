@@ -11,11 +11,6 @@ import threading
 from typing import Any, Callable
 
 from .document_ir import Block, DocumentIR, Page, SourceRef
-from .knowledge_units import (
-    KnowledgeUnitConfig,
-    build_knowledge_units as build_units,
-    write_knowledge_units,
-)
 from .native_text import segment_native_page
 from .preparation import prepare_document
 from .pipeline import (
@@ -177,11 +172,9 @@ def run_document(
     output: str | Path,
     *,
     config: ParserConfig | None = None,
-    knowledge_unit_config: KnowledgeUnitConfig | None = None,
     dpi: int = 150,
     office_converter: str | None = None,
     prepare_only: bool = False,
-    build_knowledge_units: bool = False,
     runtime_pool: Any = None,
     runtime_pool_factory: Callable[[], Any] | None = None,
     max_pages: int | None = None,
@@ -310,18 +303,6 @@ def run_document(
     with (results_root / "routes.jsonl").open("w", encoding="utf-8") as stream:
         for route in all_routes:
             stream.write(json.dumps(route, ensure_ascii=False, default=str) + "\n")
-    knowledge_unit_summary = None
-    if build_knowledge_units:
-        knowledge_unit_result = build_units(document, knowledge_unit_config)
-        write_knowledge_units(knowledge_unit_result, results_root / "knowledge-units")
-        knowledge_unit_manifest = knowledge_unit_result.manifest
-        knowledge_unit_summary = {
-            "output_dir": "results/knowledge-units",
-            "unit_count": knowledge_unit_manifest["counts"]["units"],
-            "indexable_unit_count": knowledge_unit_manifest["counts"]["indexable_units"],
-            "location_count": knowledge_unit_manifest["counts"]["locations"],
-            "coverage_ratio": knowledge_unit_manifest["coverage_ratio"],
-        }
     engines = {}
     for route in all_routes:
         engine = route.get("engine", "unknown")
@@ -341,8 +322,7 @@ def run_document(
         "parallelism": runtime_pool.parallelism_report() if runtime_pool is not None else None,
         "prepared_manifest": "manifest.json",
         "document_ir": "results/document.json",
-        "build_knowledge_units": build_knowledge_units,
-        "knowledge_units": knowledge_unit_summary,
+        "knowledge_build": "scripts/build_chunks.py",
         "pages": page_summaries,
     }
     _write_json(results_root / "manifest.json", manifest)
@@ -383,11 +363,9 @@ def run_folder(
     output_root: str | Path,
     *,
     config: ParserConfig | None = None,
-    knowledge_unit_config: KnowledgeUnitConfig | None = None,
     dpi: int = 150,
     office_converter: str | None = None,
     prepare_only: bool = False,
-    build_knowledge_units: bool = False,
     runtime_pool: Any = None,
     runtime_pool_factory: Callable[[], Any] | None = None,
     max_pages_per_document: int | None = None,
@@ -436,11 +414,9 @@ def run_folder(
                 source,
                 job_output,
                 config=config,
-                knowledge_unit_config=knowledge_unit_config,
                 dpi=dpi,
                 office_converter=office_converter,
                 prepare_only=prepare_only,
-                build_knowledge_units=build_knowledge_units,
                 runtime_pool=runtime_pool,
                 runtime_pool_factory=shared_factory,
                 max_pages=max_pages_per_document,
@@ -481,7 +457,7 @@ def run_folder(
         "file_count": len(files),
         "counts": counts,
         "prepare_only": prepare_only,
-        "build_knowledge_units": build_knowledge_units,
+        "knowledge_build": "scripts/build_chunks_batch.py",
         "parallelism": {
             "cpu_worker_count": cpu_workers,
             "gpu": shared_pool.parallelism_report() if shared_pool is not None else {

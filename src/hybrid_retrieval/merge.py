@@ -47,6 +47,7 @@ def merge_retrieval_exports(
 
     units: list[dict[str, Any]] = []
     parents: list[dict[str, Any]] = []
+    assets: list[dict[str, Any]] = []
     input_summaries = []
     document_producers = set()
     vector_sources = {}
@@ -74,8 +75,13 @@ def merge_retrieval_exports(
 
         current_units = read_jsonl(units_path)
         current_parents = read_jsonl(parents_path)
-        if not current_units or not current_parents:
-            raise ValueError(f"merge_empty_units_or_parents:{directory}")
+        assets_path = directory / "retrieval-assets.jsonl"
+        current_assets = read_jsonl(assets_path) if assets_path.is_file() else []
+        if not current_units and not current_assets:
+            raise ValueError(f"merge_empty_units_and_assets:{directory}")
+        if (current_units and not current_parents) or any(record.get("parent_id") is not None for record in current_units):
+            if not current_parents:
+                raise ValueError(f"merge_missing_parents:{directory}")
         if manifest.get("unit_count") != len(current_units) or manifest.get("parent_count") != len(current_parents):
             raise ValueError(f"merge_manifest_count_mismatch:{directory}")
         for record in current_units:
@@ -92,11 +98,24 @@ def merge_retrieval_exports(
             if record.get("document_id") != document_id or (record.get("provenance") or {}).get("producer") != producer:
                 raise ValueError("merge_parent_document_or_producer_mismatch")
             _required_string(record, "parent_id", "merge_parent_id_required")
+        if manifest.get("asset_unit_count", 0) != len(current_assets):
+            raise ValueError(f"merge_manifest_asset_count_mismatch:{directory}")
+        for record in current_assets:
+            if record.get("schema_version") != "retrieval-asset.v1":
+                raise ValueError("merge_requires_retrieval-asset.v1")
+            if record.get("document_id") != document_id or (record.get("provenance") or {}).get("producer") != producer:
+                raise ValueError("merge_asset_document_or_producer_mismatch")
+            _required_string(record, "asset_unit_id", "merge_asset_unit_id_required")
+            if not record.get("asset_refs"):
+                raise ValueError("merge_asset_refs_required")
 
         has_vectors = manifest.get("vectorization_performed") is True
-        if has_vectors != all(isinstance(record.get("vector_ref"), dict) for record in current_units):
+        if has_vectors != (bool(current_units) and all(isinstance(record.get("vector_ref"), dict) for record in current_units)):
             raise ValueError("merge_vectorization_manifest_or_refs_mismatch")
-        vectorization_states.append(has_vectors)
+        # 纯资产文档没有文本向量，属于合法的“无向量负载”，不与普通文本
+        # 文档的未向量化状态混为一谈；后者仍通过 mixed-state 检查拒绝。
+        if current_units:
+            vectorization_states.append(has_vectors)
         if has_vectors:
             model = _required_string(manifest, "embedding_model", "merge_embedding_model_required")
             dimension = manifest.get("embedding_dimension")
@@ -124,10 +143,12 @@ def merge_retrieval_exports(
                 vector_sources[vector_id] = (ref, source)
         units.extend(current_units)
         parents.extend(current_parents)
+        assets.extend(current_assets)
         input_summaries.append({
             "path": str(directory), "document_id": document_id, "producer": producer,
             "source_chunks_sha256": manifest.get("source_chunks_sha256"),
             "unit_count": len(current_units), "parent_count": len(current_parents),
+            "asset_unit_count": len(current_assets),
         })
 
     if any(vectorization_states) and not all(vectorization_states):
@@ -137,7 +158,10 @@ def merge_retrieval_exports(
 
     # unit 与 parent 共用命中装配命名空间，跨类型 ID 冲突也拒绝。
     seen: dict[str, str] = {}
-    for kind, records, key in (("unit", units, "unit_id"), ("parent", parents, "parent_id")):
+    for kind, records, key in (
+        ("unit", units, "unit_id"), ("parent", parents, "parent_id"),
+        ("asset", assets, "asset_unit_id"),
+    ):
         for record in records:
             record_id = record[key]
             if record_id in seen:
@@ -152,6 +176,15 @@ def merge_retrieval_exports(
         if parent["document_id"] != unit["document_id"]:
             raise ValueError("merge_child_parent_document_mismatch")
         child_counts[parent["parent_id"]] += 1
+    for asset in assets:
+        parent_id = asset.get("parent_id")
+        if parent_id is None:
+            continue
+        parent = parent_by_id.get(parent_id)
+        if parent is None:
+            raise ValueError(f"merge_dangling_asset_parent_id:{parent_id}")
+        if parent["document_id"] != asset["document_id"]:
+            raise ValueError("merge_asset_parent_document_mismatch")
     empty_parents = [record_id for record_id, count in child_counts.items() if count == 0]
     if empty_parents:
         raise ValueError(f"merge_parent_without_children:{empty_parents[0]}")
@@ -165,6 +198,7 @@ def merge_retrieval_exports(
         "input_count": len(input_summaries), "document_count": len({item["document_id"] for item in input_summaries}),
         "producer_document_count": len(input_summaries), "producer_counts": producer_counts,
         "unit_count": len(units), "parent_count": len(parents),
+        "asset_unit_count": len(assets),
         "records_rewritten": False, "embedding_field": "embedding_text",
         "vectorization_performed": bool(vectorization_states and vectorization_states[0]),
         "inputs": input_summaries,
@@ -183,5 +217,6 @@ def merge_retrieval_exports(
         shutil.copyfile(source, target)
     _write_jsonl(output / "retrieval-units.jsonl", units)
     _write_jsonl(output / "retrieval-parents.jsonl", parents)
+    _write_jsonl(output / "retrieval-assets.jsonl", assets)
     _write_json(output / "manifest.json", manifest)
     return manifest

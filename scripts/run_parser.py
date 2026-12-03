@@ -17,7 +17,6 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from doc_parser.knowledge_units import KnowledgeUnitConfig
 from doc_parser.orchestration import run_path
 from doc_parser.pipeline import ParserConfig
 from doc_parser.routing import GateConfig
@@ -28,8 +27,6 @@ def main() -> int:
     parser.add_argument("--input", type=Path, required=True, help="文件、压缩包、图片或目录")
     parser.add_argument("--output", type=Path, required=True, help="新的空输出目录")
     parser.add_argument("--config", type=Path, help="解析 JSON 配置；默认读取内置审计参数")
-    parser.add_argument("--build-knowledge-units", action="store_true", help="解析后生成知识单元和元素位置表")
-    parser.add_argument("--knowledge-unit-config", type=Path, help="知识单元 JSON 配置，例如 config/knowledge_units.json")
     parser.add_argument("--risk-threshold", type=float, help="只覆盖 gate.risk_threshold")
     parser.add_argument("--dpi", type=int, default=150)
     parser.add_argument("--office-converter", help="LibreOffice/soffice 可执行文件")
@@ -41,9 +38,6 @@ def main() -> int:
     parser.add_argument("--prepare-only", action="store_true", help="不加载模型，仅预处理并生成 IR 页骨架")
     args = parser.parse_args()
 
-    if args.knowledge_unit_config and not args.build_knowledge_units:
-        parser.error("--knowledge-unit-config 需要与 --build-knowledge-units 一起使用")
-    knowledge_unit_config = KnowledgeUnitConfig.from_json(args.knowledge_unit_config) if args.knowledge_unit_config else None
     config = ParserConfig.from_json(args.config) if args.config else ParserConfig()
     if args.risk_threshold is not None:
         config = replace(config, gate=GateConfig(**{
@@ -63,11 +57,9 @@ def main() -> int:
         args.input,
         args.output,
         config=config,
-        knowledge_unit_config=knowledge_unit_config,
         dpi=args.dpi,
         office_converter=args.office_converter,
         prepare_only=args.prepare_only,
-        build_knowledge_units=args.build_knowledge_units,
         max_pages_per_document=args.max_pages_per_document,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))

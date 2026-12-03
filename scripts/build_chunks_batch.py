@@ -18,7 +18,7 @@ from doc_chunking.engine import chunk_document, load_config, write_source_snapsh
 from doc_chunking.validation import validate_result
 
 OUTPUT_FILES = (
-    "chunks.jsonl", "chapter-tree.json", "preprocessing.json",
+    "chunks.jsonl", "chapter-tree.json", "chapter-groups.json", "preprocessing.json",
     "decision.json", "self_check.json",
 )
 
@@ -43,13 +43,15 @@ def _document_output(document_path: Path, input_root: Path, output_root: Path) -
     return name, output_root / relative
 
 
-def _checkpoint_fingerprint(ir, predictions, config, tree_config) -> str:
+def _checkpoint_fingerprint(ir, predictions, config, tree_config, structure_strategy) -> str:
     payload = {
-        "contract": "chunk-checkpoint.v2",
+        "contract": "chunk-checkpoint.v3",
         "document_ir": ir,
         "predictions": predictions,
         "chunking_config": config,
         "tree_config": asdict(tree_config),
+        "structure_strategy": structure_strategy,
+        "chapter_groups_schema": "chapter-groups.v1",
     }
     encoded = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
@@ -75,8 +77,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, type=Path, help="递归查找 DocumentIR document.json 的根目录")
     parser.add_argument("--output-root", required=True, type=Path, help="批量切块输出根目录")
-    parser.add_argument("--predictions", required=True, type=Path, help="全量标题／层级预测 JSONL")
+    parser.add_argument("--predictions", type=Path, help="chapter_tree 所需的全量标题／层级预测 JSONL")
     parser.add_argument("--config", type=Path, help="默认 src/doc_chunking/config.json")
+    parser.add_argument("--structure-strategy", choices=("chapter_tree", "native_fixed"), default="chapter_tree")
     parser.add_argument("--mode", choices=("native", "upstream", "hybrid"), default="hybrid")
     parser.add_argument("--flat-headings", action="store_true")
     parser.add_argument("--no-numbered-promotion", action="store_true")
@@ -86,11 +89,14 @@ def main() -> None:
     output_root = args.output_root.resolve()
     if not input_root.is_dir():
         parser.error("--input 必须是存在的目录")
-    if not args.predictions.is_file():
-        parser.error("--predictions 必须是存在的 JSONL 文件")
-    if args.mode != "hybrid":
-        parser.error("当前批量入口要求 --mode hybrid，避免提供预测却静默降级")
-    prediction_bytes = args.predictions.read_bytes()
+    if args.structure_strategy == "chapter_tree":
+        if args.predictions is None or not args.predictions.is_file():
+            parser.error("chapter_tree 要求 --predictions 为存在的 JSONL 文件")
+        if args.mode != "hybrid":
+            parser.error("当前批量入口要求 --mode hybrid，避免提供预测却静默降级")
+    elif args.predictions is not None:
+        parser.error("native_fixed 不消费 --predictions")
+    prediction_bytes = args.predictions.read_bytes() if args.predictions else b""
     predictions_by_document = defaultdict(list)
     try:
         for line_number, line in enumerate(prediction_bytes.decode("utf-8-sig").splitlines(), 1):
@@ -128,9 +134,11 @@ def main() -> None:
             "status": status,
             "input_root": str(input_root),
             "output_root": str(output_root),
-            "predictions": str(args.predictions.resolve()),
+            "predictions": str(args.predictions.resolve()) if args.predictions else None,
             "predictions_sha256": hashlib.sha256(prediction_bytes).hexdigest(),
             "mode": args.mode,
+            "structure_strategy": args.structure_strategy,
+            "chapter_groups_schema": "chapter-groups.v1",
             "document_count": len(documents),
             "success_count": sum(row["status"] == "success" for row in records),
             "skipped_count": sum(row["status"] == "skipped" for row in records),
@@ -144,7 +152,9 @@ def main() -> None:
         ir = _read_json(document_path)
         document_id = ir["document_id"]
         predictions = predictions_by_document.get(document_id, [])
-        checkpoint_fingerprint = _checkpoint_fingerprint(ir, predictions, config, tree_config)
+        checkpoint_fingerprint = _checkpoint_fingerprint(
+            ir, predictions, config, tree_config, args.structure_strategy,
+        )
         completion = _completion_status(output, checkpoint_fingerprint)
         if completion == "complete":
             records.append({"document": name, "status": "skipped", "output": str(output)})
@@ -169,7 +179,8 @@ def main() -> None:
             result = chunk_document(
                 ir, native, source_manifest, config,
                 tree_config=tree_config, predictions=predictions,
-                require_predictions=True,
+                require_predictions=args.structure_strategy == "chapter_tree",
+                structure_strategy=args.structure_strategy,
             )
             integrity = validate_result(result, ir, native)
             output.mkdir(parents=True, exist_ok=True)
@@ -180,6 +191,7 @@ def main() -> None:
                 encoding="utf-8",
             )
             _save(output / "chapter-tree.json", result["chapter_tree"])
+            _save(output / "chapter-groups.json", result["chapter_groups"])
             _save(output / "preprocessing.json", result["preprocessing"])
             _save(output / "decision.json", result["decision"])
             _save(output / "self_check.json", {

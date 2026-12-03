@@ -111,7 +111,7 @@ class OrchestrationTests(unittest.TestCase):
             return FakePool(owner)
 
         output = self.root / "out"
-        manifest = run_folder(self.inputs, output, runtime_pool_factory=factory, build_knowledge_units=True)
+        manifest = run_folder(self.inputs, output, runtime_pool_factory=factory)
         self.assertEqual(manifest["status"], "success")
         self.assertEqual(owner.created, 1)
         self.assertTrue(owner.closed)
@@ -122,9 +122,7 @@ class OrchestrationTests(unittest.TestCase):
             payload = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(payload["pages"][0]["blocks"][0]["text"], "fake:0001.png")
             self.assertIn(Path(relative).name, payload["source_path"])
-            knowledge_unit_root = output / "documents" / relative / "results/knowledge-units"
-            self.assertTrue((knowledge_unit_root / "knowledge-units.jsonl").is_file())
-            self.assertTrue((knowledge_unit_root / "element-locations.jsonl").is_file())
+            self.assertFalse((output / "documents" / relative / "results/knowledge-units").exists())
 
     def test_nested_archive_has_flat_provenance_and_real_ir(self):
         inner = io.BytesIO()
@@ -136,10 +134,10 @@ class OrchestrationTests(unittest.TestCase):
             archive.writestr("inner.zip", inner.getvalue())
         output = self.root / "archive-out"
 
-        manifest = run_path(source, output, prepare_only=True, build_knowledge_units=True)
+        manifest = run_path(source, output, prepare_only=True)
 
         self.assertEqual(manifest["native_page_count"], 2)
-        self.assertEqual(manifest["knowledge_units"]["indexable_unit_count"], 2)
+        self.assertEqual(manifest["knowledge_build"], "scripts/build_chunks.py")
         prepared = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(prepared["document_count"], 2)
         self.assertNotIn("children", prepared)
@@ -155,17 +153,15 @@ class OrchestrationTests(unittest.TestCase):
             ["outer text", "nested text"],
         )
 
-    def test_native_ir_builds_knowledge_units_in_same_run(self):
+    def test_native_ir_has_one_deferred_unified_knowledge_build_path(self):
         source = self.inputs / "native.txt"
         source.write_text("第一段。\n\n第二段。", encoding="utf-8")
         output = self.root / "native-out"
-        manifest = run_path(source, output, prepare_only=True, build_knowledge_units=True)
-        self.assertEqual(manifest["knowledge_units"]["indexable_unit_count"], 1)
-        knowledge_unit_root = output / "results/knowledge-units"
-        for name in ("knowledge-units.jsonl", "element-locations.jsonl", "document-tree.json", "manifest.json"):
-            self.assertTrue((knowledge_unit_root / name).is_file())
-        rows = [json.loads(line) for line in (knowledge_unit_root / "knowledge-units.jsonl").read_text(encoding="utf-8").splitlines()]
-        self.assertIn("第一段。", rows[0]["text"])
+        manifest = run_path(source, output, prepare_only=True)
+        self.assertEqual(manifest["knowledge_build"], "scripts/build_chunks.py")
+        self.assertFalse((output / "results/knowledge-units").exists())
+        document = json.loads((output / "results/document.json").read_text(encoding="utf-8"))
+        self.assertIn("第一段。", document["pages"][0]["blocks"][0]["text"])
 
     def test_same_source_path_keeps_logical_ids_when_content_changes(self):
         source = self.inputs / "same.txt"

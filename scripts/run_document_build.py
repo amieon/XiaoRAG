@@ -69,22 +69,28 @@ def build_stage_commands(args: argparse.Namespace, output: Path) -> list[tuple[s
 
     chunk_command = [
         python, str(ROOT / "scripts" / "build_chunks_batch.py"),
-        "--input", str(parsed), "--predictions", str(predictions),
-        "--output-root", str(chunks), "--mode", "hybrid",
+        "--input", str(parsed), "--output-root", str(chunks),
+        "--structure-strategy", args.structure_strategy,
     ]
+    if args.structure_strategy == "chapter_tree":
+        chunk_command.extend(["--predictions", str(predictions), "--mode", "hybrid"])
     if args.chunk_config:
         chunk_command.extend(["--config", str(args.chunk_config)])
 
     export = [
         python, str(ROOT / "scripts" / "export_retrieval_units.py"),
         "--input", str(chunks), "--security", str(args.security),
-        "--producer", args.producer, "--output", str(retrieval),
+        "--producer", args.structure_strategy, "--output", str(retrieval),
         "--model", args.embedding_model, "--device", args.embedding_device,
         "--batch-size", str(args.batch_size),
     ]
     if args.allow_model_download:
         export.append("--allow-model-download")
-    return list(zip(STAGES, (parse, headings, chunk_command, export)))
+    commands = [("parse", parse)]
+    if args.structure_strategy == "chapter_tree":
+        commands.append(("headings", headings))
+    commands.extend([("chunks", chunk_command), ("vector_export", export)])
+    return commands
 
 
 def _run_stage(name: str, command: list[str]) -> None:
@@ -124,10 +130,11 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("pipeline_ocr_python_not_found")
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise ValueError("pipeline_output_must_be_new_or_empty")
-    if args.heading_mode == "transformer" and not args.heading_model:
-        raise ValueError("pipeline_transformer_heading_model_required")
-    if args.heading_mode != "zero-shot" and (args.local_model or args.hierarchy_mode):
-        raise ValueError("pipeline_local_model_and_hierarchy_require_zero_shot")
+    if args.structure_strategy == "chapter_tree":
+        if args.heading_mode == "transformer" and not args.heading_model:
+            raise ValueError("pipeline_transformer_heading_model_required")
+        if args.heading_mode != "zero-shot" and (args.local_model or args.hierarchy_mode):
+            raise ValueError("pipeline_local_model_and_hierarchy_require_zero_shot")
     if args.store:
         store = args.store.resolve()
         if store == output or output in store.parents or store in output.parents:
@@ -162,7 +169,8 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         "output": str(output),
         "completed_stages": completed_stages,
         "parsed": str(output / "parsed"),
-        "predictions": str(output / "headings.jsonl"),
+        "predictions": str(output / "headings.jsonl") if args.structure_strategy == "chapter_tree" else None,
+        "structure_strategy": args.structure_strategy,
         "chunks": str(output / "chunks"),
         "retrieval": str(output / "retrieval"),
         "document_export_count": len(exports),
@@ -194,7 +202,10 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--disable-thinking", action="store_true")
     parser.add_argument("--without-response-format", action="store_true")
-    parser.add_argument("--producer", choices=("chapter_tree", "senior_strategy"), default="chapter_tree")
+    parser.add_argument(
+        "--structure-strategy", choices=("chapter_tree", "native_fixed"), default="chapter_tree",
+        help="统一主链的结构策略；native_fixed 不运行标题预测",
+    )
     parser.add_argument("--allow-model-download", action="store_true", help="仅显式允许嵌入模型下载")
     parser.add_argument("--store", type=Path, help="可选：发布后两个版本即可用 diff_recent_versions.py 比较")
     parser.add_argument(

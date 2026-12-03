@@ -11,7 +11,11 @@ import shutil
 from typing import Any
 
 from chapter_tree.tree import ChapterTreeConfig, build_chapter_tree
-from chapter_tree.groups import chapter_tree_to_groups
+from chapter_tree.groups import (
+    STRUCTURE_STRATEGIES,
+    chapter_groups_document,
+    format_groups_document,
+)
 from document_identity import DOCUMENT_IDENTITY_SCHEME, document_key_for_source
 
 from .cdc import split_cdc
@@ -342,6 +346,80 @@ def _child_parts(group, config):
     return parts
 
 
+def _quality_value(value):
+    if isinstance(value, dict):
+        value = value.get("status", value.get("quality_status"))
+    if not isinstance(value, str):
+        return None
+    value = value.strip().casefold()
+    value = {"passed": "pass", "ok": "pass", "failed": "fail", "error": "fail"}.get(value, value)
+    return value if value in {"pass", "review", "fail", "unknown"} else "unknown"
+
+
+def _combine_quality(statuses):
+    values = list(statuses)
+    if any(value == "fail" for value in values):
+        return "fail"
+    if any(value == "review" for value in values):
+        return "review"
+    if not values or any(value == "unknown" for value in values):
+        return "unknown"
+    return "pass"
+
+
+def _block_quality(block):
+    metadata = block.get("metadata") or {}
+    values = [
+        _quality_value(metadata.get("quality_status")),
+        _quality_value(metadata.get("quality")),
+    ]
+    for ref in block.get("sources", []):
+        page = ref.get("page_metadata") or {}
+        values.extend((_quality_value(page.get("quality_status")), _quality_value(page.get("quality"))))
+    return _combine_quality(value for value in values if value is not None)
+
+
+def _asset_refs(blocks):
+    result, seen = [], set()
+    for block in blocks:
+        metadata = block.get("metadata") or {}
+        values = []
+        if isinstance(metadata.get("asset_path"), str) and metadata["asset_path"]:
+            values.append(("asset_path", metadata["asset_path"]))
+        for path in metadata.get("asset_paths", []) if isinstance(metadata.get("asset_paths"), list) else []:
+            if isinstance(path, str) and path:
+                values.append(("asset_paths", path))
+        if block.get("kind") in {"image", "chart", "figure"}:
+            for path in metadata.get("refs", []) if isinstance(metadata.get("refs"), list) else []:
+                if isinstance(path, str) and path:
+                    values.append(("refs", path))
+        for source, path in values:
+            key = (block["block_id"], path)
+            if key not in seen:
+                result.append({
+                    "block_id": block["block_id"], "kind": block.get("native_kind", block.get("kind")),
+                    "path": path, "source_field": source,
+                })
+                seen.add(key)
+    return result
+
+
+def _page_contexts(refs):
+    result, seen = [], set()
+    for ref in refs:
+        unit_id = ref.get("unit_id")
+        if unit_id in seen:
+            continue
+        seen.add(unit_id)
+        result.append({
+            "unit_id": unit_id,
+            "page_number": ref.get("page_number"),
+            "image_ref": ref.get("page_image_ref"),
+            "metadata": deepcopy(ref.get("page_metadata") or {}),
+        })
+    return result
+
+
 def _chunk_record(
     document_id, chunk_id, level, parent_id, group, blocks, text, channel, config,
     reasons=(), clause_path=None, source_only_blocks=(),
@@ -369,21 +447,33 @@ def _chunk_record(
             "logical_block_id": span["block_id"], "start": span["start"], "end": span["end"],
             "text": block["text"], "source_refs": unique_refs([block]),
         })
-    keys = {
-        "refs", "count", "security", "classification", "security_level", "caption_ids",
-        "footnote_ids", "heading_level", "list_level", "list_structures", "list_continuation",
-        "list_parent_id", "detection_origin", "chunk_preprocess", "fragments", "chapter_tree",
-    }
+    selected_blocks = [*blocks, *source_only_blocks]
     block_metadata = [
-        {"block_id": block["block_id"], "metadata": {
-            key: deepcopy(value) for key, value in block["metadata"].items() if key in keys
-        }} for block in blocks if keys & block["metadata"].keys()
+        {
+            "block_id": block["block_id"],
+            "kind": block.get("kind"),
+            "native_kind": block.get("native_kind"),
+            "quality_status": _block_quality(block),
+            "metadata": deepcopy(block.get("metadata") or {}),
+        }
+        for block in selected_blocks
     ]
+    block_quality = [
+        {"block_id": block["block_id"], "status": _block_quality(block)}
+        for block in selected_blocks
+    ]
+    quality_status = _combine_quality(item["status"] for item in block_quality)
     return {
         "schema_version": "structural-chunk.v1", "document_id": document_id,
         "chunk_id": chunk_id, "level": level, "parent_id": parent_id, "child_ids": [],
         "strategy": group.get("strategy"), "format_channel": channel,
         "kind": group.get("kind", "body"), "title_path": title_path, "clause_path": selected_clauses,
+        "content_kinds": sorted({
+            block.get("native_kind", block.get("kind")) for block in selected_blocks
+            if isinstance(block.get("native_kind", block.get("kind")), str)
+        }),
+        "asset_refs": _asset_refs(selected_blocks),
+        "quality_status": quality_status,
         "context_prefix": prefix, "text": full, "body_text": body,
         "length": {"characters": len(full), "body_characters": len(body),
                    "unit": "unicode_codepoints", "token_count": None},
@@ -404,6 +494,13 @@ def _chunk_record(
             "body_rendering": "format_override" if group.get("text_override") is not None else "ir_blocks",
             "body_parts": body_parts if group.get("text_override") is None else [],
             "block_metadata": block_metadata,
+            "quality": {
+                "status": quality_status,
+                "block_statuses": block_quality,
+                "unknown_block_count": sum(item["status"] == "unknown" for item in block_quality),
+                "source": "explicit_block_and_page_quality; not_visual_gate_risk",
+            },
+            "page_contexts": _page_contexts(refs),
             "document_metadata_ref": "preprocessing.json#/excluded",
             "logical_text_spans": [block["logical_text_span"] for block in blocks if "logical_text_span" in block],
         },
@@ -412,10 +509,14 @@ def _chunk_record(
 
 def chunk_document(
     ir, native=None, source_manifest=None, config=None, *, tree_config=None,
-    predictions=None, require_predictions=False,
+    predictions=None, require_predictions=False, structure_strategy="chapter_tree",
 ):
     config = deepcopy(config) if config is not None else load_config()
     validate_config(config)
+    if structure_strategy not in STRUCTURE_STRATEGIES:
+        raise ValueError("unknown_structure_strategy")
+    if structure_strategy == "native_fixed" and (predictions or require_predictions):
+        raise ValueError("native_fixed_does_not_consume_heading_predictions")
     native = {} if native is None else native
     source_manifest = {} if source_manifest is None else source_manifest
     if not isinstance(native, dict) or not isinstance(source_manifest, dict):
@@ -437,10 +538,13 @@ def chunk_document(
     prediction_input_count = prediction_excluded_count = 0
     if formatted is not None:
         channel, strategy = formatted["channel"], formatted["strategy"]
-        groups = formatted["groups"]
+        chapter_groups = format_groups_document(
+            ir["document_id"], formatted,
+            input_blocks=normalize_document(ir), required_blocks=prepared["blocks"],
+        )
         rules = [{"rule": "format_channel", "matched": True}]
     else:
-        channel, strategy = "document", "chapter_tree"
+        channel, strategy = "document", structure_strategy
         # Qwen 在完整 OCR 页上预测；章节树只消费前处理后的正文块。
         # 先按完整 IR 拒绝真正未知的 ID，再排除页眉／页脚／目录等块上的合法预测。
         source_block_ids = {block["block_id"] for block in normalize_document(ir)}
@@ -473,13 +577,21 @@ def chunk_document(
                     f"missing_block_count={len(missing_predictions)}, "
                     f"missing_block_ids={missing_predictions[:3]}"
                 )
+        selected_tree_config = tree_config or ChapterTreeConfig(heading_mode="hybrid")
+        if structure_strategy == "native_fixed":
+            # 学长基线只消费可信 DOCX 原生标题；编号提升、上游标签与模型预测都不参与。
+            selected_tree_config = ChapterTreeConfig(
+                heading_mode="native", promote_numbered_headings=False,
+            )
         tree = build_chapter_tree(
             prepared["blocks"], document_id=ir["document_id"],
-            config=tree_config or ChapterTreeConfig(heading_mode="hybrid"),
-            predictions=scoped_predictions,
+            config=selected_tree_config, predictions=scoped_predictions,
         )
-        groups = chapter_tree_to_groups(tree, prepared["blocks"])
-        rules = [{"rule": "chapter_tree", "matched": True}]
+        chapter_groups = chapter_groups_document(
+            tree, prepared["blocks"], strategy=structure_strategy,
+        )
+        rules = [{"rule": structure_strategy, "matched": True}]
+    groups = chapter_groups["groups"]
 
     parents, children = [], []
     for index, group in enumerate(groups, 1):
@@ -535,15 +647,21 @@ def chunk_document(
     decision = {
         "schema_version": "chunk-decision.v1", "document_id": ir["document_id"],
         "format_channel": channel, "strategy": strategy,
-        "feature_basis": "preprocessed_ir_chapter_tree" if not formatted else "explicit_format_and_native_structure",
+        "feature_basis": (
+            "explicit_format_and_native_structure" if formatted
+            else f"preprocessed_ir_{structure_strategy}"
+        ),
+        "structure_strategy": None if formatted else structure_strategy,
+        "chapter_groups_schema": chapter_groups["schema_version"],
         "measured_features": tree["stats"] if tree else formatted.get("metrics", {}),
         "rules": rules, "profile_audit": None, "counts": checks, "warnings": warnings,
         "length_policy": {**config["sizing"], "tokenizer": None, "token_limit_verified": False},
-        "scope": "chapter_tree_groups_with_list_and_clause_child_boundaries",
+        "scope": "chapter_groups_v1_with_cdc_list_clause_and_atomic_boundaries",
     }
     return {
         "document_id": ir["document_id"], "parents": parents, "children": children,
         "chapter_tree": tree,
+        "chapter_groups": chapter_groups,
         "preprocessing": {
             "excluded": prepared["excluded"], "merges": prepared["merges"],
             "warnings": prepared["warnings"],

@@ -67,16 +67,19 @@ def attach_original(chunks_path: Path, original: Path, text: str):
 
 
 def test_both_producers_share_schema_and_only_ids_and_provenance_differ():
-    senior = adapt_structural_chunks(chunks(), security=SECURITY, producer="senior_strategy")
+    native_records = deepcopy(chunks())
+    for record in native_records:
+        record["strategy"] = "native_fixed"
+    native = adapt_structural_chunks(native_records, security=SECURITY, producer="native_fixed")
     ours = adapt_structural_chunks(chunks(), security=SECURITY, producer="chapter_tree")
-    a, b = senior["retrieval_units"][0], ours["retrieval_units"][0]
+    a, b = native["retrieval_units"][0], ours["retrieval_units"][0]
     assert a["schema_version"] == b["schema_version"] == "retrieval-unit.v1"
     assert a["embedding_text"] == b["embedding_text"] == chunks()[1]["text"]
     assert a["content_hash"] == b["content_hash"]
     assert a["unit_id"] != b["unit_id"]
-    assert a["provenance"]["producer"] == "senior_strategy"
+    assert a["provenance"]["producer"] == "native_fixed"
     assert b["provenance"]["producer"] == "chapter_tree"
-    assert a["parent_id"] == senior["parents"][0]["parent_id"]
+    assert a["parent_id"] == native["parents"][0]["parent_id"]
     assert b["parent_id"] == ours["parents"][0]["parent_id"]
 
 
@@ -312,3 +315,71 @@ def test_export_cli_precomputes_content_addressed_vectors_offline_and_deduplicat
     calls = [json.loads(line) for line in model_log.read_text(encoding="utf-8").splitlines()]
     assert [call["event"] for call in calls] == ["init", "encode"]
     assert len(calls[1]["texts"]) == 1
+
+
+
+def test_pure_asset_document_exports_merges_and_publishes_without_text_vectors(tmp_path):
+    import importlib.util
+    from hybrid_retrieval.merge import merge_retrieval_exports
+    from versioning import publish_version
+
+    source = tmp_path / "chunks.jsonl"
+    records = chunks()
+    for record in records:
+        record["text"] = ""
+        record["body_text"] = ""
+        record["content_kinds"] = ["image"]
+        record["asset_refs"] = [{
+            "block_id": "b0", "kind": "image", "path": "assets/figure-1.png",
+            "source_field": "asset_path",
+        }]
+    source.write_text(
+        "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records),
+        encoding="utf-8",
+    )
+    original = tmp_path / "纯图片原件.txt"
+    attach_original(source, original, "固定原件，图片仅保留资产引用")
+
+    spec = importlib.util.spec_from_file_location(
+        "pure_asset_export", ROOT / "scripts" / "export_retrieval_units.py",
+    )
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+
+    class NoTextEmbedder:
+        model_id = "must-not-encode-empty-assets"
+
+        def encode(self, texts):
+            raise AssertionError("纯资产文档不应调用文本向量编码")
+
+    output = tmp_path / "asset-export"
+    manifest = exporter._export_chunks(
+        source.read_bytes(), [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines()],
+        security=SECURITY, producer="chapter_tree", output=output,
+        source_dir=tmp_path, embedder=NoTextEmbedder(),
+    )
+    assert manifest["unit_count"] == manifest["parent_count"] == 0
+    assert manifest["asset_unit_count"] == 1
+    assert manifest["vectorization_performed"] is False
+    assert not (output / "vectors").exists()
+    asset = json.loads((output / "retrieval-assets.jsonl").read_text(encoding="utf-8").strip())
+    assert asset["text_indexed"] is False
+    assert asset["asset_refs"][0]["path"] == "assets/figure-1.png"
+
+    merged = merge_retrieval_exports([output], tmp_path / "asset-merged")
+    assert merged["unit_count"] == 0 and merged["asset_unit_count"] == 1
+    assert merged["vectorization_performed"] is False
+
+    published = publish_version(output, tmp_path / "asset-store")
+    assert published["status"] == "created" and published["revision"] == 0
+    assert published["vectors_precomputed"] is False
+    assert published["newly_copied_vector_count"] == 0
+    current_path = next((tmp_path / "asset-store" / "documents").glob("doc_*/current.json"))
+    version = current_path.parent / "versions" / "r000000"
+    assert (version / "retrieval-units.jsonl").read_text(encoding="utf-8") == ""
+    assert (version / "retrieval-parents.jsonl").read_text(encoding="utf-8") == ""
+    versioned_asset = json.loads((version / "retrieval-assets.jsonl").read_text(encoding="utf-8").strip())
+    assert versioned_asset["unit_id"] is None
+    assert versioned_asset["source_unit_id"] == asset["unit_id"]
+    assert versioned_asset["source_asset_unit_id"] == asset["asset_unit_id"]
+    assert versioned_asset["asset_refs"] == asset["asset_refs"]

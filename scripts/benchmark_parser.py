@@ -23,7 +23,6 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from doc_parser.knowledge_units import KnowledgeUnitConfig
 from doc_parser.orchestration import run_path
 from doc_parser.pipeline import ParserConfig
 from doc_parser.runtime_pool import PageRuntimePool, gpu_memory_snapshot
@@ -57,7 +56,7 @@ def snapshot_sources(output: Path) -> dict[str, str]:
     hashes = {}
     sources = [
         ROOT / "scripts" / "run_parser.py", ROOT / "scripts" / "light_ocr_worker.py",
-        ROOT / "scripts" / "benchmark_parser.py", ROOT / "scripts" / "build_knowledge_units.py",
+        ROOT / "scripts" / "benchmark_parser.py",
     ]
     sources += sorted((ROOT / "src" / "doc_parser").glob("*.py"))
     for source in sources:
@@ -74,8 +73,6 @@ def main() -> int:
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="必须是不存在或为空的实验目录")
     parser.add_argument("--config", type=Path)
-    parser.add_argument("--build-knowledge-units", action="store_true", help="每轮包含知识单元构建与四个文件写出")
-    parser.add_argument("--knowledge-unit-config", type=Path)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--warmups", type=int, default=1)
     parser.add_argument("--cpu-workers", type=int)
@@ -92,9 +89,6 @@ def main() -> int:
         parser.error("为避免混合两次实验，--output 必须为空")
     output.mkdir(parents=True, exist_ok=True)
 
-    if args.knowledge_unit_config and not args.build_knowledge_units:
-        parser.error("--knowledge-unit-config 需要与 --build-knowledge-units 一起使用")
-    knowledge_unit_config = KnowledgeUnitConfig.from_json(args.knowledge_unit_config) if args.knowledge_unit_config else None
     config = ParserConfig.from_json(args.config) if args.config else ParserConfig()
     overrides = {key: value for key, value in {
         "cpu_workers": args.cpu_workers, "gpu_workers": args.gpu_workers,
@@ -107,17 +101,9 @@ def main() -> int:
         "input": str(args.input.resolve()),
         "input_fingerprint": input_fingerprint(args.input),
         "config": config.to_dict(),
-        "build_knowledge_units": args.build_knowledge_units,
-        "knowledge_unit_config": (
-            knowledge_unit_config.to_dict() if knowledge_unit_config is not None else KnowledgeUnitConfig().to_dict()
-        ) if args.build_knowledge_units else None,
         "rounds": args.rounds,
         "warmups": args.warmups,
-        "timing_scope": (
-            "每轮完整预处理、推理、知识单元构建与写出；warm 轮共享已加载模型，不含模型加载"
-            if args.build_knowledge_units else
-            "每轮完整预处理、推理与写出；warm 轮共享已加载模型，不含模型加载"
-        ),
+        "timing_scope": "每轮完整预处理、推理与写出；warm 轮共享已加载模型，不含模型加载",
         "source_sha256": snapshot_sources(output),
         "runs": [],
     }
@@ -137,9 +123,7 @@ def main() -> int:
                 args.input,
                 output / f"{phase}-{measured_round:03d}",
                 config=config,
-                knowledge_unit_config=knowledge_unit_config,
                 prepare_only=args.prepare_only,
-                build_knowledge_units=args.build_knowledge_units,
                 runtime_pool=pool,
             )
             elapsed = time.perf_counter() - started

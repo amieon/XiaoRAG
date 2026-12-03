@@ -53,7 +53,7 @@ def _export_chunks(
     source_dir: Path, embedder=None,
 ) -> dict:
     result = adapt_structural_chunks(chunks, security=security, producer=producer)
-    if not result["retrieval_units"]:
+    if not result["retrieval_units"] and not result["asset_units"]:
         raise ValueError("no_nonempty_retrieval_units")
     source_metadata, fixed_original = read_source_snapshot(source_dir)
     if source_metadata.get("document_id") != result["document_id"]:
@@ -74,10 +74,14 @@ def _export_chunks(
         raise ValueError("exported_source_snapshot_hash_mismatch")
     units = result["retrieval_units"]
     vectorization = {}
-    if embedder is not None:
+    # 纯资产文档没有可编码文本；即使调用者提供了嵌入模型，也不能对空列表
+    # 编码或伪造一条空字符串向量。普通文本单元仍全部需要预计算向量。
+    vectorization_performed = embedder is not None and bool(units)
+    if vectorization_performed:
         units, vectorization = attach_content_addressed_vectors(units, embedder, output)
     _write_jsonl(output / "retrieval-units.jsonl", units)
     _write_jsonl(output / "retrieval-parents.jsonl", result["parents"])
+    _write_jsonl(output / "retrieval-assets.jsonl", result["asset_units"])
     manifest = {
         "schema_version": "retrieval-preparation.v1",
         "document_id": result["document_id"], "producer": result["producer"],
@@ -87,7 +91,8 @@ def _export_chunks(
         "source_snapshot": snapshot,
         "source_chunks_sha256": hashlib.sha256(raw).hexdigest(),
         "unit_count": len(result["retrieval_units"]), "parent_count": len(result["parents"]),
-        "embedding_field": "embedding_text", "vectorization_performed": embedder is not None,
+        "asset_unit_count": len(result["asset_units"]),
+        "embedding_field": "embedding_text", "vectorization_performed": vectorization_performed,
         **vectorization,
         "chunking": chunking,
         "retrieval_weight_training_performed": False,
@@ -155,11 +160,12 @@ def _export_batch(input_root: Path, security: dict, producer: str, output: Path,
         documents.append({
             "document": name, "document_id": manifest["document_id"],
             "unit_count": manifest["unit_count"], "parent_count": manifest["parent_count"],
+            "asset_unit_count": manifest["asset_unit_count"],
             "output": str(export_dir),
         })
         print(
             f"[retrieval-export] {name}: units={manifest['unit_count']}, "
-            f"parents={manifest['parent_count']}", flush=True,
+            f"parents={manifest['parent_count']}, assets={manifest['asset_unit_count']}", flush=True,
         )
     if not exports:
         raise ValueError("no_passed_nonempty_chunk_documents")
@@ -167,8 +173,8 @@ def _export_batch(input_root: Path, security: dict, producer: str, output: Path,
     batch_manifest = {
         "schema_version": "retrieval-batch-preparation.v1", "status": "passed",
         "input_root": str(input_root), "producer": producer,
-        "embedding_model": getattr(embedder, "model_id", None),
-        "vectorization_performed": embedder is not None,
+        "embedding_model": getattr(embedder, "model_id", None) if merged["vectorization_performed"] else None,
+        "vectorization_performed": merged["vectorization_performed"],
         "discovered_chunk_file_count": len(chunks_paths),
         "exported_document_count": len(exports), "skipped_documents": skipped,
         "documents": documents, "merge": merged,
@@ -216,9 +222,11 @@ def main() -> None:
                 "status": "passed", "mode": "batch",
                 "document_count": merged["document_count"],
                 "unit_count": merged["unit_count"], "parent_count": merged["parent_count"],
+                "asset_unit_count": merged["asset_unit_count"],
                 "skipped_count": len(result["skipped_documents"]),
                 "retrieval_units": str(args.output / "merged" / "retrieval-units.jsonl"),
                 "parents": str(args.output / "merged" / "retrieval-parents.jsonl"),
+                "assets": str(args.output / "merged" / "retrieval-assets.jsonl"),
                 "manifest": str(args.output / "batch-manifest.json"),
             }
         else:
@@ -234,6 +242,8 @@ def main() -> None:
                 "retrieval_units": str(args.output / "retrieval-units.jsonl"),
                 "parents": str(args.output / "retrieval-parents.jsonl"),
                 "unit_count": manifest["unit_count"], "parent_count": manifest["parent_count"],
+                "asset_unit_count": manifest["asset_unit_count"],
+                "assets": str(args.output / "retrieval-assets.jsonl"),
                 "status": "passed",
             }
     except (ValueError, RuntimeError, UnicodeError, OSError, json.JSONDecodeError) as exc:

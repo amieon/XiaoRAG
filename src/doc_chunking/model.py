@@ -157,6 +157,16 @@ def normalize_document(ir: dict[str, Any]) -> list[dict[str, Any]]:
             if not isinstance(text, str):
                 raise ValueError("document_ir_block_text_requires_string")
             metadata = deepcopy(_metadata(raw))
+            # 兼容上游把模态／质量字段放在 Block 顶层的记录； canonical Block
+            # 仍使用 metadata，但归一化后两种输入必须具有完全相同的信息。
+            for key in (
+                "asset_path", "asset_paths", "table", "rows", "cells", "formula",
+                "latex", "chart", "quality", "quality_status", "caption_of",
+                "target_id", "caption_ids", "header_row_count", "header_status",
+                "column_count", "repeat_header_rows",
+            ):
+                if key in raw and key not in metadata:
+                    metadata[key] = deepcopy(raw[key])
             native_kind = _native_kind(raw)
             kind = KINDS.get(native_kind, native_kind)
             source = raw.get("source") or {}
@@ -190,6 +200,9 @@ def normalize_document(ir: dict[str, Any]) -> list[dict[str, Any]]:
                 "confidence": confidence,
                 "native_id": raw.get("native_id", source.get("raw_block_id")),
                 "source": deepcopy(source),
+                "page_image_ref": page.get("image_ref"),
+                # 页面质量、阅读顺序与路由信息不能因拍平页面而丢失。
+                "page_metadata": deepcopy(_metadata(page)),
             }
             result.append({
                 "block_id": block_id,

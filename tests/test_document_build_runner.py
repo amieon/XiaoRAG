@@ -40,7 +40,7 @@ def options(tmp_path: Path, **overrides):
         "max_tokens": 512,
         "disable_thinking": True,
         "without_response_format": False,
-        "producer": "chapter_tree",
+        "structure_strategy": "chapter_tree",
         "allow_model_download": False,
         "store": None,
         "ocr_python": None,
@@ -76,6 +76,7 @@ def fake_successful_stages(tmp_path: Path):
             (export / "manifest.json").write_text("{}", encoding="utf-8")
             (export / "retrieval-units.jsonl").write_text("{}\n", encoding="utf-8")
             (export / "retrieval-parents.jsonl").write_text("{}\n", encoding="utf-8")
+            (export / "retrieval-assets.jsonl").write_text("", encoding="utf-8")
         return SimpleNamespace(returncode=0)
 
     return calls, run
@@ -141,3 +142,22 @@ def test_runner_stops_at_failed_stage_and_rejects_mixed_output(tmp_path, monkeyp
     (occupied.output / "old.txt").write_text("旧实验", encoding="utf-8")
     with pytest.raises(ValueError, match="output_must_be_new_or_empty"):
         runner.run_pipeline(occupied)
+
+
+
+def test_native_fixed_runner_skips_heading_prediction(tmp_path, monkeypatch):
+    calls, fake_run = fake_successful_stages(tmp_path)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    result = runner.run_pipeline(options(tmp_path, structure_strategy="native_fixed"))
+
+    assert result["completed_stages"] == ["parse", "chunks", "vector_export"]
+    assert [Path(command[1]).name for command in calls] == [
+        "run_parser.py", "build_chunks_batch.py", "export_retrieval_units.py",
+    ]
+    chunk_command = calls[1]
+    assert chunk_command[chunk_command.index("--structure-strategy") + 1] == "native_fixed"
+    assert "--predictions" not in chunk_command
+    export_command = calls[2]
+    assert export_command[export_command.index("--producer") + 1] == "native_fixed"
+    assert result["predictions"] is None
+    assert result["structure_strategy"] == "native_fixed"

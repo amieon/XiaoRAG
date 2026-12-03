@@ -146,28 +146,68 @@ def build_structural_relations(
                 source_unit_ids=[left.unit_id, right.unit_id],
             ))
 
+    # parent 是 child 的聚合视图，与 child 共享 source_refs。块指针必须落到
+    # 最具体的叶子单元，否则同一图片会同时映射到 parent/child 而被误判为歧义。
+    # 显式 chunk/unit ID 仍可直接引用 parent；这里只规范化原始块 ID 的映射。
+    semantic_units = [unit for unit in units if not unit.child_ids]
+    block_units: dict[str, set[str]] = {}
+    for unit in semantic_units:
+        for ref in unit.source_refs:
+            block_id = ref.get("block_id")
+            if isinstance(block_id, str):
+                block_units.setdefault(block_id, set()).add(unit.unit_id)
+
+    def metadata_scopes(unit: ExtractionUnit) -> list[dict[str, Any]]:
+        scopes = [unit.metadata]
+        entries = unit.metadata.get("block_metadata", [])
+        if isinstance(entries, list):
+            scopes.extend(
+                entry["metadata"] for entry in entries
+                if isinstance(entry, dict) and isinstance(entry.get("metadata"), dict)
+            )
+        return scopes
+
+    def resolve_unit(value: Any) -> str | None:
+        if not isinstance(value, str) or not value:
+            return None
+        if value in by_id:
+            return value
+        matches = sorted(block_units.get(value, set()))
+        return matches[0] if len(matches) == 1 else None
+
     # 显式 caption_of/target_id 或目标侧 caption_ids 才可建立题注归属。
-    for unit in units:
+    # structural-chunk.v1 将这些指针保存在逐块 block_metadata 中；块指针只有在
+    # 能唯一定位到一个知识单元时才转换，绝不根据相邻位置猜测。
+    for unit in semantic_units:
+        scopes = metadata_scopes(unit)
         targets: list[str] = []
         if _is_caption(unit):
-            for key in ("caption_of", "target_id"):
-                value = unit.metadata.get(key)
-                if isinstance(value, str) and value:
-                    targets.append(value)
-        for value in unit.metadata.get("caption_ids", []) if isinstance(unit.metadata.get("caption_ids"), list) else []:
-            if isinstance(value, str) and value in by_id:
-                add(_relation(
-                    document_id, "caption_of", value, unit.unit_id,
-                    derivation="target_metadata.caption_ids", source_unit_ids=[value, unit.unit_id],
-                ))
-        for target in dict.fromkeys(targets):
-            if target in by_id:
+            for scope in scopes:
+                for key in ("caption_of", "target_id"):
+                    value = scope.get(key)
+                    if isinstance(value, str) and value:
+                        targets.append(value)
+        for scope in scopes:
+            values = scope.get("caption_ids", [])
+            for value in values if isinstance(values, list) else []:
+                caption = resolve_unit(value)
+                if caption is not None:
+                    add(_relation(
+                        document_id, "caption_of", caption, unit.unit_id,
+                        derivation="target_metadata.caption_ids", source_unit_ids=[caption, unit.unit_id],
+                    ))
+        for raw_target in dict.fromkeys(targets):
+            target = resolve_unit(raw_target)
+            if target is not None:
                 add(_relation(
                     document_id, "caption_of", unit.unit_id, target,
                     derivation="caption_metadata.explicit_target", source_unit_ids=[unit.unit_id, target],
                 ))
             else:
-                result.diagnostics.append({"type": "missing_caption_target", "unit_id": unit.unit_id, "target_id": target})
+                result.diagnostics.append({
+                    "type": "missing_or_ambiguous_caption_target",
+                    "unit_id": unit.unit_id, "target_id": raw_target,
+                })
 
     if document_ir is not None:
         ir_document_id = document_ir.get("document_id")
@@ -182,12 +222,6 @@ def build_structural_relations(
             for block in page.get("blocks", []) or []:
                 if isinstance(block, dict) and isinstance(block.get("block_id"), str):
                     object_ids.add(block["block_id"])
-        block_units: dict[str, set[str]] = {}
-        for unit in units:
-            for ref in unit.source_refs:
-                block_id = ref.get("block_id")
-                if isinstance(block_id, str):
-                    block_units.setdefault(block_id, set()).add(unit.unit_id)
         for index, raw in enumerate(document_ir.get("relations", []) or []):
             if not isinstance(raw, dict):
                 result.diagnostics.append({"type": "invalid_ir_relation", "index": index})
@@ -210,7 +244,7 @@ def build_structural_relations(
             ))
 
     if include_numbered_references:
-        _add_numbered_references(units, by_id, document_id, result, add)
+        _add_numbered_references(semantic_units, by_id, document_id, result, add)
     return result
 
 

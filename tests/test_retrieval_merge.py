@@ -66,7 +66,7 @@ def read_jsonl(path: Path):
 
 def test_merge_multiple_documents_and_producers_without_rewriting(tmp_path):
     first = write_export(tmp_path, "one", "doc1", "chapter_tree")
-    second = write_export(tmp_path, "two", "doc1", "senior_strategy")
+    second = write_export(tmp_path, "two", "doc1", "native_fixed")
     third = write_export(tmp_path, "three", "doc2", "chapter_tree")
     output = tmp_path / "merged"
     manifest = merge_retrieval_exports([first, second, third], output)
@@ -74,9 +74,9 @@ def test_merge_multiple_documents_and_producers_without_rewriting(tmp_path):
     parents = read_jsonl(output / "retrieval-parents.jsonl")
     assert manifest["document_count"] == 2
     assert manifest["producer_document_count"] == 3
-    assert manifest["producer_counts"] == {"chapter_tree": 2, "senior_strategy": 1}
+    assert manifest["producer_counts"] == {"chapter_tree": 2, "native_fixed": 1}
     assert [item["unit_id"] for item in units] == [
-        "chapter_tree:doc1:c1", "senior_strategy:doc1:c1", "chapter_tree:doc2:c1",
+        "chapter_tree:doc1:c1", "native_fixed:doc1:c1", "chapter_tree:doc2:c1",
     ]
     assert len(parents) == 3 and manifest["records_rewritten"] is False
     assert units[0]["embedding_text"] == "doc1 正文"
@@ -110,7 +110,7 @@ def test_dangling_parent_and_empty_input_fail_before_output(tmp_path):
 
     second = write_export(tmp_path, "two", "doc2", "chapter_tree")
     (second / "retrieval-units.jsonl").write_text("", encoding="utf-8")
-    with pytest.raises(ValueError, match="empty_units_or_parents"):
+    with pytest.raises(ValueError, match="empty_units_and_assets"):
         merge_retrieval_exports([second], tmp_path / "out2")
 
 
@@ -185,3 +185,38 @@ def test_merge_rejects_export_without_explicit_path_identity(tmp_path):
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="requires_source-path-sha256-v1"):
         merge_retrieval_exports([legacy], tmp_path / "out")
+
+
+
+def write_pure_asset_export(root: Path, name: str, document_id: str) -> Path:
+    output = root / name
+    output.mkdir(parents=True)
+    (output / "retrieval-units.jsonl").write_text("", encoding="utf-8")
+    (output / "retrieval-parents.jsonl").write_text("", encoding="utf-8")
+    asset = {
+        "schema_version": "retrieval-asset.v1", "asset_unit_id": f"chapter_tree:{document_id}:image:assets",
+        "unit_id": f"chapter_tree:{document_id}:image", "source_chunk_id": "image",
+        "document_id": document_id, "parent_id": None, "text_indexed": False,
+        "asset_refs": [{"block_id": "image", "path": "assets/image.png"}],
+        "provenance": {"producer": "chapter_tree"},
+    }
+    (output / "retrieval-assets.jsonl").write_text(json.dumps(asset) + "\n", encoding="utf-8")
+    (output / "manifest.json").write_text(json.dumps({
+        "schema_version": "retrieval-preparation.v1", "document_id": document_id,
+        "identity_scheme": DOCUMENT_IDENTITY_SCHEME, "producer": "chapter_tree",
+        "unit_count": 0, "parent_count": 0, "asset_unit_count": 1,
+        "vectorization_performed": False,
+    }), encoding="utf-8")
+    return output
+
+
+def test_pure_asset_export_can_merge_with_vectorized_text_documents(tmp_path):
+    text = write_export(
+        tmp_path, "text", "doc-text", "chapter_tree", embedder=TinyMergeEmbedder(),
+    )
+    assets = write_pure_asset_export(tmp_path, "assets", "doc-assets")
+    manifest = merge_retrieval_exports([text, assets], tmp_path / "mixed-with-assets")
+    assert manifest["unit_count"] == 1 and manifest["asset_unit_count"] == 1
+    assert manifest["vectorization_performed"] is True
+    assert manifest["embedding_model"] == "merge-test-model"
+    assert len(read_jsonl(tmp_path / "mixed-with-assets" / "retrieval-assets.jsonl")) == 1

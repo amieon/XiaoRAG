@@ -28,6 +28,10 @@ def main() -> None:
     parser.add_argument("--input", required=True, type=Path, help="单份 DocumentIR document.json")
     parser.add_argument("--output", required=True, type=Path, help="新的空输出目录")
     parser.add_argument("--config", type=Path, help="默认 src/doc_chunking/config.json")
+    parser.add_argument(
+        "--structure-strategy", choices=("chapter_tree", "native_fixed"), default="chapter_tree",
+        help="chapter_tree 为完整章节树；native_fixed 为仅可信 DOCX 原生标题的学长基线",
+    )
     parser.add_argument("--mode", choices=("native", "upstream", "hybrid"), default="hybrid")
     parser.add_argument("--predictions", type=Path, help="可选：zero-shot/transformer 标题预测 JSONL")
     parser.add_argument(
@@ -60,8 +64,11 @@ def main() -> None:
             ]
         if args.mode != "hybrid" and predictions is not None:
             raise ValueError("--predictions 只用于 --mode hybrid")
+        if args.structure_strategy == "native_fixed" and predictions is not None:
+            raise ValueError("native_fixed 不接受标题预测")
         result = chunk_document(
             ir, native, manifest, config, tree_config=tree_config, predictions=predictions,
+            structure_strategy=args.structure_strategy,
         )
         integrity = validate_result(result, ir, native)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, json.JSONDecodeError) as exc:
@@ -75,6 +82,7 @@ def main() -> None:
         encoding="utf-8",
     )
     _save(args.output / "chapter-tree.json", result["chapter_tree"])
+    _save(args.output / "chapter-groups.json", result["chapter_groups"])
     _save(args.output / "preprocessing.json", result["preprocessing"])
     _save(args.output / "decision.json", result["decision"])
     _save(args.output / "self_check.json", {**result["self_check"], "integrity": integrity})

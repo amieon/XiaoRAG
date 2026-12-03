@@ -170,8 +170,139 @@ def test_chunk_cli_emits_structural_chunks_and_tree(tmp_path):
     lines = (output / "chunks.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
     assert {json.loads(line)["level"] for line in lines} == {"parent", "child"}
+    groups = json.loads((output / "chapter-groups.json").read_text(encoding="utf-8"))
+    assert groups["schema_version"] == "chapter-groups.v1"
+    assert groups["strategy"] == "chapter_tree"
+    assert groups["self_check"]["status"] == "passed"
     assert json.loads((output / "self_check.json").read_text(encoding="utf-8"))["integrity"]["status"] == "passed"
     source_manifest = json.loads((output / "source.json").read_text(encoding="utf-8"))
     assert source_manifest["source_path"] == str(original.resolve())
     assert source_manifest["source_sha256"] == ir["content_hash"]
     assert (output / "source/original.txt").read_bytes() == original.read_bytes()
+
+
+def test_native_fixed_and_chapter_tree_share_the_frozen_groups_contract():
+    ir = ir_with_texts([
+        ("b0", "原生标题", {"native_structures": [{
+            "source": "docx_style", "role": "heading", "heading_level": 1,
+        }]}),
+        ("b1", "第二章 仅编号提升", {}),
+        ("b2", "正文。", {}),
+    ])
+    native = chunk_document(ir, config=load_config(), structure_strategy="native_fixed")
+    ours = chunk_document(ir, config=load_config(), structure_strategy="chapter_tree")
+    for result in (native, ours):
+        groups = result["chapter_groups"]
+        assert groups["schema_version"] == "chapter-groups.v1"
+        assert groups["self_check"]["status"] == "passed"
+        assert groups["self_check"]["missing_block_count"] == 0
+        assert all(group["source_block_ids"] for group in groups["groups"])
+        assert validate_result(result, ir)["status"] == "passed"
+    assert native["decision"]["strategy"] == "native_fixed"
+    assert native["chapter_tree"]["stats"]["heading_block_count"] == 1
+    assert ours["chapter_tree"]["stats"]["heading_block_count"] == 2
+    assert native["chapter_groups"]["groups"][0]["strategy"] == "native_fixed"
+
+    import pytest
+    with pytest.raises(ValueError, match="native_fixed_does_not_consume"):
+        chunk_document(
+            ir, config=load_config(), structure_strategy="native_fixed",
+            predictions=[{"block_id": "b2", "label": "body"}],
+        )
+
+
+def test_modal_structure_quality_and_explicit_caption_survive_the_whole_chain():
+    from copy import deepcopy
+    from hybrid_retrieval.adapter import adapt_structural_chunks
+    from knowledge_extraction.structural import build_structural_relations
+    from knowledge_extraction.units import ExtractionUnit
+
+    ir = ir_with_texts([
+        ("image", "", {"asset_path": "assets/figure-1.png", "quality_status": "review"}),
+        ("caption", "图1 系统结构", {"caption_of": "image"}),
+        ("formula", "E=mc^2", {"latex": "E=mc^2", "syntax_status": "valid"}),
+        ("table", "| A |\n| 1 |", {"rows": [["A"], [1]], "header_row_count": 1}),
+    ])
+    blocks = ir["pages"][0]["blocks"]
+    blocks[0]["block_type"] = "figure"
+    blocks[1]["block_type"] = "figure_caption"
+    blocks[2]["block_type"] = "display_formula"
+    blocks[3]["block_type"] = "table"
+    ir["pages"][0]["image_ref"] = "pages/0001.png"
+    ir["pages"][0]["metadata"] = {"quality_status": "review", "route": "vlm"}
+    config = deepcopy(load_config())
+    config["sizing"].update(min_chars=1, target_chars=1)
+
+    result = chunk_document(ir, config=config)
+    assert validate_result(result, ir)["status"] == "passed"
+    children = {child["source_block_ids"][0]: child for child in result["children"]}
+    image = children["image"]
+    assert image["body_text"] == ""
+    assert image["content_kinds"] == ["figure"]
+    assert image["asset_refs"][0]["path"] == "assets/figure-1.png"
+    assert image["quality_status"] == "review"
+    assert image["metadata"]["page_contexts"][0]["image_ref"] == "pages/0001.png"
+    assert image["metadata"]["page_contexts"][0]["metadata"]["route"] == "vlm"
+    assert children["formula"]["metadata"]["block_metadata"][0]["metadata"]["latex"] == "E=mc^2"
+    assert children["table"]["metadata"]["block_metadata"][0]["metadata"]["rows"] == [["A"], [1]]
+    assert children["caption"]["metadata"]["block_metadata"][0]["metadata"]["caption_of"] == "image"
+
+    security = {"classification": "internal", "allowed_principals": ["group:test"]}
+    exported = adapt_structural_chunks(
+        result["parents"] + result["children"], security=security, producer="chapter_tree",
+    )
+    image_asset = next(item for item in exported["asset_units"] if item["source_chunk_id"] == image["chunk_id"])
+    assert image_asset["schema_version"] == "retrieval-asset.v1"
+    assert image_asset["text_indexed"] is False
+    assert image_asset["quality_status"] == "review"
+    assert image_asset["asset_refs"][0]["path"] == "assets/figure-1.png"
+    formula_unit = next(
+        item for item in exported["retrieval_units"]
+        if item["source_chunk_id"] == children["formula"]["chunk_id"]
+    )
+    assert formula_unit["block_metadata"][0]["metadata"]["syntax_status"] == "valid"
+
+    units = [ExtractionUnit.from_dict(item) for item in result["parents"] + result["children"]]
+    structural = build_structural_relations(units)
+    caption_relations = [item for item in structural.relations if item.relation_type == "caption_of"]
+    assert [
+        (item.source_id, item.target_id) for item in caption_relations
+    ] == [(children["caption"]["chunk_id"], children["image"]["chunk_id"])]
+    assert not structural.diagnostics
+
+
+
+def test_integrity_validation_rejects_lost_modal_asset_and_page_information():
+    from copy import deepcopy
+    import pytest
+
+    ir = ir_with_texts([
+        ("image", "", {"asset_path": "assets/figure.png", "quality_status": "review"}),
+        ("formula", "x^2", {"latex": "x^{2}", "syntax_status": "valid"}),
+    ])
+    ir["pages"][0]["blocks"][0]["block_type"] = "figure"
+    ir["pages"][0]["blocks"][1]["block_type"] = "display_formula"
+    ir["pages"][0]["image_ref"] = "pages/0001.png"
+    ir["pages"][0]["metadata"] = {"quality_status": "review", "route": "vlm"}
+    config = deepcopy(load_config())
+    config["sizing"].update(min_chars=1, target_chars=1)
+    result = chunk_document(ir, config=config)
+    assert validate_result(result, ir)["status"] == "passed"
+
+    lost_formula = deepcopy(result)
+    formula = next(item for item in lost_formula["children"] if item["source_block_ids"] == ["formula"])
+    formula["metadata"]["block_metadata"][0]["metadata"].pop("latex")
+    with pytest.raises(ValueError, match="chunk_integrity_block_metadata_lost"):
+        validate_result(lost_formula, ir)
+
+    lost_asset = deepcopy(result)
+    image = next(item for item in lost_asset["children"] if item["source_block_ids"] == ["image"])
+    image["asset_refs"] = []
+    with pytest.raises(ValueError, match="chunk_integrity_asset_refs_differ_from_ir"):
+        validate_result(lost_asset, ir)
+
+    lost_page = deepcopy(result)
+    lost_page["children"][0]["source_refs"][0]["page_image_ref"] = None
+    lost_page["children"][0]["metadata"]["page_contexts"][0]["image_ref"] = None
+    with pytest.raises(ValueError, match="chunk_integrity_source_location_differs_from_ir"):
+        validate_result(lost_page, ir)
