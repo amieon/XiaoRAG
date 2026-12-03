@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""从现有 chunks.jsonl 或 knowledge-units.jsonl 生成通用事实、关系和 Evidence。
+"""从单文档或整个 chunks 批次生成通用事实、关系和 Evidence。
 
 示例：
   python scripts/extract_knowledge.py --input var/chunks/chunks.jsonl --output var/extraction-rules
+  python scripts/extract_knowledge.py --input var/chunks-batch --output var/extraction-batch --extractor rules
   python scripts/extract_knowledge.py --input var/chunks/chunks.jsonl --output var/extraction-structure --structure-only
   python scripts/extract_knowledge.py --input var/chunks/chunks.jsonl --output var/extraction-ds --extractor deepseek
 
@@ -29,7 +30,7 @@ def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def _input_rows(path: Path) -> list[dict[str, Any]]:
+def _input_rows(path: Path) -> list[dict]:
     if path.suffix.casefold() == ".jsonl":
         rows = [json.loads(line) for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
     else:
@@ -60,51 +61,37 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     ), encoding="utf-8", newline="\n")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, required=True, help="chunks.jsonl、knowledge-units.jsonl 或等价 JSON")
-    parser.add_argument("--document-ir", type=Path, help="可选 document.json，用于导出其中已接受的显式关系")
-    parser.add_argument("--output", type=Path, required=True, help="不存在或为空的输出目录")
-    parser.add_argument("--config", type=Path, default=ROOT / "config" / "knowledge_extraction.json")
-    parser.add_argument("--extractor", choices=("rules", "deepseek", "qwen_online", "qwen_local", "openai_compatible"))
-    parser.add_argument("--base-url")
-    parser.add_argument("--model")
-    parser.add_argument("--model-path")
-    parser.add_argument("--device")
-    parser.add_argument("--structure-only", action="store_true", help="不调用语义提取器，只生成确定性结构关系")
-    parser.add_argument("--no-numbered-references", action="store_true", help="关闭唯一编号题注引用解析")
-    parser.add_argument("--fail-on-rejected", action="store_true", help="存在未通过 Evidence 校验的候选时返回退出码 2")
-    args = parser.parse_args()
-    source, output = args.input.resolve(), args.output.resolve()
-    if not source.is_file():
-        parser.error("--input 必须是存在的 JSON／JSONL 文件")
-    if args.document_ir is not None and not args.document_ir.is_file():
-        parser.error("--document-ir 必须是存在的 document.json")
-    if output.exists() and any(output.iterdir()):
-        parser.error("输出目录必须为空，避免混合两次提取产物")
+def _passed_integrity(chunks_path: Path) -> bool:
     try:
-        units = [ExtractionUnit.from_dict(row) for row in _input_rows(source)]
-        document_ir = _read_json(args.document_ir) if args.document_ir else None
-        extractor = None
-        if not args.structure_only:
-            config = _read_json(args.config)
-            if not isinstance(config, dict) or not isinstance(config.get("extractor"), dict):
-                raise ValueError("knowledge_extraction_config_requires_extractor_object")
-            settings = dict(config["extractor"])
-            overrides = {
-                "type": args.extractor, "base_url": args.base_url, "model": args.model,
-                "model_path": args.model_path, "device": args.device,
-            }
-            settings.update({key: value for key, value in overrides.items() if value is not None})
-            extractor = build_extractor(settings)
-        result = extract_document(
-            units, extractor, document_ir=document_ir,
-            include_numbered_references=not args.no_numbered_references,
-        )
-    except (ValueError, KeyError, TypeError, AttributeError, IndexError, json.JSONDecodeError, RuntimeError) as exc:
-        parser.error(str(exc))
-        return 1
+        check = _read_json(chunks_path.with_name("self_check.json"))
+        return check.get("integrity", {}).get("status") == "passed"
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
+        return False
 
+
+def _build_extractor(args):
+    if args.structure_only:
+        return None
+    config = _read_json(args.config)
+    if not isinstance(config, dict) or not isinstance(config.get("extractor"), dict):
+        raise ValueError("knowledge_extraction_config_requires_extractor_object")
+    settings = dict(config["extractor"])
+    overrides = {
+        "type": args.extractor, "base_url": args.base_url, "model": args.model,
+        "model_path": args.model_path, "device": args.device,
+    }
+    settings.update({key: value for key, value in overrides.items() if value is not None})
+    return build_extractor(settings)
+
+
+def _extract_one(source: Path, output: Path, args, extractor) -> dict:
+    """处理一份文档；批量调用方复用同一个 extractor，避免重复加载模型。"""
+    units = [ExtractionUnit.from_dict(row) for row in _input_rows(source)]
+    document_ir = _read_json(args.document_ir) if args.document_ir else None
+    result = extract_document(
+        units, extractor, document_ir=document_ir,
+        include_numbered_references=not args.no_numbered_references,
+    )
     output.mkdir(parents=True, exist_ok=True)
     facts, relations, rejected = [], [], []
     evidence_by_id = {}
@@ -148,11 +135,111 @@ def main() -> int:
         "validation": "model_candidates_require_exact_unit_body_evidence; no_model_accuracy_claim",
     }
     _write_json(output / "manifest.json", manifest)
-    print(json.dumps({
+    return {
         "document_id": result["document_id"], "output": str(output),
-        "counts": result["counts"], "manifest": str(output / "manifest.json"),
-    }, ensure_ascii=False, indent=2))
-    if args.fail_on_rejected and rejected:
+        "counts": result["counts"], "rejected_candidate_count": len(rejected),
+        "manifest": str(output / "manifest.json"),
+    }
+
+
+def _extract_batch(source: Path, output: Path, args, extractor) -> dict:
+    """直接消费切块批次；跳过项全部显式列出，不需要 shell foreach。"""
+    chunks_paths = sorted(
+        path for path in source.rglob("chunks.jsonl")
+        if path.is_file() and output != path.parent and output not in path.parents
+    )
+    if not chunks_paths:
+        raise ValueError("batch_input_contains_no_chunks.jsonl")
+    documents, skipped = [], []
+    upstream_path = source / "batch-manifest.json"
+    if upstream_path.is_file():
+        upstream = _read_json(upstream_path)
+        for row in upstream.get("documents", []):
+            if isinstance(row, dict) and row.get("status") == "failed":
+                skipped.append({
+                    "document": row.get("document"), "reason": "upstream_chunk_failed",
+                    "error_type": row.get("error_type"), "error": row.get("error"),
+                })
+    for chunks_path in chunks_paths:
+        relative = chunks_path.parent.relative_to(source)
+        name = relative.as_posix() if relative.parts else chunks_path.parent.name
+        if not _passed_integrity(chunks_path):
+            skipped.append({"document": name, "reason": "integrity_not_passed"})
+            continue
+        if not chunks_path.read_text(encoding="utf-8-sig").strip():
+            skipped.append({"document": name, "reason": "empty_chunk_file"})
+            continue
+        document_output = output / "documents" / relative
+        result = _extract_one(chunks_path, document_output, args, extractor)
+        documents.append({"document": name, **result})
+        print(
+            f"[knowledge-extraction] {name}: "
+            f"facts={result['counts']['fact_count']}, "
+            f"relations={result['counts']['semantic_relation_count'] + result['counts']['structural_relation_count']}",
+            flush=True,
+        )
+    if not documents:
+        raise ValueError("no_passed_nonempty_chunk_documents")
+    summary = {
+        "schema_version": "knowledge-extraction-batch.v1", "status": "passed",
+        "input_root": str(source), "document_count": len(documents),
+        "skipped_count": len(skipped), "skipped_documents": skipped,
+        "rejected_candidate_count": sum(row["rejected_candidate_count"] for row in documents),
+        "documents": documents,
+    }
+    _write_json(output / "batch-manifest.json", summary)
+    return summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--input", type=Path, required=True,
+        help="单文档 chunks.jsonl／等价 JSON，或递归包含 chunks.jsonl 的切块批次根目录",
+    )
+    parser.add_argument("--document-ir", type=Path, help="可选 document.json，用于导出其中已接受的显式关系；仅限单文档")
+    parser.add_argument("--output", type=Path, required=True, help="不存在或为空的输出目录")
+    parser.add_argument("--config", type=Path, default=ROOT / "config" / "knowledge_extraction.json")
+    parser.add_argument("--extractor", choices=("rules", "deepseek", "qwen_online", "qwen_local", "openai_compatible"))
+    parser.add_argument("--base-url")
+    parser.add_argument("--model")
+    parser.add_argument("--model-path")
+    parser.add_argument("--device")
+    parser.add_argument("--structure-only", action="store_true", help="不调用语义提取器，只生成确定性结构关系")
+    parser.add_argument("--no-numbered-references", action="store_true", help="关闭唯一编号题注引用解析")
+    parser.add_argument("--fail-on-rejected", action="store_true", help="存在未通过 Evidence 校验的候选时返回退出码 2")
+    args = parser.parse_args()
+    source, output = args.input.resolve(), args.output.resolve()
+    if not source.exists():
+        parser.error("--input 必须是存在的 JSON／JSONL 文件或切块批次目录")
+    if args.document_ir is not None and not args.document_ir.is_file():
+        parser.error("--document-ir 必须是存在的 document.json")
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        parser.error("输出目录必须为空，避免混合两次提取产物")
+    try:
+        extractor = _build_extractor(args)
+        if source.is_dir():
+            if args.document_ir is not None:
+                raise ValueError("batch_input_does_not_accept_single_document_ir")
+            result = _extract_batch(source, output, args, extractor)
+            summary = {
+                "status": result["status"], "mode": "batch",
+                "document_count": result["document_count"], "skipped_count": result["skipped_count"],
+                "rejected_candidate_count": result["rejected_candidate_count"],
+                "manifest": str(output / "batch-manifest.json"),
+            }
+            rejected_count = result["rejected_candidate_count"]
+        elif source.is_file():
+            result = _extract_one(source, output, args, extractor)
+            summary = result
+            rejected_count = result["rejected_candidate_count"]
+        else:
+            raise ValueError("input_requires_file_or_directory")
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError, UnicodeError, json.JSONDecodeError, RuntimeError) as exc:
+        parser.error(str(exc))
+        return 1
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if args.fail_on_rejected and rejected_count:
         return 2
     return 0
 

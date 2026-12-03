@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
-from typing import Sequence
+from typing import Collection, Sequence
 from uuid import uuid4
 
 import numpy as np
@@ -124,7 +124,9 @@ def attach_content_addressed_vectors(
 
 def search_dense(
     embeddings: np.ndarray, unit_ids: Sequence[str], query_vector: np.ndarray, *, top_k: int = 10,
+    allowed_unit_ids: Collection[str] | None = None,
 ) -> list[dict]:
+    """只排序授权候选；不传 allowed_unit_ids 时保持原有全库行为。"""
     matrix = _validated_vectors(embeddings)
     if len(unit_ids) != matrix.shape[0] or len(set(unit_ids)) != len(unit_ids):
         raise ValueError("dense_unit_ids_do_not_match_embeddings")
@@ -135,9 +137,22 @@ def search_dense(
         query = query[0]
     if query.ndim != 1 or query.shape[0] != matrix.shape[1] or not np.isfinite(query).all():
         raise ValueError("query_embedding_dimension_mismatch")
-    scores = matrix @ query
-    ranked = sorted(range(len(unit_ids)), key=lambda index: (-float(scores[index]), unit_ids[index]))[:top_k]
+    if allowed_unit_ids is None:
+        eligible = list(range(len(unit_ids)))
+    else:
+        allowed = set(allowed_unit_ids)
+        eligible = [index for index, unit_id in enumerate(unit_ids) if unit_id in allowed]
+    if not eligible:
+        return []
+    scores = matrix[eligible] @ query
+    ranked_local = sorted(
+        range(len(eligible)),
+        key=lambda local: (-float(scores[local]), unit_ids[eligible[local]]),
+    )[:top_k]
     return [
-        {"unit_id": unit_ids[index], "score": float(scores[index]), "rank": rank}
-        for rank, index in enumerate(ranked, 1)
+        {
+            "unit_id": unit_ids[eligible[local]],
+            "score": float(scores[local]), "rank": rank,
+        }
+        for rank, local in enumerate(ranked_local, 1)
     ]
