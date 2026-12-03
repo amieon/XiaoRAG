@@ -27,6 +27,7 @@ src/chapter_tree/
   groups.py               # 章节树转两层父子分块可消费的 flat groups
 src/doc_chunking/
   cdc.py                  # 有界滚动哈希、内容定义候选点与自然边界吸附
+  relations.py            # 保守生成跨页表格 proposed 候选，不自动接受或合并
   engine.py               # 章节树 groups → parent/child，CDC 映射原块及列表条款约束
   validation.py           # 父子关系、正文切片、来源与字符区间硬校验
 src/knowledge_extraction/
@@ -40,7 +41,8 @@ src/knowledge_extraction/
   local_qwen.py           # Transformers 直读本地 Qwen，禁止联网加载
   pipeline.py             # 候选 Evidence 硬门禁、拒绝记录与文档派生快照
 src/hybrid_retrieval/
-  adapter.py              # 混合检索输入：structural-chunk.v1 → 统一检索单元与 parent 库
+  adapter.py              # 统一检索单元、parent 库、资产视图与显式图题绑定
+  assets.py               # 真实资产 SHA-256 固化、安全复制、清单与篡改复核
   tokenizer.py            # 中文单字＋相邻二元词，英文／数字／版本号完整保留
   bm25.py                 # 可序列化的纯 Python Okapi BM25 索引与查询
   embedding.py            # sentence-transformers 编码与精确稠密 Top-K
@@ -110,7 +112,7 @@ tests/                        # 无模型单元与 CLI 端到端测试
 document_id＋页号／块序号 → page_id／block_id
 原件 SHA-256 → content_hash／source_sha256 → 内容版本与 unchanged／revision 判断
 真实模型输入＋模型／生成／层级配置 → Qwen 续跑指纹
-DocumentIR＋该文档预测＋切块／层级配置 → 切块续跑指纹
+DocumentIR＋该文档预测＋切块／层级配置＋源资产当前字节哈希 → 切块续跑指纹
 ```
 
 因此，同一路径的小改不再引发全局 ID 换血；但位置 ID 不是跨版本语义块身份，OCR 增删、重排或重新分块后，对应位置的块仍可能变化。`section_id` 暂时仍按当版节点创建顺序生成，不冒充跨版稳定章节身份。
@@ -380,13 +382,15 @@ DOCX 自动列表项及显式续段、表格、公式和代码保持原子单元
 python scripts/build_chunks_batch.py --input var/full-exp01 --predictions var/full-exp01/heading-qwen-streaming-gpu04.jsonl --output-root var/full-exp01/chunks-qwen-gpu05 --mode hybrid
 ```
 
-根目录的 `batch-manifest.json` 保存输入、结构策略、预测 SHA256、每份文档状态和错误。`chapter_tree` 批量模式要求全量预测；`native_fixed` 批量模式不传 `--predictions`，误传会直接拒绝。`self_check.json` 另存 `checkpoint_fingerprint`，绑定当前 DocumentIR、该文档预测、结构策略及切块／层级配置；只有完整性通过且指纹一致才跳过，指纹变化会拒绝陈旧产物并要求新输出目录。若文档已有不完整的失败目录，程序不会自动删除或复用；换一个新 `--output-root` 即可。`chapter_tree` 仍有正文块而预测缺失或覆盖不完整时失败关闭，并报告缺失数量和块 ID，不静默退回无 Qwen 的建树。真正的空 IR，或所有块均被明确排除的文档，没有可预测正文，可以合法输出零 parent／child 并通过完整性校验。新增检查文件后，DocumentIR 数量可以大于旧预测覆盖数；先用同一 `classify_headings.py --resume` 补齐新增文档，再续跑批量切块。
+根目录的 `batch-manifest.json` 保存输入、结构策略、预测 SHA256、每份文档状态和错误。`chapter_tree` 批量模式要求全量预测；`native_fixed` 批量模式不传 `--predictions`，误传会直接拒绝。`self_check.json` 另存 `checkpoint_fingerprint`，绑定当前 DocumentIR、该文档预测、结构策略、切块／层级配置及源资产当前字节哈希；只有完整性通过且指纹一致才跳过，指纹变化会拒绝陈旧产物并要求新输出目录。同一路径图片被替换也会使检查点失效。若文档已有不完整的失败目录，程序不会自动删除或复用；换一个新 `--output-root` 即可。`chapter_tree` 仍有正文块而预测缺失或覆盖不完整时失败关闭，并报告缺失数量和块 ID，不静默退回无 Qwen 的建树。真正的空 IR，或所有块均被明确排除的文档，没有可预测正文，可以合法输出零 parent／child 并通过完整性校验。新增检查文件后，DocumentIR 数量可以大于旧预测覆盖数；先用同一 `classify_headings.py --resume` 补齐新增文档，再续跑批量切块。
 
-输出 `chunks.jsonl`（全部 parent 在前、child 在后）、`chapter-tree.json`、`chapter-groups.json`、`preprocessing.json`、`decision.json` 和 `self_check.json`。对带 `source_path`／`content_hash` 的正式 DocumentIR，还会输出 `source.json` 和 `source/original.<扩展名>`：原件在切块时固定，清单记录规范化原始路径、SHA-256、快照相对路径和字节数；当前原件与 DocumentIR 哈希不一致时失败，不生成可发布构建包。每个 group 必定有一个 parent 和至少一个 child；短组父子正文相同是正常行为。Qwen 预测先按完整 IR 校验，真正不存在的块 ID 仍然失败；页眉、页脚、目录等已排除块上的合法预测不会送入章节树，数量记录在 `decision.json` 的 `prediction_input_count` 和 `prediction_excluded_count`。空字符串 IR 块不参与 CDC 文本渲染，以免产生仅含分隔符的伪正文；其原始来源通过 `source_only_empty_block_ids` 挂到同组 child，不增加检索文字。每个 chunk 继续携带 `content_kinds`、`asset_refs`、`quality_status`、完整 `block_metadata` 和 `page_contexts`，公式、表格、题注、资产及页面路由信息不在切块时拍平丢弃；未提供质量信息保持 `unknown`。校验器会独立检查正文切片、父子成员、来源定位、字符区间、模态／资产／质量／页面信息和 JSON Pointer；`child_source_coverage` 失败时会报告 parent、缺失块和多余块。PPT／Excel 继续走显式格式通道，但也包装为同一 `chapter-groups.v1`。
+输出 `chunks.jsonl`（全部 parent 在前、child 在后）、`chapter-tree.json`、`chapter-groups.json`、`preprocessing.json`、`decision.json`、`self_check.json` 和 `asset-manifest.json`。有真实资产时还会写入 `assets/<SHA-256 前两位>/<完整 SHA-256>.<安全扩展名>`；相同内容去重，原始 `asset_refs[].path` 保留作溯源，新增 `asset_refs[].file` 记录受管路径、SHA-256、字节数和 MIME。绝对路径、路径穿越、逃逸 symlink、缺失文件及哈希不一致均失败关闭，原始 DocumentIR 和源资产不改写。对带 `source_path`／`content_hash` 的正式 DocumentIR，还会输出 `source.json` 和 `source/original.<扩展名>`：原件在切块时固定，清单记录规范化原始路径、SHA-256、快照相对路径和字节数；当前原件与 DocumentIR 哈希不一致时失败，不生成可发布构建包。每个 group 必定有一个 parent 和至少一个 child；短组父子正文相同是正常行为。Qwen 预测先按完整 IR 校验，真正不存在的块 ID 仍然失败；页眉、页脚、目录等已排除块上的合法预测不会送入章节树，数量记录在 `decision.json` 的 `prediction_input_count` 和 `prediction_excluded_count`。空字符串 IR 块不参与 CDC 文本渲染，以免产生仅含分隔符的伪正文；其原始来源通过 `source_only_empty_block_ids` 挂到同组 child，不增加检索文字。每个 chunk 继续携带 `content_kinds`、`asset_refs`、`quality_status`、完整 `block_metadata` 和 `page_contexts`，公式、表格、题注、资产及页面路由信息不在切块时拍平丢弃；未提供质量信息保持 `unknown`。校验器会独立检查正文切片、父子成员、来源定位、字符区间、模态／资产／质量／页面信息和 JSON Pointer；`child_source_coverage` 失败时会报告 parent、缺失块和多余块。PPT／Excel 继续走显式格式通道，但也包装为同一 `chapter-groups.v1`。
+
+共享前处理还会保守生产跨页表格 `proposed` 候选：只检查过滤显式页眉页脚后的相邻物理页首尾正文表格，要求列数已知且一致，并具有明确续表标记或逐单元格完全相同的可信重复表头。候选及证据写入 `preprocessing.json`；M1 仍只消费显式 `accepted` 关系，未人工／上游接受的候选绝不合并。不同表头、列数不明或冲突、中间隔有标题／正文、横向拼表均不生成候选；普通跨页段落仍不做续接猜测。
 
 ## M2 统一知识单元导出
 
-`native_fixed` 和 `chapter_tree` 已在切块前共享同一契约，并继续共用同一个检索适配器，不让向量化、版本管理或结构化压缩分别理解两套字段。适配器只消费单文档 `chunks.jsonl`，非空 child 导出为 `retrieval-unit.v1`，有文本 child 的 parent 导出为独立的 `retrieval-parent.v1`；`embedding_text` 原等于 child 的 `text`，不去标题、不去重、不改写。含资产的 child 另导出 `retrieval-asset.v1`，包括没有文本、不能进入向量索引的图片。`producer` 只作溯源，`content_hash` 供版本与增量管理使用，顺序 chunk ID 不作为跨版本稳定身份。
+`native_fixed` 和 `chapter_tree` 已在切块前共享同一契约，并继续共用同一个检索适配器，不让向量化、版本管理或结构化压缩分别理解两套字段。适配器只消费单文档 `chunks.jsonl`，非空 child 导出为 `retrieval-unit.v1`，有文本 child 的 parent 导出为独立的 `retrieval-parent.v1`；`embedding_text` 原等于 child 的 `text`，不去标题、不去重、不改写。含资产的 child 另导出 `retrieval-asset.v1`，包括没有文字的图片。只有显式 `caption_of/target_id/caption_ids` 能把图题绑定为图片的 `search_text` 文本代理；同 child 和跨 child 均支持，歧义、缺目标或仅位置相邻都不绑定。该代理不覆盖图片原始空 `body_text`，无图题图片不生成空字符串向量。`producer` 只作溯源，`content_hash` 供版本与增量管理使用，顺序 chunk ID 不作为跨版本稳定身份。
 
 权限策略必须显式提供，例如 `security.json`：
 
@@ -403,7 +407,7 @@ python scripts/build_chunks_batch.py --input var/full-exp01 --predictions var/fu
 .venv\Scripts\python.exe scripts\export_retrieval_units.py --input "var\chunks-exp01\chunks.jsonl" --security "security.json" --producer chapter_tree --output "var\retrieval-units-exp01" --model "models\bge-small-zh-v1.5" --device cpu --batch-size 16
 ```
 
-原生固定基线使用同一命令，仅把 `--producer` 改为 `native_fixed`，且输入 chunks 的实际策略必须与其一致。提供 `--model` 时，导出器在构建期对去重后的非空 child `embedding_text` 编码，输出 `retrieval-units.jsonl`、`retrieval-parents.jsonl`、`retrieval-assets.jsonl`、`manifest.json`、`source/original.<扩展名>` 和有文本时的 `vectors/vec_*.npy`；每个文本 unit 的 `vector_ref` 指向对应向量。清单除完整 `chunking` 配置外，还包含 `source_path`、`source_sha256`、`source_snapshot`、资产数量、模型、维度、`vectorization_performed` 和实际编码的去重正文数。纯资产文档即使提供模型也不会调用空文本编码，`vectorization_performed=False` 是合法状态。默认只加载本地或已缓存模型，确需下载时显式添加 `--allow-model-download`。
+原生固定基线使用同一命令，仅把 `--producer` 改为 `native_fixed`，且输入 chunks 的实际策略必须与其一致。提供 `--model` 时，导出器在构建期对去重后的非空 child `embedding_text` 编码，输出 `retrieval-units.jsonl`、`retrieval-parents.jsonl`、`retrieval-assets.jsonl`、`manifest.json`、`source/original.<扩展名>`、自包含资产文件和有文本时的 `vectors/vec_*.npy`；每个文本 unit 的 `vector_ref` 指向对应向量。清单除完整 `chunking` 配置外，还包含 `source_path`、`source_sha256`、`source_snapshot`、资产数量及 `asset_manifest`、模型、维度、`vectorization_performed` 和实际编码的去重正文数。导出会再次复核资产真实字节；纯资产文档即使提供模型也不会调用空文本编码，`vectorization_performed=False` 是合法状态。默认只加载本地或已缓存模型，确需下载时显式添加 `--allow-model-download`。
 
 省略 `--model` 仍保留旧的纯文本导出，可供 `build_retrieval_index.py` 自行编码建索引，但这种目录不能直接用于版本发布。导出器从切块目录复制固定原件并再次校验哈希，不读取一份另行指定的当前源文件。M2 只对 child 的 `embedding_text` 向量化，命中后按命名空间内的 `parent_id` 取父块。适配器先按原始 chunks 校验父子成员、重复 ID 和来源定位，再过滤空白 child：其 ID 写入 `self_check.excluded_empty_child_ids`，只剩空白 child 的 parent 同步排除并记录，不产生悬空 parent 或伪造正文；原始 `chunks.jsonl` 不变。权限／密级缺失时失败关闭，不默认公开。
 
@@ -425,7 +429,7 @@ python scripts/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu
 
 输入顺序就是合并后的记录顺序，所有记录原样保留。每份输入清单必须显式标记 `identity_scheme=source-path-sha256-v1`，旧导出直接拒绝。同一文档可以同时包含 `chapter_tree` 和 `native_fixed` 两套结果；同一 `producer+document_id` 重复输入会被拒绝，避免误把两个版本混入同一索引。合并器还检查输入清单与数量、记录 schema、document/producer 一致性、unit／parent／asset 全局 ID 冲突、悬空 parent、跨文档错误父子引用和无 child 的 parent。全部校验通过后才开始写出，输出目录必须为空。
 
-输出仍是 `retrieval-units.jsonl`、`retrieval-parents.jsonl`、`retrieval-assets.jsonl` 和 `manifest.json`。清单记录每个输入的文档、producer、源 chunks 哈希和文本／资产数量，以及总文档数、producer 分布和 `merge_complete=True`，可以直接作为下一步建库输入：
+输出仍是 `retrieval-units.jsonl`、`retrieval-parents.jsonl`、`retrieval-assets.jsonl` 和 `manifest.json`，并复制、复核全部受管资产文件；任何输入只有资产路径却缺少真实文件或 `file` 元数据都会失败。清单记录每个输入的文档、producer、源 chunks 哈希和文本／资产数量，以及总文档数、producer 分布、实际唯一资产文件数和 `merge_complete=True`，可以直接作为下一步建库输入：
 
 ```bat
 .venv\Scripts\python.exe scripts\build_retrieval_index.py --units "var\retrieval-merged-exp01\retrieval-units.jsonl" --parents "var\retrieval-merged-exp01\retrieval-parents.jsonl" --model "本地嵌入模型路径或模型ID" --device cpu --batch-size 16 --output "var\retrieval-index-exp01"
@@ -433,36 +437,39 @@ python scripts/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu
 
 ## 稠密向量与 BM25 建库查询
 
-两路召回消费同一份 `retrieval-unit.v1`，但查询彼此独立，当前不做 RRF、权限过滤或 Agent 调用。先单独安装检索依赖；真实稠密检索需要 `sentence-transformers` 和可访问的嵌入模型，模型或依赖缺失会明确失败，不会用随机向量兜底。模型加载默认 `local_files_only=True`：本地路径和已缓存模型 ID 均可使用，不会联网检查或下载；只有建库或向量化导出命令显式添加 `--allow-model-download` 才允许下载，查询与版本发布始终离线。例如已有 `models/bge-small-zh-v1.5` 时直接将 `--model` 指向该目录：
+本地两路召回共同消费 `retrieval-unit.v1` 和有显式图题的 `retrieval-asset-search.v1`；独立查询命令不做 RRF、权限过滤或 Agent 调用，RRF 由后述混合会话提供。先单独安装检索依赖；真实稠密检索需要 `sentence-transformers` 和可访问的嵌入模型，模型或依赖缺失会明确失败，不会用随机向量兜底。模型加载默认 `local_files_only=True`：本地路径和已缓存模型 ID 均可使用，不会联网检查或下载；只有建库或向量化导出命令显式添加 `--allow-model-download` 才允许下载，查询与版本发布始终离线。例如已有 `models/bge-small-zh-v1.5` 时直接将 `--model` 指向该目录：
 
 ```bat
 .venv\Scripts\python.exe -m pip install -r requirements-retrieval.txt
 .venv\Scripts\python.exe scripts\build_retrieval_index.py --units "var\retrieval-units-exp01\retrieval-units.jsonl" --parents "var\retrieval-units-exp01\retrieval-parents.jsonl" --model "models\bge-small-zh-v1.5" --device cpu --batch-size 16 --output "var\retrieval-index-exp01"
 ```
 
-`--parents` 可省略，默认读取 units 同目录的 `retrieval-parents.jsonl`。输出目录必须为空。建库一次生成：
+`--parents` 可省略，默认读取 units 同目录的 `retrieval-parents.jsonl`；`--assets` 默认同目录的 `retrieval-assets.jsonl`，默认文件不存在时按无资产处理，显式指定的文件不存在则失败。输出目录必须为空。正文与图题代理共同编码、共同建立 BM25，只有既无正文又无有图题资产时才拒绝建库。建库一次生成：
 
 ```text
-embeddings.npy             # float32 向量矩阵，行序与 unit ID 文件一致
-embedding-unit-ids.json   # 向量行到知识单元的显式映射
-units.jsonl               # 命中后返回正文、来源与权限字段
+embeddings.npy             # float32 向量矩阵，行序与搜索记录 ID 文件一致
+embedding-unit-ids.json   # 向量行到正文／图题代理记录的显式映射
+units.jsonl               # 正文命中后返回正文、来源与权限字段
 parents.jsonl             # 独立 parent 库，不向量化
+assets.jsonl              # 资产视图，保留原始空 body_text 和真实文件引用
+asset-search.jsonl        # 仅显式图题产生的检索文本代理及题注来源
+assets/                   # 内容寻址真实资产副本，索引目录可自包含迁移
 bm25-index.json           # 显式 postings、文档长度和 k1/b 参数
-manifest.json             # 模型 ID、维度、分词器、数量和完成标志
+manifest.json             # 模型、维度、正文／资产／搜索记录数量和完成标志
 ```
 
-生产编码使用模型归一化向量，点积等价于余弦相似度，再做精确 Top-K；当前不是近似向量数据库。BM25 使用 Okapi 公式，默认 `k1=1.5、b=0.75`，中文生成单字和相邻二元词，英文、数字、连接词与版本号保留完整 token。`v2.1` 这类版本号会作为一个 token，不拆成 `v` 和 `2.1`。
+生产编码使用模型归一化向量，点积等价于余弦相似度，再做精确 Top-K；当前不是近似向量数据库。BM25 使用 Okapi 公式，默认 `k1=1.5、b=0.75`，中文生成单字和相邻二元词，英文、数字、连接词与版本号保留完整 token。`v2.1` 这类版本号会作为一个 token，不拆成 `v` 和 `2.1`。`manifest.json` 的 `unit_count` 仍只统计正文，`search_record_count` 统计正文＋图题代理；普通 BGE 类文本向量不读取图片像素，多模态图片向量不是本轮能力。
 
 ```bat
 .venv\Scripts\python.exe scripts\query_retrieval_index.py --index "var\retrieval-index-exp01" --query "增量更新如何生效" --mode dense --top-k 5 --device cpu
 .venv\Scripts\python.exe scripts\query_retrieval_index.py --index "var\retrieval-index-exp01" --query "增量更新如何生效" --mode bm25 --top-k 5
 ```
 
-dense 查询从建库清单读取同一个嵌入模型；BM25 查询不加载嵌入模型。返回命中包含 `unit_id/score/rank`、child 文本、`parent_id`、标题路径、来源和权限字段，parent 正文不自动拼入结果。算法测试使用小型显式假向量验证矩阵、排序和数据流，不代表真实模型效果；真实模型的加载、精度和批量性能仍需使用实际模型与文档另行验证。
+dense 查询从建库清单读取同一个嵌入模型；BM25 查询不加载嵌入模型。返回命中包含 `unit_id/score/rank`、文本、`parent_id`、标题路径、来源和权限字段，parent 正文不自动拼入结果。图题命中的 `record_type=asset`，另返回 `asset_unit_id`、原始 `asset_refs`（含受管文件）、原图空 `body_text`、图题及其来源块、页码和质量状态，可直接定位原图。算法测试使用小型显式假向量验证矩阵、排序和数据流，不代表真实模型效果；真实模型的加载、精度和批量性能仍需使用实际模型与文档另行验证。
 
 ### 可选：只把 dense 存入 pgvector
 
-方案中的 pgvector／Milvus 是向量层的备选实现，不要求把所有 JSON 搬进向量库。这里选择 pgvector：DocumentIR、chunks、parent、原始页图和 BM25 索引继续留在文件系统；PostgreSQL schema 只复制 dense 向量及命中返回所需的 ID、正文、来源和权限元数据。JSONL 仍是可重建的权威交换产物，数据库是派生索引。
+方案中的 pgvector／Milvus 是向量层的备选实现，不要求把所有 JSON 搬进向量库。这里选择 pgvector：DocumentIR、chunks、parent、原始页图和 BM25 索引继续留在文件系统；PostgreSQL schema 只复制 dense 向量及命中返回所需的 ID、正文、来源和权限元数据。JSONL 仍是可重建的权威交换产物，数据库是派生索引。**当前 pgvector／Milvus 只接受纯正文 dense 索引；含图题资产代理时会在连接或建库前明确失败并提示使用本地 dense，不会静默丢图或把代理向量误映射成正文。**
 
 先在 PostgreSQL 中安装并启用 pgvector：
 
@@ -714,7 +721,7 @@ py -3.12 -m venv .venv-ocr
 
 当前实现的是普通线性版本：解析器与版本库共用 `src/document_identity.py`，同一规范化绝对路径对应同一个 `document_key/document_id`，固定原件 SHA-256 只作为 `content_hash/source_sha256`；原件内容变化时发布下一 `revision`，从 `r000000` 开始；路径和原件内容都未变则返回 `status=unchanged`，不创建版本、不复制向量。移动或改名默认是新文档，后续若需保留身份应显式换绑，不能仅凭内容猜测。DocumentIR 0.2、原件快照与导出清单显式携带 `identity_scheme=source-path-sha256-v1`，发布器同时校验 `document_id == document_key_for_source(source_path)`。
 
-每次发布只消费一份自包含的单文档 `retrieval-preparation.v1` 导出。普通文本导出必须在构建期完成向量化；纯资产导出没有文本向量也可发布。`--input` 同时提供原始路径、原件哈希、固定原件、全部 units／parents／assets、实际存在的预计算 NPY 向量和清单；发布器不接受 `--source`、`--model` 或设备参数，不加载模型，也不读取外部“当前源文件”。`--input` 只读，`--store` 是唯一写入位置，旧版本由版本库自己的 `current.json` 自动提供，不需要传入旧结果目录：
+每次发布只消费一份自包含的单文档 `retrieval-preparation.v1` 导出。普通文本导出必须在构建期完成向量化；纯资产导出没有文本向量也可发布。`--input` 同时提供原始路径、原件哈希、固定原件、全部 units／parents／assets、真实受管资产文件、实际存在的预计算 NPY 向量和清单；发布器逐项复核资产 SHA-256、大小、MIME 和安全路径，再复制到版本快照。发布器不接受 `--source`、`--model` 或设备参数，不加载模型，也不读取外部“当前源文件”。`--input` 只读，`--store` 是唯一写入位置，旧版本由版本库自己的 `current.json` 自动提供，不需要传入旧结果目录：
 
 ```bat
 .venv\Scripts\python.exe scripts\publish_document_version.py --input "var\retrieval-units-exp01" --store "var\knowledge-version-store"
@@ -734,8 +741,9 @@ knowledge-version-store/
       source/original.docx
       retrieval-units.jsonl
       retrieval-parents.jsonl
-      retrieval-assets.jsonl  # 含空文本图片；无对应文本 unit 时 unit_id=null
-      manifest.json
+      retrieval-assets.jsonl  # 含空文本图片及显式图题检索代理元数据
+      assets/<哈希前两位>/<完整SHA-256>.<扩展名>  # 已复核的真实资产快照
+      manifest.json            # 含 asset_file_count
     versions/r000001/
       ...
 ```
@@ -752,9 +760,10 @@ parent 的 `parent_key` 来自 `producer + title_path + 同路径出现序号`�
 
 - `body_text` 是真实原文，`context_prefix` 是生成的章节上下文，`text` 只由二者组成；CDC 字符区间回指原块，不通过 LLM 改写正文。
 - `source_refs` 保存页、块、bbox、字符区间、原生指针、页面图像和页面元数据；`block_metadata` 保留公式 LaTeX、表格行列、题注显式指针等逐块字段。
-- `content_kinds` 和 `asset_refs` 保留模态与资产；无文字图片仍进入资产视图，但不生成空字符串向量。
+- `content_kinds` 和 `asset_refs` 保留模态与资产；真实文件按 SHA-256 固化并贯穿 chunks、导出、合并、索引和版本快照。无文字图片仍进入资产视图，但不生成空字符串向量。
+- 有显式图题的图片生成独立文本代理，进入本地 BM25／dense 检索；代理不冒充图片原文，命中保留真实图片引用和题注来源。
 - `quality_status` 只聚合显式块级和页级质量，缺失时为 `unknown`；VisualGate 风险路由不被冒充为识别质量结论。
-- 结构关系只消费显式 `caption_of/target_id/caption_ids` 和已 accepted 的 DocumentIR 关系。原始块 ID 映射到叶子知识单元，避免 parent／child 聚合视图造成歧义；不根据相邻位置猜题注或跨页续段。
+- 结构关系只消费显式 `caption_of/target_id/caption_ids` 和已 accepted 的 DocumentIR 关系。原始块 ID 映射到叶子知识单元，避免 parent／child 聚合视图造成歧义；不根据相邻位置猜题注或跨页续段。跨页表格只新增保守 `proposed` 候选，未经 accepted 绝不合并。
 
 字段、契约和失败边界见 [知识单元构建与证据定位技术方案](docs/知识单元构建与证据定位技术方案.md)。
 
@@ -842,15 +851,16 @@ ZIP/TAR 使用 `archive_security.py` 中的单一公开入口 `iter_archive_docu
 ## 验证状态与当前边界
 
 - 原生文本路由回归使用 SQL 实验的真实坐标覆盖：版面框顶部比 PDF 行框少 3.84 像素时，4 像素容差能保留首行 `MySQL2`，零容差复现漏行，大面积欠覆盖仍拒绝；同时验证配置传递与非法容差拒绝。DocumentIR 正文比较回归覆盖：`MYSQL → MYSQL2` 的稳定块对齐与字符插入区间、原件容器哈希变化但 IR 正文相同时的范围提示、同 ID 块重排、真实增删块、不同逻辑文档拒绝、文本／JSON 报告与输入只读。原始 DOCX 独立比较回归覆盖：主文档修改、页眉修改、嵌套文本框不重复提取、纯格式与元数据变化、相同原件、CLI 文本／JSON 输出、输入只读和报告不覆盖。路径身份回归覆盖：同一路径 `MYSQL → MYSQL2` 后 document/page/block ID 不变而原件 `content_hash` 改变；Qwen 续跑拒绝内容、模型配置变化和不完整检查点，且实验目录不参与输入指纹；批量切块拒绝陈旧 IR；合并与发布拒绝未标记路径身份的旧导出，发布也拒绝接入既存旧版本链；原件 SHA 仍控制 unchanged／新 revision，未变 child 继续复用 `vector_ref`。
-- 当前全量回归为 292 项测试及 28 个子测试通过，新增四种交互模式的路由、单路 Top-K 参数隔离、BM25 无数据库／无嵌入模型运行、dense 无本地索引运行、模式必需参数拒绝和旧命令自动兼容回归；同时覆盖 Cross-Encoder 默认离线、显式下载、query／document 成对批处理、标量分数校验、非有限分数拒绝、重排后保留 RRF 原排名，以及交互流程先取 RRF Top-30 再输出重排 Top-10 的回归；同时覆盖 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双策略共享 groups／CDC、模态与质量完整性、显式题注叶子解析、纯资产导出／合并／版本快照、native_fixed 无预测编排、双策略统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
-- 自包含版本发布回归覆盖：切块与导出携带固定原件、外部原件后续变化不影响已构建输入、缺失或篡改原件失败关闭、发布前后 input 全文件哈希不变、store 不能嵌套在 input 内，以及只传新 input＋store 时自动读取旧版本并复用向量。
+- 当前全量回归为 308 项测试及 28 个子测试通过，新增四种交互模式的路由、单路 Top-K 参数隔离、BM25 无数据库／无嵌入模型运行、dense 无本地索引运行、模式必需参数拒绝和旧命令自动兼容回归；同时覆盖 Cross-Encoder 默认离线、显式下载、query／document 成对批处理、标量分数校验、非有限分数拒绝、重排后保留 RRF 原排名，以及交互流程先取 RRF Top-30 再输出重排 Top-10 的回归；同时覆盖 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双策略共享 groups／CDC、模态与质量完整性、显式题注叶子解析、纯资产导出／合并／版本快照、native_fixed 无预测编排、双策略统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
+- 自包含版本发布回归覆盖：切块与导出携带固定原件和真实资产、上游原件或资产后续变化不影响已构建输入、缺失或篡改原件／资产失败关闭、发布前后 input 全文件哈希不变、store 不能嵌套在 input 内，以及只传新 input＋store 时自动读取旧版本并复用向量。资产链另覆盖内容寻址去重、合并与索引真实文件复制、显式图题 BM25／dense／交互 BM25 命中、无图题空图片不编码、路径穿越拒绝和同路径换图触发批量 stale。
 - 构建期向量化回归覆盖：离线假模型导出、重复正文去重编码、NPY 形状与 dtype、`vector_ref` 绑定、批量合并去重与冲突拒绝；发布回归覆盖纯文本导出拒绝、缺向量、错误引用、非法形状／dtype／非有限数值失败关闭，以及换模型时不复用旧向量。发布 CLI 只接收 input＋store，测试未加载真实嵌入模型，也不代表真实模型精度。
 - 四阶段编排与版本比较回归覆盖：阶段顺序、参数传递、失败即停、新输出目录、可选逐文档发布、独立 OCR 解释器仅作用于 parse、最近两版增删移动、重复正文位置优先匹配、CLI JSON／文本输出及版本库只读。headings 结构化比较另覆盖路径剥离、行顺序、分类与层级分类、块增删、零共同块与 document_id 换血的不可判定报告、无层级时的 heading_level 归类、重复／缺失 block_id 失败关闭、输入只读和报告不覆盖；章节树比较覆盖纯 document_id 换血归零、MYSQL 单字符小改仅保留 title／title_path 差异、真实新增标题节点不被归一化抹掉、JSON Pointer 报告与 CLI 只读／不覆盖。小样本只验证构建编排和差异数据流，真实 OCR、Qwen 与嵌入模型仍需用本机模型和小数据集运行。
+- 跨页关系回归覆盖：相邻页表格＋重复表头／明确续表生成 `proposed`、页眉过滤、输入 IR 不变、候选不被 M1 合并、accepted 关系仍按原逻辑合并、已有 accepted 不重复提案，以及不同表头、列数冲突、中间标题和普通未完段落不生成候选。
 - CDC 冒烟样例将 80 个短句切成 14 个 child；只在开头编号增加一个字符后，第一个 child 改变，后续 13 个 child 正文完全不变。两版导出分别完成上游编码后，对应版本发布只复制 1 个新 child 的现成向量，其余 13 个 `vector_ref` 完全复用。该样例验证局部稳定性与数据流，不代表所有文档都只会改变一个块。
 - 已用显式小型向量完成索引构建、BM25 独立查询及版本发布 CLI 冒烟，并用真实 Milvus Lite 文件库完成 FLAT+COSINE 建库、加载和 Top-K 查询；这些结果只验证算法和存储数据流。真实 `sentence-transformers` 模型尚未在本次环境中完成加载、检索精度或批量性能验证。
 - 已在 Windows、RTX 4070 Laptop 8GB 上完成单页真实模型冒烟：布局模型、VLM 和轻量 OCR 均成功加载，一页产生 8 条区域路由且全部由轻量 OCR 识别，阅读顺序状态为 `confirmed`。该次 VLM 只加载未参与识别；单页成功不等于多栏精度、整本速度或显存峰值已经验收。
 - 表格若返回未转换的 OTSL，会原样保存在 IR，并在 Markdown 的 `<pre>` 中展示，不伪装成 HTML 表格。
-- 统一知识构建不做跨页关系发现、LLM 改写或数据库写入；M1 只消费显式 accepted 跨页关系。向量化与 pgvector 入库是后续独立步骤。CDC 默认值仍需通过质量评测中的检索对照实验调整。
+- 统一知识构建只生产保守的跨页表格 `proposed` 候选，不生产跨页段落候选，不做 LLM 改写或数据库写入；M1 只消费显式 accepted 跨页关系。候选生产不等于恢复精度已验收，跨页段落恢复、表格真实结构识别精度、公式／图片模型精度、页面质量模型、多模态图片向量、CDC 检索调参和 pgvector／Milvus 图题代理支持仍需另行实现或验证。
 - 当前交付是 CLI 与 Python 库入口，不包含线上 FastAPI 服务。
 
 运行全部测试：

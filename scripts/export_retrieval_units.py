@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from doc_chunking.engine import read_source_snapshot
 from hybrid_retrieval.adapter import PRODUCERS, adapt_structural_chunks
+from hybrid_retrieval.assets import copy_materialized_assets, materialize_assets
 from hybrid_retrieval.embedding import SentenceTransformerEmbedder, attach_content_addressed_vectors
 from hybrid_retrieval.merge import merge_retrieval_exports
 
@@ -55,6 +56,8 @@ def _export_chunks(
     result = adapt_structural_chunks(chunks, security=security, producer=producer)
     if not result["retrieval_units"] and not result["asset_units"]:
         raise ValueError("no_nonempty_retrieval_units")
+    chunks, input_asset_manifest = materialize_assets(chunks, source_dir, output)
+    result = adapt_structural_chunks(chunks, security=security, producer=producer)
     source_metadata, fixed_original = read_source_snapshot(source_dir)
     if source_metadata.get("document_id") != result["document_id"]:
         raise ValueError("source_snapshot_document_id_mismatch")
@@ -66,6 +69,11 @@ def _export_chunks(
         raise ValueError("chunks_inconsistent_chunking_configuration")
     chunking = json.loads(chunking_values.pop())
     output.mkdir(parents=True, exist_ok=True)
+    # materialize_assets 已把文件复制到导出目录；再按导出后的记录复核一次，
+    # 确保清单指向的是自包含副本，而不是上游目录。
+    asset_manifest = copy_materialized_assets(result["asset_units"], output, output)
+    if asset_manifest != input_asset_manifest:
+        raise ValueError("exported_asset_manifest_mismatch")
     snapshot = source_metadata["source_snapshot"]
     snapshot_target = output / snapshot["path"]
     snapshot_target.parent.mkdir(parents=True, exist_ok=True)
@@ -92,6 +100,8 @@ def _export_chunks(
         "source_chunks_sha256": hashlib.sha256(raw).hexdigest(),
         "unit_count": len(result["retrieval_units"]), "parent_count": len(result["parents"]),
         "asset_unit_count": len(result["asset_units"]),
+        "asset_file_count": asset_manifest["asset_file_count"],
+        "asset_manifest": asset_manifest,
         "embedding_field": "embedding_text", "vectorization_performed": vectorization_performed,
         **vectorization,
         "chunking": chunking,

@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from chapter_tree.tree import ChapterTreeConfig
 from doc_chunking.engine import chunk_document, load_config, write_source_snapshot
 from doc_chunking.validation import validate_result
+from hybrid_retrieval.assets import materialize_assets
 
 
 def _read_json(path: Path, default=None):
@@ -76,7 +77,10 @@ def main() -> None:
         return
     args.output.mkdir(parents=True, exist_ok=True)
     source_snapshot = write_source_snapshot(ir, manifest, args.output)
-    chunks = result["parents"] + result["children"]
+    chunks, asset_manifest = materialize_assets(
+        result["parents"] + result["children"], args.input.parent, args.output,
+    )
+    _save(args.output / "asset-manifest.json", asset_manifest)
     (args.output / "chunks.jsonl").write_text(
         "".join(json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n" for item in chunks),
         encoding="utf-8",
@@ -91,6 +95,7 @@ def main() -> None:
         "parent_count": len(result["parents"]), "child_count": len(result["children"]),
         "chunks": str(args.output / "chunks.jsonl"),
         "source_snapshot": source_snapshot is not None,
+        "asset_file_count": asset_manifest["asset_file_count"],
         "integrity": integrity["status"],
     }, ensure_ascii=False, indent=2))
 

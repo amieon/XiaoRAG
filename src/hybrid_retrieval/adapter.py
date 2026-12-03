@@ -1,6 +1,7 @@
 """structural-chunk.v1 → M2 统一检索单元；不改写文本，不推断权限。"""
 from __future__ import annotations
 
+from collections import defaultdict
 from copy import deepcopy
 import hashlib
 from typing import Any, Iterable
@@ -94,6 +95,98 @@ def _provenance(record: dict[str, Any], producer: str) -> dict[str, Any]:
         "format_channel": record.get("format_channel"),
         "source_schema_version": record.get("schema_version"),
     }
+
+
+def _block_entries(child: dict[str, Any]) -> list[dict[str, Any]]:
+    metadata = child.get("metadata") or {}
+    entries = metadata.get("block_metadata", [])
+    return [entry for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+
+
+def _entry_text(child: dict[str, Any], block_id: str) -> str:
+    """只取被显式指针命名的题注块，不把同 child 的邻接正文当图题。"""
+    metadata = child.get("metadata") or {}
+    parts = metadata.get("body_parts", [])
+    matches = [
+        part.get("text") for part in parts if isinstance(part, dict)
+        and part.get("logical_block_id") == block_id and isinstance(part.get("text"), str)
+    ] if isinstance(parts, list) else []
+    if len(matches) == 1:
+        return matches[0].strip()
+    if child.get("source_block_ids") == [block_id] and isinstance(child.get("body_text"), str):
+        return child["body_text"].strip()
+    return ""
+
+
+def _explicit_caption_bindings(children: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """返回 asset child → 显式图题；任何歧义或缺失都不按位置补猜。"""
+    by_block: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    captions: dict[str, list[tuple[dict[str, Any], str]]] = defaultdict(list)
+    asset_child_ids = {
+        child["chunk_id"] for child in children if _content_fields(child)["asset_refs"]
+    }
+    for child in children:
+        for block_id in child.get("source_block_ids", []):
+            if isinstance(block_id, str):
+                by_block[block_id].append(child)
+        for entry in _block_entries(child):
+            block_id = entry.get("block_id")
+            if entry.get("kind") != "caption" or not isinstance(block_id, str):
+                continue
+            text = _entry_text(child, block_id)
+            if text:
+                captions[block_id].append((child, text))
+
+    bindings: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    binding_keys: set[tuple[str, str, str, str]] = set()
+
+    def bind(asset_child: dict[str, Any], caption_block: str, target_block: str, pointer: str) -> None:
+        matches = list(captions.get(caption_block, []))
+        if len(matches) != 1:
+            return
+        caption_child, text = matches[0]
+        key = (asset_child["chunk_id"], caption_block, target_block, pointer)
+        if key in binding_keys:
+            return
+        binding_keys.add(key)
+        bindings[asset_child["chunk_id"]].append({
+            "type": pointer, "caption_block_id": caption_block,
+            "caption_chunk_id": caption_child["chunk_id"], "target_block_id": target_block,
+            "text": text,
+        })
+
+    for caption_block, caption_matches in captions.items():
+        if len(caption_matches) != 1:
+            continue
+        caption_child, _ = caption_matches[0]
+        for entry in _block_entries(caption_child):
+            if entry.get("block_id") != caption_block:
+                continue
+            metadata = entry.get("metadata") or {}
+            for field in ("caption_of", "target_id"):
+                target = metadata.get(field)
+                if not isinstance(target, str) or not target:
+                    continue
+                targets = [
+                    child for child in by_block.get(target, [])
+                    if child["chunk_id"] in asset_child_ids
+                ]
+                if target in asset_child_ids:
+                    targets = [child for child in children if child["chunk_id"] == target]
+                if len(targets) == 1:
+                    bind(targets[0], caption_block, target, f"caption_metadata.{field}")
+
+    for asset_child in children:
+        if asset_child["chunk_id"] not in asset_child_ids:
+            continue
+        for entry in _block_entries(asset_child):
+            target_block = entry.get("block_id")
+            metadata = entry.get("metadata") or {}
+            values = metadata.get("caption_ids", [])
+            for caption_block in values if isinstance(values, list) else []:
+                if isinstance(caption_block, str) and isinstance(target_block, str):
+                    bind(asset_child, caption_block, target_block, "target_metadata.caption_ids")
+    return bindings
 
 
 def adapt_structural_chunks(
@@ -213,10 +306,14 @@ def adapt_structural_chunks(
             "content_hash": _text_hash(embedding_text),
         })
     asset_units = []
+    caption_bindings = _explicit_caption_bindings(children)
+    indexable_child_ids = {item["chunk_id"] for item in indexable_children}
     for child in children:
         content = _content_fields(child)
         if not content["asset_refs"]:
             continue
+        captions = caption_bindings.get(child["chunk_id"], [])
+        search_text = "\n".join(item["text"] for item in captions) or None
         asset_units.append({
             "schema_version": ASSET_SCHEMA,
             "asset_unit_id": namespaced(child["chunk_id"]) + ":assets",
@@ -230,7 +327,13 @@ def adapt_structural_chunks(
             "kind": child.get("kind"),
             **content,
             "body_text": child.get("body_text", ""),
-            "text_indexed": child["chunk_id"] in {item["chunk_id"] for item in indexable_children},
+            "context_prefix": child.get("context_prefix", ""),
+            "text_indexed": child["chunk_id"] in indexable_child_ids,
+            "search_text": search_text,
+            "search_text_indexed": search_text is not None,
+            "search_text_origin": "explicit_caption" if captions else None,
+            "search_text_sources": deepcopy(captions),
+            "search_text_content_hash": _text_hash(search_text) if search_text is not None else None,
             **_source_fields(child),
             "security": deepcopy(policy),
             "provenance": _provenance(child, producer),
@@ -250,6 +353,7 @@ def adapt_structural_chunks(
             "excluded_empty_parent_ids": excluded_empty_parent_ids,
             "asset_unit_count": len(asset_units),
             "nontext_asset_unit_count": sum(not item["text_indexed"] for item in asset_units),
+            "caption_searchable_asset_unit_count": sum(item["search_text_indexed"] for item in asset_units),
             "text_rewritten": False, "security_source": "explicit_policy",
         },
     }

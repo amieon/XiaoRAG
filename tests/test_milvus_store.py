@@ -121,6 +121,20 @@ def test_store_builds_flat_cosine_collection_and_reuses_vectors(tmp_path):
     assert "secret" not in str(result) and "fake" not in str(result)
 
 
+def test_caption_proxy_index_is_rejected_before_client_creation(tmp_path):
+    import json
+
+    index = make_index(tmp_path)
+    manifest_path = index / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["searchable_asset_count"] = 1
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with patch("hybrid_retrieval.milvus_store._client", side_effect=AssertionError("不应创建客户端")):
+        with pytest.raises(ValueError, match="asset_caption_search_not_supported_use_local_dense"):
+            store_dense_milvus(index, uri="fake", collection="retrieval_exp01")
+
+
 def test_query_restores_entity_and_cosine_score(tmp_path):
     client = FakeClient("fake")
     with patch("hybrid_retrieval.milvus_store._client", return_value=client), \

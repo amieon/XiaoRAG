@@ -16,10 +16,11 @@ sys.path.insert(0, str(ROOT / "src"))
 from chapter_tree.tree import ChapterTreeConfig
 from doc_chunking.engine import chunk_document, load_config, write_source_snapshot
 from doc_chunking.validation import validate_result
+from hybrid_retrieval.assets import materialize_assets, source_asset_fingerprint
 
 OUTPUT_FILES = (
     "chunks.jsonl", "chapter-tree.json", "chapter-groups.json", "preprocessing.json",
-    "decision.json", "self_check.json",
+    "decision.json", "self_check.json", "asset-manifest.json",
 )
 
 
@@ -43,7 +44,7 @@ def _document_output(document_path: Path, input_root: Path, output_root: Path) -
     return name, output_root / relative
 
 
-def _checkpoint_fingerprint(ir, predictions, config, tree_config, structure_strategy) -> str:
+def _checkpoint_fingerprint(ir, predictions, config, tree_config, structure_strategy, source_root) -> str:
     payload = {
         "contract": "chunk-checkpoint.v3",
         "document_ir": ir,
@@ -52,6 +53,7 @@ def _checkpoint_fingerprint(ir, predictions, config, tree_config, structure_stra
         "tree_config": asdict(tree_config),
         "structure_strategy": structure_strategy,
         "chapter_groups_schema": "chapter-groups.v1",
+        "source_assets_sha256": source_asset_fingerprint(ir, source_root),
     }
     encoded = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
@@ -152,9 +154,18 @@ def main() -> None:
         ir = _read_json(document_path)
         document_id = ir["document_id"]
         predictions = predictions_by_document.get(document_id, [])
-        checkpoint_fingerprint = _checkpoint_fingerprint(
-            ir, predictions, config, tree_config, args.structure_strategy,
-        )
+        try:
+            checkpoint_fingerprint = _checkpoint_fingerprint(
+                ir, predictions, config, tree_config, args.structure_strategy, document_path.parent,
+            )
+        except Exception as exc:
+            records.append({
+                "document": name, "document_id": document_id, "status": "failed",
+                "error_type": type(exc).__name__, "error": str(exc),
+            })
+            save_manifest("running")
+            print(f"  失败：{type(exc).__name__}: {exc}", flush=True)
+            continue
         completion = _completion_status(output, checkpoint_fingerprint)
         if completion == "complete":
             records.append({"document": name, "status": "skipped", "output": str(output)})
@@ -185,7 +196,10 @@ def main() -> None:
             integrity = validate_result(result, ir, native)
             output.mkdir(parents=True, exist_ok=True)
             source_snapshot = write_source_snapshot(ir, source_manifest, output)
-            chunks = result["parents"] + result["children"]
+            chunks, asset_manifest = materialize_assets(
+                result["parents"] + result["children"], document_path.parent, output,
+            )
+            _save(output / "asset-manifest.json", asset_manifest)
             (output / "chunks.jsonl").write_text(
                 "".join(json.dumps(item, ensure_ascii=False, allow_nan=False) + "\n" for item in chunks),
                 encoding="utf-8",
@@ -201,7 +215,8 @@ def main() -> None:
             records.append({
                 "document": name, "document_id": document_id, "status": "success",
                 "parent_count": len(result["parents"]), "child_count": len(result["children"]),
-                "source_snapshot": source_snapshot is not None, "output": str(output),
+                "source_snapshot": source_snapshot is not None,
+                "asset_file_count": asset_manifest["asset_file_count"], "output": str(output),
             })
             print(f"  成功：parents={len(result['parents'])}, children={len(result['children'])}", flush=True)
         except Exception as exc:

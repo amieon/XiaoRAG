@@ -156,3 +156,42 @@ def test_native_fixed_batch_needs_no_predictions_and_reuses_its_own_checkpoint(t
     )
     assert rejected.returncode != 0
     assert "native_fixed 不消费 --predictions" in rejected.stderr
+
+
+def test_batch_checkpoint_detects_changed_asset_bytes_at_same_path(tmp_path):
+    source = tmp_path / "asset-input"
+    write_document(source, "图片文档", "")
+    document_path = source / "图片文档/results/document.json"
+    ir = json.loads(document_path.read_text(encoding="utf-8"))
+    block = ir["pages"][0]["blocks"][0]
+    block.update(block_type="figure", text="")
+    block["metadata"] = {"raw_label": "image", "asset_path": "assets/figure.png"}
+    document_path.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+    asset = document_path.parent / "assets/figure.png"
+    asset.parent.mkdir()
+    asset.write_bytes(b"first-image-bytes")
+    output = tmp_path / "asset-output"
+    command = [
+        sys.executable, str(ROOT / "scripts" / "build_chunks_batch.py"),
+        "--input", str(source), "--output-root", str(output),
+        "--structure-strategy", "native_fixed",
+    ]
+
+    completed = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    manifest = json.loads((output / "batch-manifest.json").read_text(encoding="utf-8"))
+    assert manifest["documents"][0]["asset_file_count"] == 1
+
+    resumed = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert json.loads(
+        (output / "batch-manifest.json").read_text(encoding="utf-8")
+    )["skipped_count"] == 1
+
+    asset.write_bytes(b"changed-image-bytes-at-the-same-path")
+    stale = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
+    assert stale.returncode == 1, stale.stdout + stale.stderr
+    assert "拒绝复用陈旧产物" in stale.stdout
+    stale_manifest = json.loads((output / "batch-manifest.json").read_text(encoding="utf-8"))
+    assert stale_manifest["failure_count"] == 1
+    assert stale_manifest["documents"][0]["status"] == "failed"

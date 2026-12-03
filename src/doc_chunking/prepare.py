@@ -7,6 +7,7 @@ from typing import Any
 from .formats import format_groups
 from .model import normalize_document
 from .preprocess import preprocess_document
+from .relations import propose_cross_page_table_relations
 
 
 DEFAULT_CONFIG = {
@@ -56,7 +57,13 @@ def prepare_document(
     if not isinstance(native, dict) or not isinstance(source_manifest, dict):
         raise ValueError("native_and_manifest_require_objects")
     blocks = normalize_document(ir)
-    cleaned = preprocess_document(blocks, ir, native, settings)
+    proposed_relations = propose_cross_page_table_relations(
+        blocks, ir.get("relations", []) or [], native=native,
+    )
+    relation_ir = {
+        **ir, "relations": list(ir.get("relations", []) or []) + deepcopy(proposed_relations),
+    }
+    cleaned = preprocess_document(blocks, relation_ir, native, settings)
     # 与学长实现一致：格式通道读取原始清单，PPT 备注可从显式排除区按规则恢复；
     # 普通文档后续只消费 cleaned["blocks"]，不会把页眉页脚带回去。
     formatted = format_groups(
@@ -71,6 +78,7 @@ def prepare_document(
         "blocks": cleaned["blocks"],
         "excluded": cleaned["excluded"],
         "merges": cleaned["merges"],
+        "proposed_relations": proposed_relations,
         "warnings": warnings,
         "format_result": formatted,
         "config": settings,

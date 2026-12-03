@@ -4,7 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import sys
 import threading
@@ -143,6 +143,27 @@ def _rebase_markdown(text: str, prefix: str) -> str:
     return re.sub(r"((?:src|href)=[\"\x27])([^\"\x27]+)", lambda match: match[1] + target(match[2]), text)
 
 
+def _rebase_page_assets(page: Page, result_dir: Path, results_root: Path) -> None:
+    """页内 assets/... 统一改写为相对 results/document.json 的只读溯源路径。"""
+    prefix = os.path.relpath(result_dir, results_root).replace(os.sep, "/")
+
+    def rebase(value):
+        if not isinstance(value, str) or not value or value.startswith(("/", "#")):
+            return value
+        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", value) or PureWindowsPath(value).is_absolute():
+            return value
+        return prefix + "/" + value.removeprefix("./")
+
+    for block in page.blocks:
+        metadata = block.metadata
+        if metadata.get("asset_path"):
+            metadata["asset_path"] = rebase(metadata["asset_path"])
+        if isinstance(metadata.get("asset_paths"), list):
+            metadata["asset_paths"] = [rebase(value) for value in metadata["asset_paths"]]
+        if block.block_type in {"figure", "image", "chart"} and isinstance(metadata.get("refs"), list):
+            metadata["refs"] = [rebase(value) for value in metadata["refs"]]
+
+
 def _blank_package_page(
     package: dict,
     *,
@@ -247,6 +268,7 @@ def run_document(
             if not prepare_only:
                 result_dir = package_root / "results" / "pages" / f"{local_page:04d}"
                 relative_result = os.path.relpath(result_dir, results_root).replace(os.sep, "/")
+                _rebase_page_assets(result.page, result_dir, results_root)
                 markdown_parts.append(
                     f"<!-- Document {package['document_id']}, page {local_page} -->\n\n"
                     + _rebase_markdown(result.markdown, relative_result)
@@ -292,6 +314,7 @@ def run_document(
             "pipeline": PIPELINE_VERSION,
             "prepared_manifest": "manifest.json",
             "prepare_only": prepare_only,
+            "asset_path_base": "document_json_parent",
             "config": config.to_dict(),
         },
     )

@@ -91,7 +91,9 @@ def fuse_rrf(
                 row["matched_tokens"] = list(hit.get("matched_tokens") or [])
             for key in (
                 "text", "body_text", "title_path", "clause_path", "source_refs",
-                "page_numbers", "security",
+                "page_numbers", "security", "record_type", "asset_unit_id",
+                "source_unit_id", "asset_refs", "content_kinds", "search_text",
+                "search_text_origin", "search_text_sources", "quality_status",
             ):
                 if key in hit:
                     row[key] = hit[key]
@@ -145,12 +147,15 @@ class LocalBm25Session:
         self.index_dir = Path(index_dir)
         self.local_manifest = load_manifest(self.index_dir)
         units = read_jsonl(self.index_dir / "units.jsonl")
-        self.units_by_id = {unit.get("unit_id"): unit for unit in units}
-        if len(self.units_by_id) != len(units) or None in self.units_by_id:
+        asset_search_path = self.index_dir / "asset-search.jsonl"
+        asset_search = read_jsonl(asset_search_path) if asset_search_path.is_file() else []
+        search_records = [*units, *asset_search]
+        self.units_by_id = {unit.get("unit_id"): unit for unit in search_records}
+        if len(self.units_by_id) != len(search_records) or None in self.units_by_id:
             raise ValueError("hybrid_local_unit_ids_must_be_unique")
         self.unit_count = len(units)
         self.bm25_index = load_bm25(self.index_dir / "bm25-index.json")
-        if self.bm25_index.get("document_count") != len(units):
+        if self.bm25_index.get("document_count") != len(search_records):
             raise ValueError("hybrid_bm25_unit_count_mismatch")
 
     def search(self, query: str, *, top_k: int = 10) -> list[dict[str, Any]]:
@@ -163,13 +168,22 @@ class LocalBm25Session:
             unit = self.units_by_id.get(hit["unit_id"])
             if unit is None:
                 raise ValueError("hybrid_bm25_hit_references_missing_unit")
+            is_asset = unit.get("schema_version") == "retrieval-asset-search.v1"
             result.append({
                 "mode": "bm25", **hit,
                 "document_id": unit["document_id"], "parent_id": unit["parent_id"],
+                "record_type": "asset" if is_asset else "text",
+                "asset_unit_id": unit.get("asset_unit_id") if is_asset else None,
+                "source_unit_id": unit.get("source_unit_id") if is_asset else unit["unit_id"],
                 "text": unit["embedding_text"], "body_text": unit["body_text"],
                 "title_path": unit["title_path"], "clause_path": unit["clause_path"],
                 "source_refs": unit["source_refs"], "page_numbers": unit["page_numbers"],
-                "security": unit["security"],
+                "security": unit["security"], "asset_refs": unit.get("asset_refs", []),
+                "content_kinds": unit.get("content_kinds", []),
+                "search_text": unit.get("search_text") if is_asset else None,
+                "search_text_origin": unit.get("search_text_origin") if is_asset else None,
+                "search_text_sources": unit.get("search_text_sources", []) if is_asset else [],
+                "quality_status": unit.get("quality_status", "unknown"),
             })
         return result
 

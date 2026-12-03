@@ -49,6 +49,21 @@ class FakePool:
                     metadata={"raw_label": "text"},
                 )],
             )
+            if getattr(self.owner, "with_assets", False):
+                asset_name = f"{page_id}_b0001.png"
+                asset_path = Path(job["output_dir"]) / "assets" / asset_name
+                asset_path.parent.mkdir(parents=True, exist_ok=True)
+                Image.fromarray(np.full((4, 4, 3), 127, dtype=np.uint8)).save(asset_path)
+                page.blocks.append(Block(
+                    block_id=f"{page_id}_b0001", page_id=page_id,
+                    block_type="figure", bbox=[0, 0, 4, 4], text="", reading_order=1,
+                    source=SourceRef(engine="fake_layout", raw_page=page_no),
+                    metadata={
+                        "raw_label": "image", "asset_path": f"assets/{asset_name}",
+                        "asset_paths": [f"./assets/{asset_name}"],
+                        "refs": [f"assets/{asset_name}"],
+                    },
+                ))
             result = PageParseResult(page=page, records=[], markdown=page.blocks[0].text, layout={"boxes": []})
             write_page_result(job["output_dir"], result)
             results.append(result)
@@ -123,6 +138,34 @@ class OrchestrationTests(unittest.TestCase):
             self.assertEqual(payload["pages"][0]["blocks"][0]["text"], "fake:0001.png")
             self.assertIn(Path(relative).name, payload["source_path"])
             self.assertFalse((output / "documents" / relative / "results/knowledge-units").exists())
+
+    def test_page_assets_are_rebased_for_document_ir_without_rewriting_page_result(self):
+        self._image(self.inputs / "one.png")
+        owner = type("PoolOwner", (), {
+            "created": 0, "closed": False, "page_calls": [], "with_assets": True,
+        })()
+        output = self.root / "asset-out"
+
+        run_path(self.inputs / "one.png", output, runtime_pool=FakePool(owner))
+
+        document_path = output / "results/document.json"
+        document = json.loads(document_path.read_text(encoding="utf-8"))
+        figure = document["pages"][0]["blocks"][1]["metadata"]
+        asset_name = f"{document['pages'][0]['page_id']}_b0001.png"
+        expected = f"pages/0001/assets/{asset_name}"
+        self.assertEqual(figure["asset_path"], expected)
+        self.assertEqual(figure["asset_paths"], [expected])
+        self.assertEqual(figure["refs"], [expected])
+        self.assertEqual(document["metadata"]["asset_path_base"], "document_json_parent")
+        self.assertTrue((document_path.parent / expected).is_file())
+
+        page_result = json.loads(
+            (output / "results/pages/0001/page_result.json").read_text(encoding="utf-8")
+        )
+        page_figure = page_result["page"]["blocks"][1]["metadata"]
+        self.assertEqual(page_figure["asset_path"], f"assets/{asset_name}")
+        self.assertEqual(page_figure["asset_paths"], [f"./assets/{asset_name}"])
+        self.assertEqual(page_figure["refs"], [f"assets/{asset_name}"])
 
     def test_nested_archive_has_flat_provenance_and_real_ir(self):
         inner = io.BytesIO()

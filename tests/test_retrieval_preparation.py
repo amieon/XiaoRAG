@@ -339,6 +339,8 @@ def test_pure_asset_document_exports_merges_and_publishes_without_text_vectors(t
     )
     original = tmp_path / "纯图片原件.txt"
     attach_original(source, original, "固定原件，图片仅保留资产引用")
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets/figure-1.png").write_bytes(b"real-image-bytes")
 
     spec = importlib.util.spec_from_file_location(
         "pure_asset_export", ROOT / "scripts" / "export_retrieval_units.py",

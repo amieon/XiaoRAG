@@ -105,6 +105,18 @@ def test_store_copies_existing_dense_without_model_or_dsn_leak(tmp_path):
     assert "embedding vector(2)" in connection.calls[2][0]
 
 
+def test_caption_proxy_index_is_rejected_before_database_write(tmp_path):
+    index = make_index(tmp_path)
+    manifest_path = index / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["searchable_asset_count"] = 1
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with patch("hybrid_retrieval.pgvector_store._connect", side_effect=AssertionError("不应连接数据库")):
+        with pytest.raises(ValueError, match="asset_caption_search_not_supported_use_local_dense"):
+            store_dense_index(index, dsn="postgresql://secret", schema="retrieval_exp01")
+
+
 def test_query_uses_cosine_distance_and_restores_unit_fields():
     manifest = {
         "storage_backend": "pgvector", "schema": "retrieval_exp01",

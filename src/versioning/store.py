@@ -18,6 +18,7 @@ from hybrid_retrieval.embedding import (
     VECTOR_STORE_VERSION, content_addressed_vector_ref, text_content_hash,
 )
 from hybrid_retrieval.index import read_jsonl
+from hybrid_retrieval.assets import copy_materialized_assets, verify_materialized_assets
 from document_identity import DOCUMENT_IDENTITY_SCHEME, document_key_for_source
 
 
@@ -81,6 +82,8 @@ def _read_export(export_dir: Path):
         raise ValueError("versioning_requires_retrieval-parent.v1")
     if any(asset.get("schema_version") != "retrieval-asset.v1" for asset in assets):
         raise ValueError("versioning_requires_retrieval-asset.v1")
+    # 资产记录和真实文件必须同属一个自包含导出；缺失、改字节或改声明均拒绝。
+    verify_materialized_assets(assets, export_dir)
     document_id = manifest.get("document_id")
     if any(unit.get("document_id") != document_id for unit in units) or any(
         parent.get("document_id") != document_id for parent in parents
@@ -356,6 +359,9 @@ def publish_version(export_dir: str | Path, store: str | Path) -> dict[str, Any]
             "chunking": export_manifest.get("chunking"),
             "unit_count": len(versioned_units), "parent_count": len(versioned_parents),
             "asset_unit_count": len(versioned_assets),
+            "asset_file_count": len({
+                ref["file"]["path"] for asset in assets for ref in asset.get("asset_refs", [])
+            }),
             "embedding_model": model_id, "embedding_dimension": dimension,
             "vector_store": VECTOR_STORE_VERSION, "vectors_precomputed": bool(units),
             "reused_from_previous_count": reused_previous,
@@ -369,6 +375,7 @@ def publish_version(export_dir: str | Path, store: str | Path) -> dict[str, Any]
             source_target = staging / export_manifest["source_snapshot"]["path"]
             source_target.parent.mkdir(parents=True)
             shutil.copyfile(fixed_original, source_target)
+            copy_materialized_assets(assets, export_dir, staging)
             _write_jsonl(staging / "retrieval-units.jsonl", versioned_units)
             _write_jsonl(staging / "retrieval-parents.jsonl", versioned_parents)
             _write_jsonl(staging / "retrieval-assets.jsonl", versioned_assets)

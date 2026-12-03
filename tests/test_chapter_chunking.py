@@ -254,6 +254,8 @@ def test_modal_structure_quality_and_explicit_caption_survive_the_whole_chain():
     image_asset = next(item for item in exported["asset_units"] if item["source_chunk_id"] == image["chunk_id"])
     assert image_asset["schema_version"] == "retrieval-asset.v1"
     assert image_asset["text_indexed"] is False
+    assert image_asset["search_text"] == "图1 系统结构"
+    assert image_asset["search_text_sources"][0]["caption_block_id"] == "caption"
     assert image_asset["quality_status"] == "review"
     assert image_asset["asset_refs"][0]["path"] == "assets/figure-1.png"
     formula_unit = next(

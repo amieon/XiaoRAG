@@ -200,6 +200,10 @@ def write_pure_asset_export(root: Path, name: str, document_id: str) -> Path:
         "asset_refs": [{"block_id": "image", "path": "assets/image.png"}],
         "provenance": {"producer": "chapter_tree"},
     }
+    (output / "assets").mkdir()
+    (output / "assets/image.png").write_bytes(b"pure-asset-image")
+    from hybrid_retrieval.assets import materialize_assets
+    asset = materialize_assets([asset], output, output)[0][0]
     (output / "retrieval-assets.jsonl").write_text(json.dumps(asset) + "\n", encoding="utf-8")
     (output / "manifest.json").write_text(json.dumps({
         "schema_version": "retrieval-preparation.v1", "document_id": document_id,

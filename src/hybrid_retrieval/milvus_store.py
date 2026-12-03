@@ -51,6 +51,8 @@ def _make_schema(client, dimension: int):
 def _read_dense(index_dir: str | Path):
     index_dir = Path(index_dir)
     manifest = load_manifest(index_dir)
+    if manifest.get("searchable_asset_count", 0):
+        raise ValueError("milvus_asset_caption_search_not_supported_use_local_dense")
     units = read_jsonl(index_dir / "units.jsonl")
     unit_ids = json.loads((index_dir / "embedding-unit-ids.json").read_text(encoding="utf-8-sig"))
     embeddings = np.load(index_dir / "embeddings.npy", allow_pickle=False)

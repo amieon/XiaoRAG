@@ -8,6 +8,7 @@ import shutil
 from typing import Any, Sequence
 
 from .adapter import PRODUCERS
+from .assets import copy_materialized_assets
 from .index import read_jsonl
 from document_identity import DOCUMENT_IDENTITY_SCHEME
 
@@ -48,6 +49,7 @@ def merge_retrieval_exports(
     units: list[dict[str, Any]] = []
     parents: list[dict[str, Any]] = []
     assets: list[dict[str, Any]] = []
+    asset_inputs: list[tuple[list[dict[str, Any]], Path]] = []
     input_summaries = []
     document_producers = set()
     vector_sources = {}
@@ -144,6 +146,7 @@ def merge_retrieval_exports(
         units.extend(current_units)
         parents.extend(current_parents)
         assets.extend(current_assets)
+        asset_inputs.append((current_assets, directory))
         input_summaries.append({
             "path": str(directory), "document_id": document_id, "producer": producer,
             "source_chunks_sha256": manifest.get("source_chunks_sha256"),
@@ -215,6 +218,11 @@ def merge_retrieval_exports(
         target = output / ref["path"]
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
+    asset_manifests = [
+        copy_materialized_assets(current_assets, directory, output)
+        for current_assets, directory in asset_inputs
+    ]
+    manifest["asset_file_count"] = sum(item["asset_file_count"] for item in asset_manifests)
     _write_jsonl(output / "retrieval-units.jsonl", units)
     _write_jsonl(output / "retrieval-parents.jsonl", parents)
     _write_jsonl(output / "retrieval-assets.jsonl", assets)
