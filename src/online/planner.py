@@ -1,0 +1,228 @@
+"""规划 LLM 与证据复核 LLM；两者都只能提出计划，由运行时决定是否执行。"""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass
+from typing import Any, Mapping, Sequence
+
+from .context_views import context_review_view
+from .model_client import ModelCallBudget, OpenAICompatibleChatClient, complete_json
+from .planning import TASK_TYPES, canonical_plan_json, validate_query_plan
+
+
+EVIDENCE_REVIEW_SCHEMA = "evidence-review.v1"
+REVIEW_STATUSES = {"ready", "need_more", "clarify", "impossible"}
+
+
+@dataclass(frozen=True)
+class PlanGuardrails:
+    max_groups: int = 8
+    max_top_k: int = 20
+    max_candidate_k: int = 200
+    max_context_budget_chars: int = 12000
+    max_refill_rounds: int = 2
+    allowed_document_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for name in (
+            "max_groups", "max_top_k", "max_candidate_k", "max_context_budget_chars",
+        ):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 1:
+                raise ValueError(f"plan_guardrail_{name}_must_be_positive_integer")
+        if type(self.max_refill_rounds) is not int or not 0 <= self.max_refill_rounds <= 2:
+            raise ValueError("plan_guardrail_max_refill_rounds_must_be_0_1_or_2")
+        if self.max_candidate_k < self.max_top_k:
+            raise ValueError("plan_guardrail_max_candidate_k_must_cover_max_top_k")
+        documents = self.allowed_document_ids
+        if (
+            not isinstance(documents, (list, tuple))
+            or any(not isinstance(item, str) or not item.strip() for item in documents)
+            or len(set(documents)) != len(documents)
+        ):
+            raise ValueError("plan_guardrail_allowed_document_ids_require_unique_string_list")
+        object.__setattr__(self, "allowed_document_ids", tuple(item.strip() for item in documents))
+
+    def constrain(self, value: Mapping[str, Any]) -> dict[str, Any]:
+        plan = validate_query_plan(value)
+        if len(plan["evidence_groups"]) > self.max_groups:
+            raise ValueError("query_plan_evidence_group_budget_exceeded")
+        if self.allowed_document_ids:
+            allowed = set(self.allowed_document_ids)
+            if plan["document_ids"] and not set(plan["document_ids"]).issubset(allowed):
+                raise ValueError("query_plan_document_scope_escapes_runtime_scope")
+            if not plan["document_ids"]:
+                plan["document_ids"] = list(self.allowed_document_ids)
+                # 规范化后的组级空范围表示继承计划范围，无需逐组复制。
+            plan = validate_query_plan(plan)
+        limits = plan["limits"]
+        if limits["top_k"] > self.max_top_k or limits["candidate_k"] > self.max_candidate_k:
+            raise ValueError("query_plan_retrieval_budget_exceeded_runtime_guardrail")
+        if limits["context_budget_chars"] > self.max_context_budget_chars:
+            raise ValueError("query_plan_context_budget_exceeded_runtime_guardrail")
+        if limits["max_refill_rounds"] > self.max_refill_rounds:
+            raise ValueError("query_plan_refill_budget_exceeded_runtime_guardrail")
+        return plan
+
+
+def retrieval_call_upper_bound(plan: Mapping[str, Any]) -> int:
+    """执行前计算最坏检索调用数，供跨重规划轮次的硬预算准入。"""
+    refill_rounds = plan["limits"]["max_refill_rounds"]
+    total = 0
+    for group in plan["evidence_groups"]:
+        total += 1  # 第 0 轮
+        if group["required"] and refill_rounds >= 1:
+            total += 1
+        if group["required"] and refill_rounds >= 2:
+            total += len(group["refill_queries"])
+    return total
+
+
+def plan_signature(plan: Mapping[str, Any]) -> str:
+    return canonical_plan_json(plan)
+
+
+def query_signature(plan: Mapping[str, Any]) -> set[tuple[str, tuple[str, ...]]]:
+    return {
+        (group["query"], tuple(group["document_ids"] or plan["document_ids"]))
+        for group in plan["evidence_groups"]
+    }
+
+
+PLANNER_SYSTEM_PROMPT = """你是文档证据规划器，不是回答器。
+根据最新用户问题和有限对话历史，把指代改写为独立问题，并输出 query-plan.v1 JSON。
+固定的是协议，不是任务内容：证据组数量和查询可按需组合。无法归类时 task_type 使用 generic，并显式给证据组。
+比较任务至少两个 required 对称组；多跳任务用 depends_on 表示新计划内部依赖。
+只描述需要从文档获取的证据，不描述计算、写作或其他工具步骤。
+历史摘要只用于理解对话，不是事实证据。不要输出 principals、凭证、索引路径或额外字段。
+所有证据组必须真实必要，不为了凑数拆分。只输出 JSON 对象。"""
+
+
+class QueryPlanner:
+    def __init__(
+        self, client: OpenAICompatibleChatClient, *, guardrails: PlanGuardrails,
+        max_tokens: int = 2400, response_format: bool = True,
+    ) -> None:
+        self.client = client
+        self.guardrails = guardrails
+        self.max_tokens = max_tokens
+        self.response_format = response_format
+
+    def plan(
+        self, question: str, history: Mapping[str, Any], *, budget: ModelCallBudget,
+    ) -> dict[str, Any]:
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("chat_question_requires_nonempty_string")
+        return complete_json(
+            self.client, system_prompt=PLANNER_SYSTEM_PROMPT,
+            payload={"latest_question": question.strip(), "history": deepcopy(history)},
+            validator=self.guardrails.constrain, budget=budget,
+            max_tokens=self.max_tokens, response_format=self.response_format,
+        )
+
+
+def _review_text(value: Any, name: str, *, allow_empty: bool = True) -> str:
+    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+        raise ValueError(f"evidence_review_{name}_requires_string")
+    return " ".join(value.split())
+
+
+def validate_evidence_review(value: Any) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError("evidence_review_requires_object")
+    allowed = {
+        "schema_version", "status", "reason", "clarification", "query", "task_type",
+        "document_ids", "new_evidence_groups", "limits",
+    }
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise ValueError(f"evidence_review_unknown_fields:{','.join(unknown)}")
+    if value.get("schema_version") != EVIDENCE_REVIEW_SCHEMA:
+        raise ValueError("unsupported_evidence_review_schema")
+    status = value.get("status")
+    if status not in REVIEW_STATUSES:
+        raise ValueError("unsupported_evidence_review_status")
+    task_type = value.get("task_type", "generic")
+    if task_type not in TASK_TYPES:
+        raise ValueError("unsupported_evidence_review_task_type")
+    groups = value.get("new_evidence_groups", [])
+    if not isinstance(groups, list):
+        raise ValueError("evidence_review_new_groups_require_list")
+    documents = value.get("document_ids", [])
+    if not isinstance(documents, list) or any(not isinstance(item, str) or not item.strip() for item in documents):
+        raise ValueError("evidence_review_document_ids_require_string_list")
+    if len(set(documents)) != len(documents):
+        raise ValueError("evidence_review_document_ids_must_be_unique")
+    limits = value.get("limits", {})
+    if not isinstance(limits, Mapping):
+        raise ValueError("evidence_review_limits_require_object")
+    result = {
+        "schema_version": EVIDENCE_REVIEW_SCHEMA,
+        "status": status,
+        "reason": _review_text(value.get("reason"), "reason", allow_empty=False),
+        "clarification": _review_text(value.get("clarification", ""), "clarification"),
+        "query": _review_text(value.get("query", ""), "query"),
+        "task_type": task_type,
+        "document_ids": list(documents),
+        "new_evidence_groups": deepcopy(groups),
+        "limits": deepcopy(dict(limits)),
+    }
+    if status == "need_more":
+        if not result["query"] or not groups:
+            raise ValueError("evidence_review_need_more_requires_query_and_new_groups")
+    else:
+        if groups:
+            raise ValueError("evidence_review_terminal_status_cannot_add_groups")
+    if status == "clarify" and not result["clarification"]:
+        raise ValueError("evidence_review_clarify_requires_clarification")
+    return result
+
+
+REVIEWER_SYSTEM_PROMPT = """你是证据复核器，不是最终回答器。
+阅读所有已保留证据、各轮覆盖和缺口，判断当前证据能否支持用户问题。
+只输出 evidence-review.v1：
+ready=可以回答；need_more=仍需新文档证据；clarify=必须先向用户澄清；impossible=在现有范围内无法继续。
+reason 必填。need_more 时必须给独立 query 和 new_evidence_groups，task_type 可用 generic。
+新组是新计划内部的证据需求，不得依赖旧计划 group_id；不得重复已有查询，不得根据检索分数判断正确性。
+ready 不需要 new_evidence_groups；clarify 必须给 clarification。
+不要输出自然语言答案、principals、凭证、索引路径或额外字段。只输出 JSON 对象。"""
+
+
+class EvidenceReviewer:
+    def __init__(
+        self, client: OpenAICompatibleChatClient, *, max_tokens: int = 2400,
+        response_format: bool = True,
+    ) -> None:
+        self.client = client
+        self.max_tokens = max_tokens
+        self.response_format = response_format
+
+    def review(
+        self, question: str, contexts: Sequence[Mapping[str, Any]],
+        evidence_view: Mapping[str, Any], previous_reviews: Sequence[Mapping[str, Any]],
+        *, budget: ModelCallBudget,
+    ) -> dict[str, Any]:
+        return complete_json(
+            self.client, system_prompt=REVIEWER_SYSTEM_PROMPT,
+            payload={
+                "question": question,
+                "contexts": context_review_view(contexts),
+                "evidence": deepcopy(evidence_view),
+                "previous_reviews": deepcopy(list(previous_reviews)),
+            },
+            validator=validate_evidence_review, budget=budget,
+            max_tokens=self.max_tokens, response_format=self.response_format,
+        )
+
+
+def plan_from_review(review: Mapping[str, Any], original_question: str) -> dict[str, Any]:
+    review = validate_evidence_review(review)
+    if review["status"] != "need_more":
+        raise ValueError("evidence_review_is_not_replan_request")
+    return validate_query_plan({
+        "schema_version": "query-plan.v1",
+        "query": review["query"] or original_question,
+        "task_type": review["task_type"],
+        "document_ids": review["document_ids"],
+        "evidence_groups": review["new_evidence_groups"],
+        "limits": review["limits"],
+    })
