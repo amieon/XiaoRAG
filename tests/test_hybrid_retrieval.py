@@ -148,3 +148,33 @@ def test_query_bm25_cli_does_not_load_embedding_dependency(tmp_path):
     assert result["mode"] == "bm25"
     assert result["hits"][0]["unit_id"] == units()[0]["unit_id"]
     assert result["hits"][0]["text"] == units()[0]["embedding_text"]
+
+
+def test_bm25_authorized_subcorpus_recomputes_statistics_and_preserves_legacy_search():
+    records = [
+        {"unit_id": "a", "embedding_text": "增量 更新 增量"},
+        {"unit_id": "b", "embedding_text": "版本 管理"},
+        {"unit_id": "c", "embedding_text": "增量 同步"},
+    ]
+    index = build_bm25(records)
+    all_ids = [record["unit_id"] for record in records]
+    assert search_bm25(index, "增量", allowed_unit_ids=all_ids) == search_bm25(index, "增量")
+    assert search_bm25(index, "增量", allowed_unit_ids=[]) == []
+
+    allowed = ["c", "a"]
+    scoped = search_bm25(index, "增量", top_k=2, allowed_unit_ids=allowed)
+    subindex = build_bm25([record for record in records if record["unit_id"] in allowed])
+    assert scoped == search_bm25(subindex, "增量", top_k=2)
+    assert {hit["unit_id"] for hit in scoped} == {"a", "c"}
+
+
+def test_dense_authorized_rows_are_filtered_before_top_k():
+    embeddings = np.asarray([[1.0, 0.0], [0.9, 0.1], [0.0, 1.0]], dtype=np.float32)
+    ids = ["secret", "allowed", "other"]
+    query = np.asarray([1.0, 0.0], dtype=np.float32)
+    scoped = search_dense(embeddings, ids, query, top_k=1, allowed_unit_ids={"allowed"})
+    assert [hit["unit_id"] for hit in scoped] == ["allowed"]
+    assert search_dense(embeddings, ids, query, allowed_unit_ids=set()) == []
+    assert search_dense(embeddings, ids, query, allowed_unit_ids=ids) == search_dense(
+        embeddings, ids, query,
+    )

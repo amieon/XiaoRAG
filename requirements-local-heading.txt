@@ -1,4 +1,5 @@
-# 本地 HF 标题／层级模型；PyTorch CUDA 版本应与现有 OCR 环境一致。
+# 本地 HF 标题／层级模型；安装到普通 .venv，不与 Paddle OCR 共用进程或环境。
+# 需要 GPU 时按 PyTorch 官方匹配命令安装 CUDA 版；OCR 环境仍使用 CPU 版 Torch。
 torch
 transformers>=4.51
 accelerate

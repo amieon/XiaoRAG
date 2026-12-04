@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Collection, Sequence
 
 from .bm25 import load_bm25, search_bm25
 from .embedding import SentenceTransformerEmbedder
@@ -134,9 +134,13 @@ class PgvectorDenseSession:
             self.model_id, device=device, batch_size=batch_size,
         )
 
-    def search(self, query: str, *, top_k: int = 10) -> list[dict[str, Any]]:
+    def search(
+        self, query: str, *, top_k: int = 10,
+        allowed_unit_ids: Collection[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        options = {} if allowed_unit_ids is None else {"allowed_unit_ids": allowed_unit_ids}
         return query_dense_pgvector(
-            self._dsn, self.schema, query, embedder=self.embedder, top_k=top_k,
+            self._dsn, self.schema, query, embedder=self.embedder, top_k=top_k, **options,
         )
 
 
@@ -158,11 +162,17 @@ class LocalBm25Session:
         if self.bm25_index.get("document_count") != len(search_records):
             raise ValueError("hybrid_bm25_unit_count_mismatch")
 
-    def search(self, query: str, *, top_k: int = 10) -> list[dict[str, Any]]:
+    def search(
+        self, query: str, *, top_k: int = 10,
+        allowed_unit_ids: Collection[str] | None = None,
+    ) -> list[dict[str, Any]]:
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query_must_be_nonempty")
         _positive_int(top_k, "top_k")
-        sparse_hits = search_bm25(self.bm25_index, query.strip(), top_k=top_k)
+        sparse_hits = search_bm25(
+            self.bm25_index, query.strip(), top_k=top_k,
+            allowed_unit_ids=allowed_unit_ids,
+        )
         result = []
         for hit in sparse_hits:
             unit = self.units_by_id.get(hit["unit_id"])
@@ -215,16 +225,20 @@ class PgvectorHybridSession(LocalBm25Session):
         self, query: str, *, top_k: int = 10,
         candidate_k: int = DEFAULT_CANDIDATE_K, rrf_k: int = DEFAULT_RRF_K,
         dense_weight: float = 1.0, bm25_weight: float = 1.0,
+        allowed_unit_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query_must_be_nonempty")
         _positive_int(candidate_k, "candidate_k")
+        dense_options = {} if allowed_unit_ids is None else {"allowed_unit_ids": allowed_unit_ids}
         dense_hits = query_dense_pgvector(
             # query_dense_pgvector 会再次校验数据库模型与当前 embedder 一致。
             self._dsn, self.schema, query.strip(),
-            embedder=self.embedder, top_k=candidate_k,
+            embedder=self.embedder, top_k=candidate_k, **dense_options,
         )
-        bm25_hits = super().search(query.strip(), top_k=candidate_k)
+        bm25_hits = super().search(
+            query.strip(), top_k=candidate_k, allowed_unit_ids=allowed_unit_ids,
+        )
         return fuse_rrf(
             dense_hits, bm25_hits, top_k=top_k, candidate_k=candidate_k,
             rrf_k=rrf_k, dense_weight=dense_weight, bm25_weight=bm25_weight,

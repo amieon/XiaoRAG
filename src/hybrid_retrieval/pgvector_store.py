@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Collection
 
 import numpy as np
 
@@ -127,13 +127,17 @@ def load_stored_manifest(connection, schema: str) -> dict[str, Any]:
 
 def query_dense_pgvector(
     dsn: str, schema: str, query: str, *, embedder, top_k: int = 10,
+    allowed_unit_ids: Collection[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """精确余弦 Top-K；当前不过滤 security，也不融合 BM25。"""
+    """精确余弦 Top-K；提供授权 ID 集合时在数据库排序前过滤。"""
     schema = validate_schema_name(schema)
     if type(top_k) is not int or top_k < 1:
         raise ValueError("top_k_must_be_positive")
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query_must_be_nonempty")
+    allowed = None if allowed_unit_ids is None else sorted(set(allowed_unit_ids))
+    if allowed is not None and not allowed:
+        return []
     with _connect(dsn) as connection:
         manifest = load_stored_manifest(connection, schema)
         model_id = getattr(embedder, "model_id", None)
@@ -143,14 +147,21 @@ def query_dense_pgvector(
         if query_vector.shape != (1, int(manifest["embedding_dimension"])):
             raise ValueError("pgvector_query_embedding_dimension_mismatch")
         with connection.cursor() as cursor:
+            # allowed 为 None 时保留旧全库查询；否则 ANY 参数在 Top-K 前限定候选。
+            where = "WHERE unit_id = ANY(%s)" if allowed is not None else ""
+            parameters: list[Any] = [_vector_literal(query_vector[0])]
+            if allowed is not None:
+                parameters.append(allowed)
+            parameters.extend([_vector_literal(query_vector[0]), top_k])
             cursor.execute(f'''
                 SELECT unit_id, document_id, parent_id, embedding_text, body_text,
                        title_path, clause_path, source_refs, page_numbers, security,
                        embedding <=> %s::vector AS cosine_distance
                 FROM "{schema}".units
+                {where}
                 ORDER BY embedding <=> %s::vector ASC, unit_id ASC
                 LIMIT %s
-            ''', (_vector_literal(query_vector[0]), _vector_literal(query_vector[0]), top_k))
+            ''', parameters)
             rows = cursor.fetchall()
     return [{
         "mode": "dense_pgvector", "unit_id": row[0], "document_id": row[1], "parent_id": row[2],

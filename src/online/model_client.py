@@ -1,0 +1,218 @@
+"""在线对话使用的最小 OpenAI 兼容客户端与实时模型预算。
+
+只依赖标准库；模型始终是受限调用方，凭证只按环境变量名称读取。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+from typing import Any, Callable, Mapping
+from urllib import error, request
+
+
+class ModelBudgetExceeded(RuntimeError):
+    """本轮模型调用或 token 预算耗尽；不是证据不足，也不是模型回答。"""
+
+
+class ModelCallBudget:
+    """在每次网络调用前实时准入，不能把超额调用留到事后结算。"""
+
+    def __init__(self, *, max_calls: int = 12, max_tokens: int = 30000) -> None:
+        if type(max_calls) is not int or max_calls < 1:
+            raise ValueError("model_max_calls_must_be_positive_integer")
+        if type(max_tokens) is not int or max_tokens < 1:
+            raise ValueError("model_max_tokens_must_be_positive_integer")
+        self.max_calls = max_calls
+        self.max_tokens = max_tokens
+        self.calls = 0
+        self.tokens = 0
+
+    @staticmethod
+    def estimate_messages(messages: list[dict[str, Any]]) -> int:
+        # 只用于预算准入，不冒充 tokenizer 的精确 token 数。
+        return max(1, sum(len(str(message.get("content") or "")) for message in messages) // 3)
+
+    def begin(self, messages: list[dict[str, Any]], max_output_tokens: int) -> int:
+        if self.calls >= self.max_calls:
+            raise ModelBudgetExceeded("model_call_budget_exceeded")
+        prompt_estimate = self.estimate_messages(messages)
+        if self.tokens + prompt_estimate + max_output_tokens > self.max_tokens:
+            raise ModelBudgetExceeded("model_token_budget_exceeded_before_call")
+        self.calls += 1
+        return prompt_estimate
+
+    def finish(self, prompt_estimate: int, content: str, usage: Any) -> None:
+        reported = usage.get("total_tokens") if isinstance(usage, Mapping) else None
+        if type(reported) is int and reported >= 0:
+            charged = reported
+        else:
+            charged = prompt_estimate + max(1, len(content) // 3)
+        self.tokens += charged
+        # 调用前按 prompt 估算＋最大输出准入；若实际上报仍超额，丢弃该次内容并停止后续调用。
+        if self.tokens > self.max_tokens:
+            raise ModelBudgetExceeded("model_token_budget_exceeded_after_call")
+
+    def abort(self, prompt_estimate: int) -> None:
+        # 失败调用也消耗了网络请求和可能的 prompt；保留保守审计量。
+        self.tokens += prompt_estimate
+
+    def snapshot(self) -> dict[str, int]:
+        return {
+            "used_calls": self.calls, "max_calls": self.max_calls,
+            "used_tokens": self.tokens, "max_tokens": self.max_tokens,
+        }
+
+
+def _endpoint(base_url: str) -> str:
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("chat_model_base_url_requires_nonempty_string")
+    value = base_url.strip().rstrip("/")
+    return value if value.endswith("/chat/completions") else value + "/chat/completions"
+
+
+def parse_json_content(content: str) -> Any:
+    """接受纯 JSON 或完整 JSON 代码围栏，不截取混杂解释中的疑似对象。"""
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("chat_model_content_requires_nonempty_string")
+    stripped = content.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if (
+            len(lines) < 2
+            or lines[0].strip().casefold() not in {"```", "```json"}
+            or lines[-1].strip() != "```"
+        ):
+            raise ValueError("chat_model_json_code_fence_must_be_complete")
+        stripped = "\n".join(lines[1:-1]).strip()
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"chat_model_did_not_return_valid_json:{exc.msg}") from exc
+
+
+def _message_content(payload: dict[str, Any]) -> tuple[str, Any]:
+    try:
+        choice = payload["choices"][0]
+        content = choice["message"]["content"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("chat_model_response_requires_choices_0_message_content") from exc
+    if isinstance(content, list):
+        content = "".join(
+            str(item.get("text") or "") for item in content
+            if isinstance(item, dict) and item.get("type") in {None, "text", "output_text"}
+        )
+    if not isinstance(content, str) or not content.strip():
+        reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+        raise ValueError(f"chat_model_response_content_empty:finish_reason={reason!r}")
+    return content.strip(), payload.get("usage")
+
+
+class OpenAICompatibleChatClient:
+    """同步 chat/completions 客户端；传输不做隐式重试，修正次数由上层契约控制。"""
+
+    def __init__(
+        self, *, base_url: str, model: str, api_key_env: str = "XIAORAG_LLM_API_KEY",
+        timeout: float = 120.0, require_api_key: bool = True,
+        disable_thinking: bool = False,
+        transport: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> None:
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("chat_model_requires_nonempty_model")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env):
+            raise ValueError("chat_model_api_key_env_requires_environment_variable_name")
+        if timeout <= 0:
+            raise ValueError("chat_model_timeout_must_be_positive")
+        self.url = _endpoint(base_url)
+        self.model = model.strip()
+        self.api_key_env = api_key_env
+        self.timeout = float(timeout)
+        self.require_api_key = bool(require_api_key)
+        self.disable_thinking = bool(disable_thinking)
+        self.transport = transport
+
+    def complete(
+        self, messages: list[dict[str, Any]], *, budget: ModelCallBudget,
+        max_tokens: int, response_format: bool = True,
+    ) -> str:
+        if type(max_tokens) is not int or max_tokens < 128:
+            raise ValueError("chat_model_max_tokens_must_be_integer_at_least_128")
+        payload: dict[str, Any] = {
+            "model": self.model, "temperature": 0, "max_tokens": max_tokens,
+            "messages": messages,
+        }
+        if response_format:
+            payload["response_format"] = {"type": "json_object"}
+        if self.disable_thinking:
+            payload["enable_thinking"] = False
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        prompt_estimate = budget.begin(messages, max_tokens)
+        try:
+            response = self._post(payload)
+            content, usage = _message_content(response)
+        except Exception:
+            budget.abort(prompt_estimate)
+            raise
+        budget.finish(prompt_estimate, content, usage)
+        return content
+
+    def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.transport is not None:
+            result = self.transport(payload)
+            if not isinstance(result, dict):
+                raise ValueError("chat_model_transport_response_requires_object")
+            return result
+        api_key = os.environ.get(self.api_key_env, "")
+        if self.require_api_key and not api_key:
+            raise RuntimeError(f"required_api_key_environment_variable_missing:{self.api_key_env}")
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = request.Request(
+            self.url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers, method="POST",
+        )
+        try:
+            with request.urlopen(req, timeout=self.timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except error.HTTPError as exc:
+            # 不回显请求头或环境变量；服务端响应只保留有限诊断文本。
+            detail = exc.read().decode("utf-8", errors="replace")[:1000]
+            raise RuntimeError(f"chat_model_http_{exc.code}:{detail}") from exc
+        except (error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"chat_model_request_failed:{exc}") from exc
+        if not isinstance(result, dict):
+            raise ValueError("chat_model_response_requires_json_object")
+        return result
+
+
+def complete_json(
+    client: OpenAICompatibleChatClient, *, system_prompt: str, payload: Mapping[str, Any],
+    validator: Callable[[Any], dict[str, Any]], budget: ModelCallBudget,
+    max_tokens: int, response_format: bool = True, max_corrections: int = 1,
+) -> dict[str, Any]:
+    """严格 JSON 调用；校验失败只做有限纠错，不静默修补模型语义。"""
+    if type(max_corrections) is not int or not 0 <= max_corrections <= 1:
+        raise ValueError("chat_model_max_corrections_must_be_0_or_1")
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False, allow_nan=False)},
+    ]
+    content = ""
+    for attempt in range(max_corrections + 1):
+        content = client.complete(
+            messages, budget=budget, max_tokens=max_tokens, response_format=response_format,
+        )
+        try:
+            return validator(parse_json_content(content))
+        except ValueError as exc:
+            if attempt == max_corrections:
+                raise ValueError(f"chat_model_contract_validation_failed:{exc}") from exc
+            messages = messages + [
+                {"role": "assistant", "content": content},
+                {"role": "user", "content": json.dumps({
+                    "validation_error": str(exc),
+                    "instruction": "仅修正输出使其符合既定 JSON 契约，不改变任务，不添加字段。",
+                }, ensure_ascii=False)},
+            ]
+    raise AssertionError("unreachable")

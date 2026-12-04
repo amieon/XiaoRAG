@@ -193,3 +193,29 @@ def test_interactive_top10_loads_model_once_and_never_prints_dsn(capsys):
     assert "Top-10" in output and "[1] score=0.980000" in output
     assert "增量更新" in output and "已退出" in output
     assert "secret-dsn" not in output
+
+
+def test_query_filters_authorized_ids_before_database_top_k():
+    manifest = {
+        "storage_backend": "pgvector", "schema": "retrieval_exp01",
+        "embedding_model": TinyEmbedder.model_id, "embedding_dimension": 2,
+    }
+    connection = FakeConnection(manifest)
+    with patch("hybrid_retrieval.pgvector_store._connect", return_value=connection):
+        assert query_dense_pgvector(
+            "dsn", "retrieval_exp01", "增量", embedder=TinyEmbedder(), top_k=3,
+            allowed_unit_ids={"unit-b", "unit-a"},
+        ) == []
+    query_sql = [call for call in connection.calls if call[0].lstrip().startswith("SELECT unit_id")][0]
+    assert "WHERE unit_id = ANY(%s)" in query_sql[0]
+    assert query_sql[0].index("WHERE unit_id") < query_sql[0].index("ORDER BY")
+    assert query_sql[1][1] == ["unit-a", "unit-b"]
+    assert query_sql[1][2] == query_sql[1][0]
+    assert query_sql[1][-1] == 3
+
+
+def test_empty_authorized_ids_return_before_opening_database():
+    with patch("hybrid_retrieval.pgvector_store._connect", side_effect=AssertionError("不应连接数据库")):
+        assert query_dense_pgvector(
+            "dsn", "retrieval_exp01", "增量", embedder=TinyEmbedder(), allowed_unit_ids=set(),
+        ) == []

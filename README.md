@@ -52,6 +52,17 @@ src/hybrid_retrieval/
   merge.py                # 多文档／双 producer 导出合并与全局父子关系校验
   pgvector_store.py       # 可选 pgvector dense 导入与精确余弦 Top-K
   milvus_store.py         # 可选 Milvus FLAT+COSINE collection 与 dense 查询
+src/online/
+  planning.py             # query-plan.v1、必要证据组、依赖与两轮补检上限
+  service.py              # 检索前门禁、覆盖／缺口、预算分配与 task-context.v1
+  snapshot.py             # 本地索引及真实资产启动复核、不可变 index_id
+  agent_tool.py           # ecall 风格只读工具 ABI；身份和预算由运行时绑定
+  model_client.py         # 标准库 OpenAI 兼容客户端、严格 JSON 与实时模型预算
+  planner.py              # 规划 LLM、evidence-review.v1 与运行时计划门禁
+  context_views.py        # 多轮证据轮转视图；不向回答器复制权限和检索日志
+  answering.py            # chat-answer.v1 与正文／数组双重 evidence_id 引用校验
+  conversation.py         # 有界最近轮次、滚动摘要和追加式 JSONL 会话
+  chat.py                 # 外层有限重规划、无进展停止和单轮对话编排
 src/versioning/
   store.py                # 路径定文档、线性完整快照、内容寻址向量与增量复用
   diff.py                 # 最近两个 revision 的只读正文、父块与向量引用差异
@@ -94,6 +105,8 @@ scripts/
   query_dense_pgvector.py      # 独立查询 pgvector dense Top-K
   query_pgvector_top10.py      # 交互式输入字符串，复用本地模型查询 pgvector Top-10
   query_pgvector_hybrid.py     # 一个交互入口：dense／BM25／RRF／RRF＋重排
+  query_task_context.py        # 证据组覆盖、有限补检与 TaskContext 直接 Python 入口
+  chat_document.py             # 规划／复核／回答 LLM、多轮 loop、会话恢复与 trace
   store_dense_vector.py        # --backend pgvector|milvus 统一向量入库
   query_dense_vector.py        # --backend pgvector|milvus 统一 dense 查询
   publish_document_version.py  # 发布单文档线性版本并复用不变 child 的向量
@@ -121,11 +134,33 @@ DocumentIR＋该文档预测＋切块／层级配置＋源资产当前字节哈�
 
 ## 安装与无模型预处理
 
-Windows 可使用项目虚拟环境：
+推荐在项目所在磁盘重建两个独立虚拟环境，不复制旧 venv：普通 `.venv` 负责标题、嵌入、检索、抽取和版本；`.venv-ocr` 只负责 Paddle 解析。二者由 `run_document_build.py --ocr-python` 连接，子进程顺序执行，不在同一进程混装 CUDA Torch 与 Paddle。
+
+Windows 普通环境：
 
 ```bat
 py -m venv .venv
+.venv\Scripts\python.exe -m pip install --upgrade pip
 .venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip install -r requirements-local-heading.txt
+.venv\Scripts\python.exe -m pip install -r requirements-retrieval.txt
+```
+
+本地标题模型需要 GPU 时，应按 PyTorch 官方匹配命令为 `.venv` 安装 CUDA 版 Torch，并用 `python -c "import torch; print(torch.cuda.is_available())"` 检查；AWQ 模型另按模型卡安装兼容的 AutoAWQ。若 C 盘空间紧张，安装前把 `PIP_CACHE_DIR` 指到 D 盘，模型继续放在项目 `models/` 下。
+
+Windows OCR 环境（项目已冒烟的 CUDA 12.9 组合）：
+
+```bat
+py -m venv .venv-ocr
+.venv-ocr\Scripts\python.exe -m pip install --upgrade pip
+.venv-ocr\Scripts\python.exe -m pip install paddlepaddle-gpu==3.3.0 -i https://www.paddlepaddle.org.cn/packages/stable/cu129/
+.venv-ocr\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+.venv-ocr\Scripts\python.exe -m pip install -r requirements-paddleocr.txt
+```
+
+Linux 使用 `.venv/bin/python` 和 `.venv-ocr/bin/python`；后续 `scripts/*.py` 及参数不变。无模型预处理使用普通环境即可：
+
+```bat
 .venv\Scripts\python.exe scripts\run_parser.py --input "待处理目录" --output "var\prepared" --prepare-only --cpu-workers 4
 ```
 
@@ -139,13 +174,13 @@ Office 转 PDF 后，PDFium 负责页图，MuPDF 只负责文字框；后者在�
 
 ## 完整识别并生成 DocumentIR
 
-先安装与本机 CUDA 匹配的 PaddlePaddle，再安装固定版本适配器依赖。Windows/CUDA 12.9 的已验证示例为：
+在独立 `.venv-ocr` 中安装与本机 CUDA 匹配的 PaddlePaddle，再安装固定版本适配器依赖；不要装回普通 `.venv`。Windows/CUDA 12.9 的已验证示例为：
 
 ```bat
-.venv\Scripts\python.exe -m pip install paddlepaddle-gpu==3.3.0 -i https://www.paddlepaddle.org.cn/packages/stable/cu129/
-.venv\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-.venv\Scripts\python.exe -m pip install -r requirements-paddleocr.txt
-.venv\Scripts\python.exe scripts\run_parser.py --input "待处理目录" --output "var\parsed" --config config\parser.json
+.venv-ocr\Scripts\python.exe -m pip install paddlepaddle-gpu==3.3.0 -i https://www.paddlepaddle.org.cn/packages/stable/cu129/
+.venv-ocr\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+.venv-ocr\Scripts\python.exe -m pip install -r requirements-paddleocr.txt
+.venv-ocr\Scripts\python.exe scripts\run_parser.py --input "待处理目录" --output "var\parsed" --config config\parser.json
 ```
 
 布局模型与 VLM 默认使用 `paddle_dynamic`，轻量 OCR 使用 `paddle_static`。Torch 仅供图像预处理，不要为了 Transformers 推理改装 CUDA 版 Torch；混合加载 Paddle 与 CUDA Torch 曾在 Windows 上引发 cuDNN DLL 冲突。原生 Paddle/SentencePiece 加载器对中文绝对路径存在兼容性问题，默认模型路径使用项目根目录下的 ASCII 相对路径，因此完整识别命令应从项目根目录执行。**项目根目录本身也应只含 ASCII 字符**：即使配置写 `models\\...`，底层仍可能通过中文当前目录生成绝对路径。项目已在中文目录时，可用 `mklink /J C:\\doc-platform "原项目路径"` 建立目录联接，再从 `C:\\doc-platform` 启动，无需复制模型或修改原文件。
@@ -580,6 +615,125 @@ dense／BM25 各 Top-50
 
 输出中的 `rerank_score` 是 `CrossEncoder.predict()` 返回的模型分数，`rrf_rank` 保留重排前名次。单标签模型默认可能经 Sigmoid 映射到 0～1，具体取决于模型与库配置；无论分数形式如何，都不能未经验证就把它解释为“相关概率”或直接作为无答案门禁。在线延迟主要随候选数、`max_length`、批大小、模型规模和精度变化；当前实现尚未完成真实重排模型的质量、P50／P95 延迟和显存实测。
 
+### 必要证据组与 TaskContext
+
+`query_pgvector_hybrid.py` 继续负责单问题 dense＋本地 BM25、RRF 和可选重排；新的 `src/online/` 在其外增加证据层，不另写一套融合或重排算法。用户任务先规范化为 `query-plan.v1`，执行后输出紧凑、可追溯的 `task-context.v1`：
+
+```text
+用户任务 → QueryPlan／必要证据组
+→ 文档范围＋质量＋调用方权限的检索前候选约束
+→ 现有 pgvector dense＋本地 BM25 → RRF → 可选重排
+→ 来源与本地目录一致性门禁 → 覆盖／缺口判断 → 最多两轮补检
+→ 组间轮转分配 Context 预算 → TaskContext
+```
+
+单个语义问题可直接运行；`--principal` 是可信运行时传入的调用方身份，可重复。省略所有身份时默认拒绝，返回 `forbidden`，不会先做全库检索再隐藏结果：
+
+```bat
+.venv\Scripts\python.exe scripts\query_task_context.py --index "var\retrieval-index-exp01" --schema retrieval_exp01 --query "增量更新如何生效" --principal group:engineering --output "var\task-context-exp01.json"
+```
+
+默认只接受 `quality_status=pass` 的证据。真实索引若显式需要待复核或未知质量内容，必须逐项 opt-in，例如 `--accept-quality pass --accept-quality review --accept-quality unknown`；`fail` 永远不可加入。权限在排序前执行：pgvector 在 SQL Top-K 前用授权 unit ID 集合过滤，BM25 在授权子语料内重新计算 IDF、平均文档长度和 Top-K，本地 dense 也只在授权向量行中排序。后端若仍返回授权范围外 ID，服务直接失败关闭。命中正文、来源、质量等事实以同一本地索引目录为准；数据库与目录的同 ID 内容不一致时同样失败，不用一侧字段覆盖另一侧。
+
+比较、精确字段、表格和多跳任务必须显式提供证据组。例如将下面内容保存为 `var\compare-plan.json`：
+
+```json
+{
+  "schema_version": "query-plan.v1",
+  "query": "比较 A 系统与 B 系统的更新机制",
+  "task_type": "comparison",
+  "document_ids": [],
+  "evidence_groups": [
+    {"group_id": "a", "query": "A 系统的更新机制", "required": true},
+    {"group_id": "b", "query": "B 系统的更新机制", "required": true}
+  ],
+  "limits": {
+    "top_k": 10,
+    "candidate_k": 50,
+    "rrf_k": 60,
+    "dense_weight": 1.0,
+    "bm25_weight": 1.0,
+    "max_refill_rounds": 2,
+    "context_budget_chars": 12000
+  }
+}
+```
+
+```bat
+.venv\Scripts\python.exe scripts\query_task_context.py --index "var\retrieval-index-exp01" --schema retrieval_exp01 --plan "var\compare-plan.json" --principal group:engineering --output "var\compare-context.json" --fail-on-insufficient
+```
+
+计划支持 `generic`、`simple_fact`、`semantic`、`exact_field`、`table`、`comparison` 和 `multi_hop`。固定的是 JSON 协议和运行时门禁，不是世界问题的固定分类；无法可靠归类但证据需求明确的任务使用 `generic`，并显式给出证据组。比较任务至少要有两个 required 对称组；多跳组通过 `depends_on` 声明前置证据组，未知依赖、自依赖和环均拒绝，前置组未覆盖时不跨跳查询。每组可设置 `document_ids`、`min_evidence_count`、`min_document_count` 和最多四条 `refill_queries`。组级文档范围不得逃出计划级范围。
+
+第 0 轮执行各组原查询；第 1 轮对未覆盖 required 组扩大同一查询的候选数；第 2 轮只执行计划显式给出的 `refill_queries`。最多两轮，已覆盖组停止补检，optional 组不触发补检。覆盖只统计通过门禁的证据数量和独立文档数量，不把 dense、BM25、RRF 或重排分数当成答案正确概率。
+
+TaskContext 的 `status` 为 `sufficient`、`partial`、`insufficient` 或 `forbidden`。检索覆盖与最终上下文覆盖分别记录：若必要证据因 `context_budget_chars` 被裁掉，会产生 `context_budget` 缺口，状态不会仍是 `sufficient`；`--fail-on-insufficient` 会先完整保存或打印结果，再以退出码 3 结束。每条保留证据带稳定 `evidence_id`、不可变 `index_id` 所在的上下文身份、unit／document／parent、原文、来源块、页码、质量状态和检索轨迹，不返回完整 security 策略。启动时还会复核清单、核心索引字节和真实资产，任何受管资产缺失或哈希不一致均失败关闭。
+
+当前不会根据普通非结构化命中猜测语义冲突，`conflicts` 保持空列表并明确标记 `conflict_detection=not_inferred_from_unstructured_retrieval_hits`。证据充足也只表示满足本计划的覆盖约束，不等于事实已经由模型证明正确。资产图题门禁已进入证据服务契约；但本命令复用 pgvector hybrid，因此仍遵守“pgvector 不接受图题代理索引”的现有限制，并未偷偷增加图片向量能力。
+
+### 自适应证据复核与多轮对话
+
+`chat_document.py` 在 TaskContext 之上接入规划、证据复核和回答三个受限模型职责，并提供直接 Python 多轮入口。它不是让模型自由调用工具的通用 Agent，而是固定三层循环：
+
+```text
+对话 loop：接收多轮用户输入，读取有限历史，保存紧凑轮次
+  └─ 外层证据 loop：初次规划 → 检索 → 复核 → 最多两次重规划
+       └─ 内层补检 loop：原查询 → 扩大 candidate_k → 显式 refill_queries，最多两轮
+  └─ 回答：只读取本轮各次 TaskContext 的保留证据，校验引用后输出
+```
+
+实际检索次数由覆盖情况动态决定，硬预算由运行时固定。每次执行新计划前，`retrieval_call_upper_bound()` 计算该计划最坏检索调用数，与本轮已经发生的 `session.search()` 次数合并预检；不会等跨轮超支后才补记预算。每个用户问题还有独立的模型调用、估算／上报 token、证据组、Top-K、candidate_k、Context 字符和回答证据字符上限。模型纠错和滚动摘要也消耗同一个模型预算。
+
+复核模型只输出 `evidence-review.v1`，不能自行执行搜索：
+
+- `ready`：证据可回答；若运行时没有任何保留证据，会拒绝该判断，不允许凭空回答。
+- `need_more`：必须给出独立 `query` 和 `new_evidence_groups`，运行时校验后才生成下一份 QueryPlan；新组只能依赖新计划内部组，不能引用旧计划 ID。
+- `clarify`：返回必须澄清的问题，不生成确定性答案。
+- `impossible`：停止继续检索；已有证据时只能按 partial 模式说明缺口，无证据时返回 insufficient。
+
+完整计划重复、所有查询及文档范围都已出现，或者复核要求 `need_more` 但本轮没有新增 evidence_id，都会停止，避免同义改写振荡。最多两次外层重规划与每组最多两轮内层补检是不同预算。搜索次数不可预知不等于可以无限搜索；预算内仍解决不了时必须保留缺口。
+
+启动交互对话：
+
+```powershell
+$env:PGVECTOR_DSN = '你的 PostgreSQL DSN'
+$env:XIAORAG_LLM_API_KEY = '你的模型密钥'
+.venv\Scripts\python.exe scripts\chat_document.py --index "var\retrieval-index-exp01" --schema retrieval_exp01 --base-url "http://127.0.0.1:8000/v1" --model "你的模型名" --principal group:engineering --session-dir "var\chat-sessions" --trace
+```
+
+Linux 改用 `.venv/bin/python`，其他参数相同。`--base-url` 和 `--model` 也可分别由 `XIAORAG_LLM_BASE_URL`、`XIAORAG_LLM_MODEL` 提供；API key 和 DSN 只从环境变量读取，不提供命令行密钥参数。无认证的本地开发服务必须显式添加 `--allow-no-api-key`；服务不支持 JSON mode 时使用 `--without-response-format`，兼容 Qwen 服务可显式使用 `--disable-thinking`。
+
+输入 `q`、`quit` 或 `exit` 退出，输入 `/new` 新建会话。启动时加 `--session-id 已有会话ID` 恢复；`--trace` 只打印状态、停止原因、实际检索次数、模型预算、任务与证据 ID，不打印完整证据或凭证。单轮模型或检索失败不会销毁会话，也不会退出后续输入循环。
+
+回答模型输出 `chat-answer.v1`，`status` 只能是 `answered` 或 `partial`。`evidence_ids` 必须非空、无重复且全部属于本轮保留证据；正文中每个实际出现的 `[evidence_id]` 与数组必须完全对应。正文漏引用、数组漏报、伪造 ID、跨轮旧 ID 或 answered／partial 与运行时模式不一致都拒绝。回答生成失败时不会把检索文本直接改写成确定结论。
+
+会话采用追加式 JSONL：默认保留最近 6 轮，历史视图最多 7000 Unicode 字符；更早轮次由同一模型压缩为最多 1800 字符的滚动摘要。摘要只帮助理解实体和指代，`summary_is_not_evidence=true`，不能作为文档事实来源；摘要失败保留全部原始轮次并在后续重试。会话只保存紧凑问答、独立查询、计划、任务和证据 ID，不保存完整证据正文、原始 principals、API key 或 DSN。
+
+会话头绑定不可变 `index_id` 和排序 principals 的 SHA-256 范围哈希。恢复时身份范围或索引不同即失败关闭；每一轮仍重新检索并检查权限，不直接复用旧 TaskContext。`--document-id` 是运行时允许范围，模型不能通过计划、复核输出或工具参数传入 principals、DSN、索引路径或扩大该范围。
+
+当前伪传输测试只证明上述控制流、预算、持久化和引用门禁，不代表真实模型的规划或回答精度。真实 OpenAI 兼容服务与 PostgreSQL 的端到端语义质量、延迟和稳定性仍需在本机另行验证。
+
+#### 接入 ecall 等 Agent 的只读工具 ABI
+
+`online.DOCUMENT_CONTEXT_TOOL_SCHEMA` 是 OpenAI 兼容 function schema，`execute_document_context_tool()` 是执行入口。借鉴 ecall 的边界，模型是不可信调用方：它只能提交 query、任务类型、证据组和有限预算，不能通过 arguments 传 principals、DSN 或索引路径。`principals`、已经打开的 `EvidenceTaskService` 和预算上限都由运行时另行绑定；超上限直接拒绝，不静默放大或缩小：
+
+```python
+from online import DOCUMENT_CONTEXT_TOOL_SCHEMA, execute_document_context_tool
+
+# 把 DOCUMENT_CONTEXT_TOOL_SCHEMA 注册到 Agent 的工具列表。
+# 收到模型 tool_call 后，由可信宿主执行；request_principals 不读取模型参数。
+context_json = execute_document_context_tool(
+    tool_call.arguments,
+    service=evidence_service,
+    principals=request_principals,
+    max_top_k=20,
+    max_candidate_k=200,
+    max_context_budget_chars=30000,
+)
+```
+
+这里只提供文档证据工具及执行 ABI，不搬入 ecall 的编程工具集，也不新增通用 Agent 主循环、前端或用户／组织权限系统。宿主仍应自行完成模型调用、工具调度和审计。
+
 ### 可选：Milvus 后端与统一参数
 
 pgvector 和 Milvus 可以共存，通过统一的 `--backend` 选择；两者都只是 dense 派生存储，不改变 JSONL、BM25 或 parent 库：
@@ -780,6 +934,14 @@ parent 的 `parent_key` 来自 `producer + title_path + 同路径出现序号`�
 .venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-other" --extractor openai_compatible --base-url "http://127.0.0.1:8000/v1" --model "your-model"
 ```
 
+`--input` 也可直接传 `run_document_build.py` 生成的整个 `chunks/` 批次根目录，Windows 与 Linux 都不需要 shell 循环：
+
+```bat
+.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\full-exp01\chunks" --output "var\full-exp01\extraction-rules" --extractor rules
+```
+
+程序递归发现 `chunks.jsonl`，只处理同目录 `self_check.json` 中 `integrity.status=passed` 且非空的文档；空文件、完整性未通过和上游切块失败均明确写入批次 `batch-manifest.json` 的 `skipped_documents`，不静默缺文档。所有通过文档复用同一个提取器，避免本地模型逐文档重新加载。单文档输出位于 `documents/<原 chunks 相对路径>/`，其他汇总和拒绝候选计数位于批次清单。`--document-ir` 只接受单文档输入，批量模式不能用它把某一份 IR 错套给所有文档；`--fail-on-rejected` 则按全批次拒绝候选总数返回退出码 2。
+
 DeepSeek、Qwen 在线服务和其他 OpenAI 兼容服务共用严格 JSON 协议；Qwen 本地模式使用 Transformers 直读含 `config.json` 的本地目录并设置 `local_files_only=True`。密钥只从 `DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY` 或 `ASSERTION_MODEL_API_KEY` 等环境变量读取，不接受命令行密钥参数，也不进入描述文件。默认文档构建流程不会自动调用这些在线服务。
 
 模型候选只有在 `evidence_quotes` 逐字存在于当前单元 `body_text` 时才发布；重复出现导致定位歧义、引用标题前缀、部分 quote 不存在或缺少 Evidence 的候选全部进入 `rejected.json`。字符偏移由程序计算，`body_parts` 存在时进一步映射到原块 `source_refs`。`source_verified` 仅表示当前单元原文支持，不表示现实世界事实核验或模型精度验收。
@@ -851,7 +1013,7 @@ ZIP/TAR 使用 `archive_security.py` 中的单一公开入口 `iter_archive_docu
 ## 验证状态与当前边界
 
 - 原生文本路由回归使用 SQL 实验的真实坐标覆盖：版面框顶部比 PDF 行框少 3.84 像素时，4 像素容差能保留首行 `MySQL2`，零容差复现漏行，大面积欠覆盖仍拒绝；同时验证配置传递与非法容差拒绝。DocumentIR 正文比较回归覆盖：`MYSQL → MYSQL2` 的稳定块对齐与字符插入区间、原件容器哈希变化但 IR 正文相同时的范围提示、同 ID 块重排、真实增删块、不同逻辑文档拒绝、文本／JSON 报告与输入只读。原始 DOCX 独立比较回归覆盖：主文档修改、页眉修改、嵌套文本框不重复提取、纯格式与元数据变化、相同原件、CLI 文本／JSON 输出、输入只读和报告不覆盖。路径身份回归覆盖：同一路径 `MYSQL → MYSQL2` 后 document/page/block ID 不变而原件 `content_hash` 改变；Qwen 续跑拒绝内容、模型配置变化和不完整检查点，且实验目录不参与输入指纹；批量切块拒绝陈旧 IR；合并与发布拒绝未标记路径身份的旧导出，发布也拒绝接入既存旧版本链；原件 SHA 仍控制 unchanged／新 revision，未变 child 继续复用 `vector_ref`。
-- 当前全量回归为 308 项测试及 28 个子测试通过，新增四种交互模式的路由、单路 Top-K 参数隔离、BM25 无数据库／无嵌入模型运行、dense 无本地索引运行、模式必需参数拒绝和旧命令自动兼容回归；同时覆盖 Cross-Encoder 默认离线、显式下载、query／document 成对批处理、标量分数校验、非有限分数拒绝、重排后保留 RRF 原排名，以及交互流程先取 RRF Top-30 再输出重排 Top-10 的回归；同时覆盖 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双策略共享 groups／CDC、模态与质量完整性、显式题注叶子解析、纯资产导出／合并／版本快照、native_fixed 无预测编排、双策略统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
+- 当前全量回归为 365 项测试及 28 个子测试通过，新增自适应对话的规划／复核／回答严格 JSON 契约、generic 任务、运行时计划门禁、最多两次重规划、重复与无进展停止、实际检索及模型预算、ready 空证据拒绝、正文与数组一致引用、会话保存恢复、权限范围隔离、滚动摘要失败保留原文，以及 `/new`、单轮失败继续和 trace 的 CLI 回归；既有在线 QueryPlan、证据组形状与多跳依赖、检索前权限／质量／文档范围、数据库与本地目录混版拒绝、来源门禁、有限补检、Context 预算缺口、显式图题证据、索引指纹与资产复核、Agent 身份绑定及直接 CLI 回归继续通过；新增批量知识抽取直接消费 chunks 根目录、跨平台无 shell 循环、提取器复用及 skipped 审计回归；同时覆盖四种交互模式的路由、单路 Top-K 参数隔离、BM25 无数据库／无嵌入模型运行、dense 无本地索引运行、模式必需参数拒绝和旧命令自动兼容回归；同时覆盖 Cross-Encoder 默认离线、显式下载、query／document 成对批处理、标量分数校验、非有限分数拒绝、重排后保留 RRF 原排名，以及交互流程先取 RRF Top-30 再输出重排 Top-10 的回归；同时覆盖 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双策略共享 groups／CDC、模态与质量完整性、显式题注叶子解析、纯资产导出／合并／版本快照、native_fixed 无预测编排、双策略统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
 - 自包含版本发布回归覆盖：切块与导出携带固定原件和真实资产、上游原件或资产后续变化不影响已构建输入、缺失或篡改原件／资产失败关闭、发布前后 input 全文件哈希不变、store 不能嵌套在 input 内，以及只传新 input＋store 时自动读取旧版本并复用向量。资产链另覆盖内容寻址去重、合并与索引真实文件复制、显式图题 BM25／dense／交互 BM25 命中、无图题空图片不编码、路径穿越拒绝和同路径换图触发批量 stale。
 - 构建期向量化回归覆盖：离线假模型导出、重复正文去重编码、NPY 形状与 dtype、`vector_ref` 绑定、批量合并去重与冲突拒绝；发布回归覆盖纯文本导出拒绝、缺向量、错误引用、非法形状／dtype／非有限数值失败关闭，以及换模型时不复用旧向量。发布 CLI 只接收 input＋store，测试未加载真实嵌入模型，也不代表真实模型精度。
 - 四阶段编排与版本比较回归覆盖：阶段顺序、参数传递、失败即停、新输出目录、可选逐文档发布、独立 OCR 解释器仅作用于 parse、最近两版增删移动、重复正文位置优先匹配、CLI JSON／文本输出及版本库只读。headings 结构化比较另覆盖路径剥离、行顺序、分类与层级分类、块增删、零共同块与 document_id 换血的不可判定报告、无层级时的 heading_level 归类、重复／缺失 block_id 失败关闭、输入只读和报告不覆盖；章节树比较覆盖纯 document_id 换血归零、MYSQL 单字符小改仅保留 title／title_path 差异、真实新增标题节点不被归一化抹掉、JSON Pointer 报告与 CLI 只读／不覆盖。小样本只验证构建编排和差异数据流，真实 OCR、Qwen 与嵌入模型仍需用本机模型和小数据集运行。

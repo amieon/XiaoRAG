@@ -1,0 +1,82 @@
+"""回答 LLM 只消费本轮保留证据，并绑定可校验的 evidence_id 引用。"""
+from __future__ import annotations
+
+import re
+from typing import Any, Mapping, Sequence
+
+from .model_client import ModelCallBudget, OpenAICompatibleChatClient, complete_json
+
+
+CHAT_ANSWER_SCHEMA = "chat-answer.v1"
+
+
+ANSWER_SYSTEM_PROMPT = """你是基于文档证据的回答器。
+只能依据输入 evidence 中的正文或显式图题回答；历史摘要和检索分数都不是事实来源。
+回答用户实际问题，保留条件、时间、版本、单位和例外，不补全文档没有的信息。
+answer_mode=answered 时可以正常回答；answer_mode=partial 时必须明确证据不完整和剩余缺口，不得给完整确定性结论。
+在 answer 中用 [evidence_id] 标注支持相关陈述的证据，并在 evidence_ids 数组列出实际使用的 ID。
+只能使用输入中存在的 evidence_id，至少引用一条。不要输出 QueryPlan、权限信息、凭证或额外字段。
+只输出 chat-answer.v1 JSON：schema_version、status、answer、evidence_ids。"""
+
+
+def validate_chat_answer(value: Any, *, allowed_evidence_ids: set[str]) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError("chat_answer_requires_object")
+    allowed = {"schema_version", "status", "answer", "evidence_ids"}
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise ValueError(f"chat_answer_unknown_fields:{','.join(unknown)}")
+    if value.get("schema_version") != CHAT_ANSWER_SCHEMA:
+        raise ValueError("unsupported_chat_answer_schema")
+    if value.get("status") not in {"answered", "partial"}:
+        raise ValueError("unsupported_chat_answer_status")
+    answer = value.get("answer")
+    if not isinstance(answer, str) or not answer.strip():
+        raise ValueError("chat_answer_requires_nonempty_answer")
+    ids = value.get("evidence_ids")
+    if not isinstance(ids, list) or not ids or any(not isinstance(item, str) or not item for item in ids):
+        raise ValueError("chat_answer_requires_nonempty_evidence_id_list")
+    if len(set(ids)) != len(ids):
+        raise ValueError("chat_answer_evidence_ids_must_be_unique")
+    if not set(ids).issubset(allowed_evidence_ids):
+        raise ValueError("chat_answer_references_evidence_outside_current_context")
+    # 数组与正文必须表达同一组引用；正文额外伪造或漏报 evidence_id 也不能通过。
+    cited_ids = set(re.findall(r"\[(ev_[A-Za-z0-9_-]+)\]", answer))
+    if cited_ids != set(ids):
+        raise ValueError("chat_answer_body_and_evidence_id_list_must_match")
+    return {
+        "schema_version": CHAT_ANSWER_SCHEMA,
+        "status": value["status"],
+        "answer": answer.strip(),
+        "evidence_ids": list(ids),
+    }
+
+
+class EvidenceAnswerer:
+    def __init__(
+        self, client: OpenAICompatibleChatClient, *, max_tokens: int = 3200,
+        response_format: bool = True,
+    ) -> None:
+        self.client = client
+        self.max_tokens = max_tokens
+        self.response_format = response_format
+
+    def answer(
+        self, question: str, evidence_view: Mapping[str, Any], *,
+        answer_mode: str, gaps: Sequence[Mapping[str, Any]], budget: ModelCallBudget,
+    ) -> dict[str, Any]:
+        if answer_mode not in {"answered", "partial"}:
+            raise ValueError("answer_mode_must_be_answered_or_partial")
+        evidence = evidence_view.get("evidence") or []
+        if not evidence:
+            raise ValueError("answerer_requires_retained_evidence")
+        allowed_ids = {row["evidence_id"] for row in evidence}
+        return complete_json(
+            self.client, system_prompt=ANSWER_SYSTEM_PROMPT,
+            payload={
+                "question": question, "answer_mode": answer_mode,
+                "evidence": evidence_view, "gaps": list(gaps),
+            },
+            validator=lambda value: validate_chat_answer(value, allowed_evidence_ids=allowed_ids),
+            budget=budget, max_tokens=self.max_tokens, response_format=self.response_format,
+        )

@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 import json
 import math
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Collection, Iterable
 
 from .tokenizer import TOKENIZER_VERSION, tokenize
 
@@ -44,7 +44,11 @@ def build_bm25(units: Iterable[dict[str, Any]], *, k1: float = 1.5, b: float = 0
     }
 
 
-def search_bm25(index: dict[str, Any], query: str, *, top_k: int = 10) -> list[dict[str, Any]]:
+def search_bm25(
+    index: dict[str, Any], query: str, *, top_k: int = 10,
+    allowed_unit_ids: Collection[str] | None = None,
+) -> list[dict[str, Any]]:
+    """在调用方可访问的候选子语料内计分，而不是全库 Top-K 后删除越权项。"""
     if type(top_k) is not int or top_k < 1:
         raise ValueError("top_k_must_be_positive")
     if index.get("schema_version") != SCHEMA_VERSION or index.get("tokenizer") != TOKENIZER_VERSION:
@@ -52,15 +56,28 @@ def search_bm25(index: dict[str, Any], query: str, *, top_k: int = 10) -> list[d
     query_tokens = tokenize(query)
     if not query_tokens:
         return []
+    unit_ids = index["unit_ids"]
+    lengths = index["document_lengths"]
+    if allowed_unit_ids is None:
+        eligible = set(range(len(unit_ids)))
+    else:
+        allowed = set(allowed_unit_ids)
+        eligible = {index_ for index_, unit_id in enumerate(unit_ids) if unit_id in allowed}
+    if not eligible:
+        return []
     k1 = index["parameters"]["k1"]
     b = index["parameters"]["b"]
-    count = index["document_count"]
-    lengths = index["document_lengths"]
-    average = index["average_document_length"]
+    # IDF、平均长度和 Top-K 都基于同一授权子语料，避免混用全库统计量。
+    count = len(eligible)
+    average = sum(lengths[index_] for index_ in eligible) / count
     scores: dict[int, float] = defaultdict(float)
     matched: dict[int, set[str]] = defaultdict(set)
     for token in set(query_tokens):
-        entries = index["postings"].get(token, [])
+        entries = [
+            (document_index, frequency)
+            for document_index, frequency in index["postings"].get(token, [])
+            if document_index in eligible
+        ]
         if not entries:
             continue
         document_frequency = len(entries)
@@ -70,7 +87,7 @@ def search_bm25(index: dict[str, Any], query: str, *, top_k: int = 10) -> list[d
             denominator = frequency + k1 * (1.0 - b + b * length / average) if average else frequency + k1
             scores[document_index] += inverse_document_frequency * frequency * (k1 + 1.0) / denominator
             matched[document_index].add(token)
-    ranked = sorted(scores, key=lambda index_: (-scores[index_], index["unit_ids"][index_]))[:top_k]
+    ranked = sorted(scores, key=lambda index_: (-scores[index_], unit_ids[index_]))[:top_k]
     return [
         {"unit_id": index["unit_ids"][index_], "score": scores[index_], "rank": rank,
          "matched_tokens": sorted(matched[index_])}
