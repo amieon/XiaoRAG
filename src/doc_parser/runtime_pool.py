@@ -63,7 +63,10 @@ def resolve_cpu_workers(configured: int, job_count: int) -> int:
 
 def _is_oom(error: BaseException) -> bool:
     message = str(error).lower()
-    return "out of memory" in message or "cuda oom" in message or "cudamalloc" in message
+    return any(marker in message for marker in (
+        "out of memory", "cuda oom", "cudamalloc",
+        "not enough available gpu memory", "resourceexhausted",
+    ))
 
 
 class PageRuntimePool:
@@ -99,6 +102,8 @@ class PageRuntimePool:
             "max_auto_workers": config.max_gpu_workers,
             "free_margin_mb": config.gpu_free_margin_mb,
             "worker_floor_mb": config.gpu_worker_floor_mb,
+            "gpu_cache_cleanup": config.gpu_cache_cleanup,
+            "gpu_memory_trace": config.gpu_memory_trace,
             "events": [],
         }
         try:
@@ -195,9 +200,39 @@ class PageRuntimePool:
 
         def run(job: dict[str, Any]) -> PageParseResult:
             runtime = self._available.get()
+            worker_index = self._runtimes.index(runtime)
+            failure: BaseException | None = None
+
+            def trace(phase: str) -> None:
+                if not self.config.gpu_memory_trace:
+                    return
+                try:
+                    snapshot = self._memory_probe()
+                    probe_error = None
+                except Exception as exc:
+                    # 诊断采样不能改变页面识别结果。
+                    snapshot, probe_error = None, type(exc).__name__
+                event = {
+                    "event": "page_memory", "phase": phase, "worker_index": worker_index,
+                    "document_id": job.get("document_id"), "page_no": job.get("page_no"),
+                    "memory": self._snapshot_dict(snapshot),
+                }
+                if probe_error:
+                    event["probe_error"] = probe_error
+                if failure is not None:
+                    event["error_type"] = type(failure).__name__
+                with self._state_lock:
+                    self.report["events"].append(event)
+
+            trace("before")
             try:
                 return runtime.parse_page(**job)
+            except BaseException as exc:
+                failure = exc
+                raise
             finally:
+                # PageRuntime 若启用缓存清理，会先完成清理，再记录这里的 after。
+                trace("after")
                 self._available.put(runtime)
 
         futures = [executor.submit(run, job) for job in jobs]

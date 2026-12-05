@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import faulthandler
+import gc
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,13 @@ def _configure_environment(project: Path):
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 
+def _cleanup_gpu_cache():
+    """清理本进程的空闲 Paddle 缓存；不卸载常驻 OCR 模型。"""
+    gc.collect()
+    import paddle
+    paddle.device.cuda.empty_cache()
+
+
 def build_model(project: Path):
     from paddleocr import PaddleOCR
 
@@ -88,6 +96,7 @@ def main():
     import numpy as np
 
     protocol = sys.stdout
+    cleanup_enabled = os.environ.get("XIAORAG_GPU_CACHE_CLEANUP") == "1"
     # Windows 默认控制台编码可能是 GBK；JSON Lines 协议必须始终是 UTF-8。
     # 原生库仍可能绕过此文本包装器写 fd 1，父进程会把这类非 JSON 字节当诊断日志。
     protocol.reconfigure(encoding="utf-8", errors="strict", newline="\n")
@@ -120,6 +129,7 @@ def main():
             "lang": os.environ.get("PADDLEOCR_LANG", "ch"),
             "device": os.environ.get("PADDLEOCR_DEVICE", "gpu:0"),
             "rec_batch_num": int(os.environ.get("PADDLEOCR_REC_BATCH", "6")),
+            "gpu_cache_cleanup": cleanup_enabled,
         }
     print(json.dumps(ready, ensure_ascii=False), file=protocol, flush=True)
 
@@ -133,11 +143,18 @@ def main():
             print(f"[light-ocr] request started: crops={len(request['images'])}", file=sys.stderr, flush=True)
             with contextlib.redirect_stdout(sys.stderr):
                 for name in request["images"]:
-                    image = np.load(name, allow_pickle=False)
-                    result = next(iter(model.predict(image)), None)
-                    outputs.append(_extract_result(result) if result is not None else {
-                        "result": "", "line_scores": [], "line_boxes": [],
-                    })
+                    image = None
+                    result = None
+                    try:
+                        image = np.load(name, allow_pickle=False)
+                        result = next(iter(model.predict(image)), None)
+                        outputs.append(_extract_result(result) if result is not None else {
+                            "result": "", "line_scores": [], "line_boxes": [],
+                        })
+                    finally:
+                        # 最后一张裁图及其 Paddle 结果不能一直留到下一次请求。
+                        image = None
+                        result = None
             elapsed = time.perf_counter() - started
             print(f"[light-ocr] request finished in {elapsed:.2f}s", file=sys.stderr, flush=True)
             print(json.dumps({
@@ -146,6 +163,17 @@ def main():
         except Exception:
             # 单次请求失败通过协议返回，不让 worker 静默退出后造成父进程悬挂。
             print(json.dumps({"error": traceback.format_exc()}, ensure_ascii=False), file=protocol, flush=True)
+        finally:
+            if cleanup_enabled:
+                try:
+                    _cleanup_gpu_cache()
+                except BaseException as exc:
+                    # 清理失败只记录诊断，不替换已经产生的识别／OOM 协议响应。
+                    print(
+                        f"[light-ocr] GPU cache cleanup failed: {type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
 
 if __name__ == "__main__":

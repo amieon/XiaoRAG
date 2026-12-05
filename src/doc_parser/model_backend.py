@@ -1,6 +1,7 @@
 """Production adapters using only public PaddleOCR/PaddleX model interfaces."""
 from __future__ import annotations
 
+import gc
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,13 @@ def _print_worker_log(line: bytes | str) -> None:
     # 原生库可能绕过 redirect_stdout，直接往 fd 1 写中文 Windows 本地编码日志。
     # 只有诊断显示允许替换未知字节；JSON 协议和知识正文始终严格使用 UTF-8。
     print("[OCR worker] " + decode_process_output(line).rstrip(), file=sys.stderr, flush=True)
+
+
+def _cleanup_gpu_cache() -> None:
+    """只释放已无引用的 Paddle 缓存；常驻权重和活跃张量不能靠它释放。"""
+    gc.collect()
+    import paddle
+    paddle.device.cuda.empty_cache()
 
 
 def _read_response(stream: Any, timeout: float) -> dict:
@@ -123,7 +131,13 @@ class PaddleModelBackend:
                 stdout=subprocess.PIPE,
                 # stdout 是二进制协议流：不能把混入的本地编码日志交给 UTF-8 文本包装器。
                 bufsize=0,
-                env=dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8"),
+                env=dict(
+                    os.environ,
+                    PYTHONUNBUFFERED="1",
+                    PYTHONIOENCODING="utf-8",
+                    # 子进程是独立 CUDA 上下文，必须显式继承同一实验开关。
+                    XIAORAG_GPU_CACHE_CLEANUP="1" if config.gpu_cache_cleanup else "0",
+                ),
             )
             ready = _read_response(
                 self.worker.stdout,
@@ -195,6 +209,10 @@ class PaddleModelBackend:
             raise RuntimeError("Light OCR result count mismatch")
         return outputs
 
+    @staticmethod
+    def cleanup_gpu_cache() -> None:
+        _cleanup_gpu_cache()
+
     def close(self) -> None:
         worker = getattr(self, "worker", None)
         if worker is not None:
@@ -221,13 +239,27 @@ class PageRuntime:
     """Resident, serial runtime shared by all files in a folder batch."""
 
     def __init__(self, root: str | Path, config: ParserConfig) -> None:
+        self.config = config
         self.backend = PaddleModelBackend(root, config)
         self.parser = RegionPipeline(self.backend, config)
         self.lock = threading.Lock()
 
     def parse_page(self, *args, **kwargs) -> PageParseResult:
         with self.lock:
-            return self.parser.parse_image(*args, **kwargs)
+            try:
+                return self.parser.parse_image(*args, **kwargs)
+            finally:
+                if self.config.gpu_cache_cleanup:
+                    try:
+                        # parse_image 已返回／抛出，其局部临时对象先离开作用域再回收。
+                        self.backend.cleanup_gpu_cache()
+                    except BaseException as exc:
+                        # 清理是可选诊断实验，绝不能覆盖原始识别结果或 OOM。
+                        print(
+                            f"[runtime] GPU cache cleanup failed: {type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
 
     def close(self) -> None:
         self.backend.close()

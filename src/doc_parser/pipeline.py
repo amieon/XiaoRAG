@@ -73,6 +73,9 @@ class ParserConfig:
     max_gpu_workers: int = 4
     gpu_free_margin_mb: int = 4096
     gpu_worker_floor_mb: int = 2048
+    # 默认可选实验开关：不牺牲常驻模型吞吐，只有显式开启才逐页清缓存／采样。
+    gpu_cache_cleanup: bool = False
+    gpu_memory_trace: bool = False
 
     def __post_init__(self) -> None:
         if (not isinstance(self.crop_context_chars, int) or
@@ -101,6 +104,9 @@ class ParserConfig:
             raise ValueError("gpu_free_margin_mb must be a non-negative integer")
         if not isinstance(self.gpu_worker_floor_mb, int) or self.gpu_worker_floor_mb < 1:
             raise ValueError("gpu_worker_floor_mb must be a positive integer")
+        for name in ("gpu_cache_cleanup", "gpu_memory_trace"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean")
         for name in (
             "ocr_pixel_limits", "table_pixel_limits", "formula_pixel_limits",
             "chart_pixel_limits", "seal_pixel_limits",

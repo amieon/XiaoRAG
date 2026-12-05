@@ -1,20 +1,27 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr
+import importlib.util
 import io
 import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from doc_parser.model_backend import PaddleModelBackend, _read_response
+from doc_parser.model_backend import PageRuntime, PaddleModelBackend, _cleanup_gpu_cache, _read_response
 from doc_parser.pipeline import ParserConfig
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKER_SPEC = importlib.util.spec_from_file_location("light_ocr_worker", ROOT / "scripts" / "light_ocr_worker.py")
+light_ocr_worker = importlib.util.module_from_spec(WORKER_SPEC)
+WORKER_SPEC.loader.exec_module(light_ocr_worker)
 
 
 class NonClosingBytesIO(io.BytesIO):
@@ -58,19 +65,31 @@ class ModelBackendEncodingTests(unittest.TestCase):
             _read_response(io.BytesIO(response + b"\n"), timeout=2)
 
     def test_worker_process_uses_binary_pipes_and_utf8_environment(self):
-        worker = FakeWorker(b'{"event":"READY"}\n')
-        fake_paddlex = SimpleNamespace(create_model=lambda **kwargs: object())
-        with tempfile.TemporaryDirectory() as temp, \
-                patch.dict(sys.modules, {"paddlex": fake_paddlex}), \
-                patch("doc_parser.model_backend.subprocess.Popen", return_value=worker) as popen:
-            backend = PaddleModelBackend(temp, ParserConfig())
-            kwargs = popen.call_args.kwargs
-            self.assertNotIn("text", kwargs)
-            self.assertNotIn("encoding", kwargs)
-            self.assertEqual(kwargs["env"]["PYTHONIOENCODING"], "utf-8")
-            self.assertEqual(kwargs["env"]["FLAGS_allocator_strategy"], "naive_best_fit")
-            backend.close()
-        self.assertEqual(worker.stdin.getvalue(), b'{"stop":true}\n')
+        for enabled in (False, True):
+            with self.subTest(gpu_cache_cleanup=enabled):
+                worker = FakeWorker(b'{"event":"READY"}\n')
+                fake_paddlex = SimpleNamespace(create_model=lambda **kwargs: object())
+                with tempfile.TemporaryDirectory() as temp, \
+                        patch.dict(sys.modules, {"paddlex": fake_paddlex}), \
+                        patch("doc_parser.model_backend.subprocess.Popen", return_value=worker) as popen:
+                    backend = PaddleModelBackend(temp, ParserConfig(gpu_cache_cleanup=enabled))
+                    kwargs = popen.call_args.kwargs
+                    self.assertNotIn("text", kwargs)
+                    self.assertNotIn("encoding", kwargs)
+                    self.assertEqual(kwargs["env"]["PYTHONIOENCODING"], "utf-8")
+                    self.assertEqual(kwargs["env"]["FLAGS_allocator_strategy"], "naive_best_fit")
+                    self.assertEqual(kwargs["env"]["XIAORAG_GPU_CACHE_CLEANUP"], "1" if enabled else "0")
+                    backend.close()
+                self.assertEqual(worker.stdin.getvalue(), b'{"stop":true}\n')
+
+    def test_cleanup_collects_garbage_before_emptying_paddle_cache(self):
+        empty_cache = Mock()
+        fake_paddle = SimpleNamespace(device=SimpleNamespace(cuda=SimpleNamespace(empty_cache=empty_cache)))
+        with patch.dict(sys.modules, {"paddle": fake_paddle}), \
+                patch("doc_parser.model_backend.gc.collect") as collect:
+            _cleanup_gpu_cache()
+        collect.assert_called_once_with()
+        empty_cache.assert_called_once_with()
 
     def test_recognize_text_writes_utf8_request_and_reads_chinese_response(self):
         response = json.dumps({
@@ -84,6 +103,87 @@ class ModelBackendEncodingTests(unittest.TestCase):
         self.assertEqual(result[0]["result"], "中文识别结果")
         request = json.loads(worker.stdin.getvalue().decode("utf-8"))
         self.assertEqual(len(request["images"]), 1)
+
+
+class PageRuntimeCleanupTests(unittest.TestCase):
+    @staticmethod
+    def runtime(*, enabled: bool, parser, cleanup):
+        runtime = PageRuntime.__new__(PageRuntime)
+        runtime.config = ParserConfig(gpu_cache_cleanup=enabled)
+        runtime.backend = SimpleNamespace(cleanup_gpu_cache=cleanup)
+        runtime.parser = SimpleNamespace(parse_image=parser)
+        runtime.lock = threading.Lock()
+        return runtime
+
+    def test_default_does_not_cleanup_after_page(self):
+        cleanup = Mock(side_effect=AssertionError("默认模式不应清理"))
+        parser = Mock(return_value="page-result")
+        runtime = self.runtime(enabled=False, parser=parser, cleanup=cleanup)
+        self.assertEqual(runtime.parse_page(page_no=1), "page-result")
+        cleanup.assert_not_called()
+
+    def test_enabled_cleanup_runs_after_successful_page(self):
+        cleanup = Mock()
+        parser = Mock(return_value="page-result")
+        runtime = self.runtime(enabled=True, parser=parser, cleanup=cleanup)
+        self.assertEqual(runtime.parse_page(page_no=1), "page-result")
+        cleanup.assert_called_once_with()
+
+    def test_cleanup_failure_does_not_mask_original_oom(self):
+        cleanup = Mock(side_effect=RuntimeError("cleanup failed"))
+        parser = Mock(side_effect=MemoryError("ResourceExhausted: Not enough available GPU memory"))
+        runtime = self.runtime(enabled=True, parser=parser, cleanup=cleanup)
+        with redirect_stderr(io.StringIO()) as errors, \
+                self.assertRaisesRegex(MemoryError, "ResourceExhausted"):
+            runtime.parse_page(page_no=9)
+        cleanup.assert_called_once_with()
+        self.assertIn("GPU cache cleanup failed", errors.getvalue())
+
+    def test_cleanup_failure_does_not_replace_successful_page(self):
+        cleanup = Mock(side_effect=RuntimeError("cleanup failed"))
+        parser = Mock(return_value="page-result")
+        runtime = self.runtime(enabled=True, parser=parser, cleanup=cleanup)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(runtime.parse_page(page_no=2), "page-result")
+        cleanup.assert_called_once_with()
+
+
+class LightOCRWorkerCleanupTests(unittest.TestCase):
+    def test_worker_cleanup_switch_is_applied_once_per_request(self):
+        class FakeModel:
+            def predict(self, image):
+                self.last_image_shape = image.shape
+                yield {"rec_texts": ["轻量识别"], "rec_scores": [0.8], "rec_boxes": []}
+
+        for enabled in (False, True):
+            with self.subTest(gpu_cache_cleanup=enabled), tempfile.TemporaryDirectory() as temp:
+                image_path = Path(temp) / "crop.npy"
+                np.save(image_path, np.zeros((2, 2), dtype=np.uint8), allow_pickle=False)
+                requests = (
+                    json.dumps({"images": [str(image_path)]}) + "\n"
+                    + json.dumps({"stop": True}) + "\n"
+                ).encode("utf-8")
+                stdin = io.TextIOWrapper(io.BytesIO(requests), encoding="utf-8")
+                stdout_buffer = io.BytesIO()
+                stdout = io.TextIOWrapper(stdout_buffer, encoding="utf-8")
+                cleanup = Mock()
+                model = FakeModel()
+                with patch.dict("os.environ", {"XIAORAG_GPU_CACHE_CLEANUP": "1" if enabled else "0"}), \
+                        patch.object(light_ocr_worker, "build_model", return_value=model), \
+                        patch.object(light_ocr_worker, "_cleanup_gpu_cache", cleanup), \
+                        patch.object(light_ocr_worker.faulthandler, "dump_traceback_later"), \
+                        patch.object(light_ocr_worker.faulthandler, "cancel_dump_traceback_later"), \
+                        patch.object(light_ocr_worker.sys, "stdin", stdin), \
+                        patch.object(light_ocr_worker.sys, "stdout", stdout), \
+                        patch.object(light_ocr_worker.sys, "stderr", io.StringIO()):
+                    light_ocr_worker.main()
+                    stdout.flush()
+                    messages = [json.loads(line) for line in stdout_buffer.getvalue().decode("utf-8").splitlines()]
+                self.assertEqual(messages[0]["event"], "READY")
+                self.assertIs(messages[0]["gpu_cache_cleanup"], enabled)
+                self.assertEqual(messages[1]["outputs"][0]["result"], "轻量识别")
+                self.assertEqual(model.last_image_shape, (2, 2))
+                self.assertEqual(cleanup.call_count, 1 if enabled else 0)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from doc_parser.pipeline import ParserConfig
-from doc_parser.runtime_pool import GpuMemorySnapshot, PageRuntimePool, resolve_cpu_workers
+from doc_parser.runtime_pool import GpuMemorySnapshot, PageRuntimePool, _is_oom, resolve_cpu_workers
 
 
 def memory(free, total=48_000):
@@ -29,6 +29,8 @@ class FakeRuntime:
             self.owner.active += 1
             self.owner.max_active = max(self.owner.max_active, self.owner.active)
         try:
+            if job.get("error"):
+                raise MemoryError(job["error"])
             # 第一页故意最慢：若错误地按完成顺序收集，返回顺序就会被打乱。
             time.sleep(job.get("delay", 0))
             return {"page_no": job["page_no"], "runtime": self.index}
@@ -95,7 +97,65 @@ class RuntimePoolTests(unittest.TestCase):
             runtime_factory=self.owner.factory, memory_probe=forbidden_probe,
         )
         self.assertEqual(pool.report["worker_count"], 2)
+        # 默认关闭 trace 时，固定 worker 的页面执行也不能新增物理显存查询。
+        result = pool.parse_page(page_no=1, document_id="doc-default")
+        self.assertEqual(result["page_no"], 1)
+        self.assertFalse(any(event["event"] == "page_memory" for event in pool.report["events"]))
         pool.close()
+
+    def test_memory_trace_records_after_cleanup_point_and_oom_error(self):
+        values = iter([memory(40_000), memory(39_000), memory(30_000), memory(25_000)])
+        pool = PageRuntimePool(
+            self.root,
+            ParserConfig(gpu_workers=1, gpu_memory_trace=True),
+            runtime_factory=self.owner.factory,
+            memory_probe=lambda: next(values),
+        )
+        jobs = [
+            {"page_no": 1, "document_id": "doc-a"},
+            {"page_no": 7, "document_id": "doc-b", "error": "ResourceExhausted: Not enough available GPU memory"},
+        ]
+        with self.assertRaisesRegex(MemoryError, "ResourceExhausted"):
+            pool.parse_pages(jobs)
+        events = [event for event in pool.report["events"] if event["event"] == "page_memory"]
+        self.assertEqual([(event["document_id"], event["page_no"], event["phase"]) for event in events], [
+            ("doc-a", 1, "before"), ("doc-a", 1, "after"),
+            ("doc-b", 7, "before"), ("doc-b", 7, "after"),
+        ])
+        self.assertEqual(events[-1]["error_type"], "MemoryError")
+        self.assertEqual(events[-1]["memory"]["free_mb"], 25_000)
+        self.assertNotIn("error_type", events[-2])
+        self.assertTrue(pool.report["gpu_memory_trace"])
+        self.assertFalse(pool.report["gpu_cache_cleanup"])
+        pool.close()
+
+    def test_trace_probe_failure_does_not_change_page_result(self):
+        def failed_probe():
+            raise OSError("nvidia-smi unavailable")
+
+        pool = PageRuntimePool(
+            self.root,
+            ParserConfig(gpu_workers=1, gpu_memory_trace=True),
+            runtime_factory=self.owner.factory,
+            memory_probe=failed_probe,
+        )
+        result = pool.parse_page(page_no=3, document_id="doc-probe")
+        self.assertEqual(result["page_no"], 3)
+        events = [event for event in pool.report["events"] if event["event"] == "page_memory"]
+        self.assertEqual([event["phase"] for event in events], ["before", "after"])
+        self.assertTrue(all(event["probe_error"] == "OSError" for event in events))
+        self.assertTrue(all(event["memory"] is None for event in events))
+        pool.close()
+
+    def test_oom_detection_covers_paddle_resource_exhausted(self):
+        for message in (
+            "CUDA out of memory",
+            "(ResourceExhausted) Not enough available GPU memory",
+            "cudaMalloc failed",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(_is_oom(RuntimeError(message)))
+        self.assertFalse(_is_oom(ValueError("model directory missing")))
 
     def test_pages_run_concurrently_but_return_in_job_order(self):
         pool = PageRuntimePool(

@@ -9,4 +9,7 @@ paddleocr[doc-parser]==3.7.0
 paddlex==3.7.2
 transformers
 safetensors
-sentencepiece
+# sentencepiece 0.2.3 的 pb2 由 Protobuf 7.36.1 生成，且基础依赖不会自动安装 protobuf。
+# 固定这对已核对组合，避免新 gencode 搭配 6.x 旧运行时在模型池初始化阶段整体失败。
+sentencepiece==0.2.3
+protobuf==7.36.1

@@ -26,5 +26,7 @@
   "gpu_workers": 0,
   "max_gpu_workers": 4,
   "gpu_free_margin_mb": 4096,
-  "gpu_worker_floor_mb": 2048
+  "gpu_worker_floor_mb": 2048,
+  "gpu_cache_cleanup": false,
+  "gpu_memory_trace": false
 }

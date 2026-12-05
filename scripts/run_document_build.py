@@ -46,6 +46,12 @@ def build_stage_commands(args: argparse.Namespace, output: Path) -> list[tuple[s
     ):
         if value is not None:
             parse.extend([flag, str(value)])
+    for enabled, flag in (
+        (args.gpu_cache_cleanup, "--gpu-cache-cleanup"),
+        (args.gpu_memory_trace, "--gpu-memory-trace"),
+    ):
+        if enabled:
+            parse.append(flag)
     if args.prepare_only:
         parse.append("--prepare-only")
 
@@ -217,6 +223,14 @@ def main() -> None:
     parser.add_argument("--dpi", type=int, default=150)
     parser.add_argument("--cpu-workers", type=int)
     parser.add_argument("--gpu-workers", type=int)
+    parser.add_argument(
+        "--gpu-cache-cleanup", action="store_true",
+        help="仅传给 parse：每页后清理父进程与 OCR 子进程的空闲 Paddle 缓存",
+    )
+    parser.add_argument(
+        "--gpu-memory-trace", action="store_true",
+        help="仅传给 parse：记录每页前后物理显存，包括失败页 after 事件",
+    )
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     try:

@@ -49,6 +49,8 @@ def options(tmp_path: Path, **overrides):
         "dpi": 150,
         "cpu_workers": 1,
         "gpu_workers": 0,
+        "gpu_cache_cleanup": False,
+        "gpu_memory_trace": False,
         "prepare_only": False,
     }
     values.update(overrides)
@@ -123,6 +125,17 @@ def test_runner_can_isolate_ocr_interpreter_without_changing_other_stages(tmp_pa
     assert all(command[0] == runner.sys.executable for command in calls[1:])
     assert result["python"] == runner.sys.executable
     assert result["ocr_python"] == str(ocr_python.resolve())
+
+
+def test_gpu_experiment_flags_are_forwarded_only_to_parse(tmp_path, monkeypatch):
+    calls, fake_run = fake_successful_stages(tmp_path)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    runner.run_pipeline(options(tmp_path, gpu_cache_cleanup=True, gpu_memory_trace=True))
+
+    assert "--gpu-cache-cleanup" in calls[0]
+    assert "--gpu-memory-trace" in calls[0]
+    assert all("--gpu-cache-cleanup" not in command for command in calls[1:])
+    assert all("--gpu-memory-trace" not in command for command in calls[1:])
 
 
 def test_runner_stops_at_failed_stage_and_rejects_mixed_output(tmp_path, monkeypatch):

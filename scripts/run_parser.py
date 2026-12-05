@@ -35,6 +35,14 @@ def main() -> int:
     parser.add_argument("--gpu-workers", type=int, help="视觉运行时数；0 为按空闲显存自动准入")
     parser.add_argument("--max-gpu-workers", type=int, help="自动模式的运行时上限")
     parser.add_argument("--gpu-free-margin-mb", type=int, help="每个新增运行时必须预留的 MiB 数")
+    parser.add_argument(
+        "--gpu-cache-cleanup", action="store_true",
+        help="实验：每页后回收父进程及 OCR 子进程的空闲 Paddle 缓存；默认关闭",
+    )
+    parser.add_argument(
+        "--gpu-memory-trace", action="store_true",
+        help="实验：用 nvidia-smi 记录每页前后物理显存；默认关闭",
+    )
     parser.add_argument("--prepare-only", action="store_true", help="不加载模型，仅预处理并生成 IR 页骨架")
     args = parser.parse_args()
 
@@ -51,6 +59,10 @@ def main() -> int:
             "gpu_free_margin_mb": args.gpu_free_margin_mb,
         }.items() if value is not None
     }
+    if args.gpu_cache_cleanup:
+        overrides["gpu_cache_cleanup"] = True
+    if args.gpu_memory_trace:
+        overrides["gpu_memory_trace"] = True
     if overrides:
         config = replace(config, **overrides)
     result = run_path(
