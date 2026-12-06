@@ -50,6 +50,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--index", type=Path, required=True, help="本地 hybrid-retrieval-index.v1 目录")
     parser.add_argument("--schema", required=True, help="已导入的 pgvector schema")
     parser.add_argument(
+        "--evidence-source", choices=("knowledge_units", "facts"), default="knowledge_units",
+        help="互斥实验证据源；必须与本地索引及 pgvector 清单类型一致",
+    )
+    parser.add_argument(
         "--principal", action="append", default=[],
         help="可信调用方身份，可重复；省略时默认拒绝并返回 forbidden",
     )
@@ -106,6 +110,7 @@ def main() -> int:
         service = EvidenceTaskService(
             session, index_id=index_id, reranker=reranker, rerank_k=args.rerank_k,
             accepted_quality_statuses=args.accept_quality or ("pass",),
+            evidence_source=args.evidence_source,
         )
         result = service.build_task_context(plan, principals=args.principal)
         payload = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"

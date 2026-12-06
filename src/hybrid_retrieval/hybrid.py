@@ -179,12 +179,13 @@ class LocalBm25Session:
             if unit is None:
                 raise ValueError("hybrid_bm25_hit_references_missing_unit")
             is_asset = unit.get("schema_version") == "retrieval-asset-search.v1"
+            is_fact = unit.get("schema_version") == "retrieval-fact.v1"
             result.append({
                 "mode": "bm25", **hit,
                 "document_id": unit["document_id"], "parent_id": unit["parent_id"],
-                "record_type": "asset" if is_asset else "text",
+                "record_type": "asset" if is_asset else ("fact" if is_fact else "text"),
                 "asset_unit_id": unit.get("asset_unit_id") if is_asset else None,
-                "source_unit_id": unit.get("source_unit_id") if is_asset else unit["unit_id"],
+                "source_unit_id": unit.get("source_unit_id", unit["unit_id"]),
                 "text": unit["embedding_text"], "body_text": unit["body_text"],
                 "title_path": unit["title_path"], "clause_path": unit["clause_path"],
                 "source_refs": unit["source_refs"], "page_numbers": unit["page_numbers"],
@@ -215,6 +216,10 @@ class PgvectorHybridSession(LocalBm25Session):
         for key in ("embedding_model", "embedding_dimension", "unit_count"):
             if self.stored_manifest.get(key) != self.local_manifest.get(key):
                 raise ValueError(f"hybrid_pgvector_local_manifest_mismatch:{key}")
+        if self.stored_manifest.get(
+            "evidence_source", "knowledge_units",
+        ) != self.local_manifest.get("evidence_source", "knowledge_units"):
+            raise ValueError("hybrid_pgvector_local_manifest_mismatch:evidence_source")
         self.model_id = self.local_manifest["embedding_model"]
         # 一个交互会话只加载一次模型；BM25 postings 和 units 也已复用。
         self.embedder = SentenceTransformerEmbedder(

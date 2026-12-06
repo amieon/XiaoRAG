@@ -11,6 +11,10 @@ def evidence_prompt_view(
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError("evidence_view_max_chars_must_be_positive_integer")
     rows_by_context = [list(context.get("evidence") or []) for context in contexts]
+    sources = {context.get("evidence_source", "knowledge_units") for context in contexts}
+    if len(sources) > 1 or not sources <= {"knowledge_units", "facts"}:
+        raise ValueError("evidence_view_requires_one_consistent_evidence_source")
+    evidence_source = next(iter(sources), "knowledge_units")
     selected: dict[str, dict[str, Any]] = {}
     omitted: set[str] = set()
     used = 0
@@ -36,8 +40,11 @@ def evidence_prompt_view(
                 "evidence_id": evidence_id,
                 "document_id": row.get("document_id"),
                 "unit_id": row.get("unit_id"),
+                "source_unit_id": row.get("source_unit_id"),
                 "parent_id": row.get("parent_id"),
                 "record_type": row.get("record_type"),
+                "evidence_origin": row.get("evidence_origin", "original_document_text"),
+                "source_evidence_ids": deepcopy(row.get("source_evidence_ids") or []),
                 "context_prefix": prefix,
                 "text": text,
                 "title_path": deepcopy(row.get("title_path") or []),
@@ -47,6 +54,7 @@ def evidence_prompt_view(
             }
             used += cost
     return {
+        "evidence_source": evidence_source,
         "evidence": list(selected.values()),
         "used_chars": used,
         "limit_chars": max_chars,
@@ -59,6 +67,7 @@ def context_review_view(contexts: Sequence[Mapping[str, Any]]) -> list[dict[str,
     for context in contexts:
         result.append({
             "task_id": context.get("task_id"),
+            "evidence_source": context.get("evidence_source", "knowledge_units"),
             "status": context.get("status"),
             "query_plan": deepcopy(context.get("query_plan")),
             "coverage": deepcopy(context.get("coverage")),

@@ -179,6 +179,7 @@ def validate_evidence_review(value: Any) -> dict[str, Any]:
 
 REVIEWER_SYSTEM_PROMPT = """你是证据复核器，不是最终回答器。
 阅读所有已保留证据、各轮覆盖和缺口，判断当前证据能否支持用户问题。
+record_type=fact 的内容是源知识单元的派生事实而非逐字原文；复核时不得把它当作额外的独立原文佐证。
 只输出 evidence-review.v1：
 ready=可以回答；need_more=仍需新文档证据；clarify=必须先向用户澄清；impossible=在现有范围内无法继续。
 reason 必填。need_more 时必须给独立 query 和 new_evidence_groups，task_type 可用 generic。

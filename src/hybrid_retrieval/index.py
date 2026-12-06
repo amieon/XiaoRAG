@@ -110,8 +110,15 @@ def build_index(
     unit_ids = [unit.get("unit_id") for unit in units]
     if any(not isinstance(value, str) or not value for value in unit_ids) or len(set(unit_ids)) != len(unit_ids):
         raise ValueError("retrieval_unit_ids_must_be_unique")
-    if any(unit.get("schema_version") != "retrieval-unit.v1" for unit in units):
-        raise ValueError("index_requires_retrieval-unit.v1")
+    schemas = {unit.get("schema_version") for unit in units}
+    if not units or schemas == {"retrieval-unit.v1"}:
+        evidence_source = "knowledge_units"
+    elif schemas == {"retrieval-fact.v1"}:
+        evidence_source = "facts"
+        if assets:
+            raise ValueError("fact_index_does_not_accept_asset_units")
+    else:
+        raise ValueError("index_requires_one_consistent_unit_schema")
     search_records = [*units, *asset_search]
     search_ids = [record["unit_id"] for record in search_records]
     if len(set(search_ids)) != len(search_ids):
@@ -141,6 +148,7 @@ def build_index(
     save_bm25(output / "bm25-index.json", bm25)
     manifest = {
         "schema_version": MANIFEST_SCHEMA,
+        "evidence_source": evidence_source,
         "embedding_model": model_id,
         "embedding_dimension": int(vectors.shape[1]),
         "vector_dtype": "float32",
@@ -161,6 +169,8 @@ def load_manifest(index_dir: str | Path) -> dict[str, Any]:
     manifest = json.loads((Path(index_dir) / "manifest.json").read_text(encoding="utf-8-sig"))
     if manifest.get("schema_version") != MANIFEST_SCHEMA or manifest.get("index_complete") is not True:
         raise ValueError("unsupported_or_incomplete_retrieval_index")
+    if manifest.get("evidence_source", "knowledge_units") not in {"knowledge_units", "facts"}:
+        raise ValueError("unsupported_index_evidence_source")
     return manifest
 
 
@@ -192,11 +202,12 @@ def query_index(
         if unit is None:
             raise ValueError("index_hit_references_missing_unit")
         is_asset = unit.get("schema_version") == "retrieval-asset-search.v1"
+        is_fact = unit.get("schema_version") == "retrieval-fact.v1"
         result.append({
             "mode": mode, **hit, "document_id": unit["document_id"],
-            "record_type": "asset" if is_asset else "text",
+            "record_type": "asset" if is_asset else ("fact" if is_fact else "text"),
             "asset_unit_id": unit.get("asset_unit_id") if is_asset else None,
-            "source_unit_id": unit.get("source_unit_id") if is_asset else unit["unit_id"],
+            "source_unit_id": unit.get("source_unit_id", unit["unit_id"]),
             "parent_id": unit["parent_id"], "text": unit["embedding_text"],
             "body_text": unit["body_text"], "title_path": unit["title_path"],
             "clause_path": unit["clause_path"], "source_refs": unit["source_refs"],

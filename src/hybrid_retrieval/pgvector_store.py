@@ -108,7 +108,9 @@ def store_dense_index(
     return {
         "status": "success", "storage_backend": "pgvector", "schema": schema,
         "unit_count": len(rows), "embedding_dimension": dimension,
-        "embedding_model": manifest["embedding_model"], "exact_cosine_search": True,
+        "embedding_model": manifest["embedding_model"],
+        "evidence_source": manifest.get("evidence_source", "knowledge_units"),
+        "exact_cosine_search": True,
     }
 
 

@@ -30,6 +30,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index", type=Path, required=True, help="本地 hybrid-retrieval-index.v1 目录")
     parser.add_argument("--schema", required=True, help="已导入的 pgvector schema")
+    parser.add_argument(
+        "--evidence-source", choices=("knowledge_units", "facts"), default="knowledge_units",
+        help="互斥实验证据源；必须与本地索引及 pgvector 清单类型一致",
+    )
     parser.add_argument("--base-url", default=os.environ.get("XIAORAG_LLM_BASE_URL"), help="OpenAI 兼容 /v1 地址")
     parser.add_argument("--model", default=os.environ.get("XIAORAG_LLM_MODEL"), help="规划／复核／回答共用模型名")
     parser.add_argument("--api-key-env", default="XIAORAG_LLM_API_KEY", help="只指定 API key 的环境变量名")
@@ -94,6 +98,7 @@ def _new_session(args: argparse.Namespace, index_id: str) -> ConversationSession
 def _trace(result: dict) -> None:
     view = {
         "session_id": result.get("session_id"),
+        "evidence_source": result.get("evidence_source"),
         "status": result.get("status"),
         "stop_reason": result.get("stop_reason"),
         "search_call_count": result.get("search_call_count"),
@@ -133,6 +138,7 @@ def main() -> int:
         service = EvidenceTaskService(
             retrieval, index_id=index_id, reranker=reranker, rerank_k=args.rerank_k,
             accepted_quality_statuses=args.accept_quality or ("pass",),
+            evidence_source=args.evidence_source,
         )
         client = OpenAICompatibleChatClient(
             base_url=args.base_url, model=args.model, api_key_env=args.api_key_env,

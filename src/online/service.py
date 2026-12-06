@@ -17,6 +17,7 @@ from .planning import validate_query_plan
 
 
 TASK_CONTEXT_SCHEMA = "task-context.v1"
+EVIDENCE_SOURCES = {"knowledge_units", "facts"}
 _QUALITY_STATUSES = {"pass", "review", "fail", "unknown"}
 _RETRIEVAL_FIELDS = (
     "mode", "rank", "score", "cosine_distance", "rrf_score", "rrf_rank",
@@ -43,12 +44,26 @@ class EvidenceTaskService:
     def __init__(
         self, session, *, index_id: str, reranker=None, rerank_k: int = 30,
         accepted_quality_statuses: Iterable[str] = ("pass",),
+        evidence_source: str = "knowledge_units",
     ) -> None:
         if not isinstance(index_id, str) or not index_id.strip():
             raise ValueError("online_index_id_required")
+        if evidence_source not in EVIDENCE_SOURCES:
+            raise ValueError("evidence_source_must_be_knowledge_units_or_facts")
         catalog = getattr(session, "units_by_id", None)
         if not isinstance(catalog, dict) or not catalog:
             raise ValueError("evidence_session_requires_nonempty_unit_catalog")
+        manifest = getattr(session, "local_manifest", None)
+        if isinstance(manifest, Mapping) and manifest.get(
+            "evidence_source", "knowledge_units",
+        ) != evidence_source:
+            raise ValueError("evidence_source_does_not_match_index_manifest")
+        expected_schemas = (
+            {"retrieval-fact.v1"} if evidence_source == "facts"
+            else {"retrieval-unit.v1", "retrieval-asset-search.v1"}
+        )
+        if any(unit.get("schema_version") not in expected_schemas for unit in catalog.values()):
+            raise ValueError("evidence_source_does_not_match_unit_catalog_schema")
         if type(rerank_k) is not int or rerank_k < 1:
             raise ValueError("rerank_k_must_be_positive_integer")
         qualities = set(accepted_quality_statuses)
@@ -56,6 +71,7 @@ class EvidenceTaskService:
             raise ValueError("accepted_quality_statuses_must_be_nonempty_and_exclude_fail")
         self.session = session
         self.index_id = index_id.strip()
+        self.evidence_source = evidence_source
         self.reranker = reranker
         self.rerank_k = rerank_k
         self.accepted_quality_statuses = tuple(sorted(qualities))
@@ -149,6 +165,23 @@ class EvidenceTaskService:
         if not pages and not any(ref.get("page_number") is not None for ref in refs):
             return None, "source_page_missing"
         is_asset = hit.get("record_type") == "asset"
+        is_fact = self.evidence_source == "facts"
+        if is_fact:
+            if (
+                hit.get("fact_id") != unit_id
+                or not isinstance(hit.get("source_unit_id"), str)
+                or not hit.get("source_unit_id")
+                or hit.get("derivation") != "derived_fact_text_not_original_body"
+            ):
+                return None, "fact_source_binding_missing"
+            source_evidence = hit.get("source_evidence")
+            source_evidence_ids = hit.get("source_evidence_ids")
+            if (
+                not isinstance(source_evidence, list) or not source_evidence
+                or not isinstance(source_evidence_ids, list) or not source_evidence_ids
+                or len(source_evidence) != len(source_evidence_ids)
+            ):
+                return None, "fact_source_evidence_missing"
         if is_asset:
             caption = hit.get("search_text")
             assets = hit.get("asset_refs")
@@ -177,7 +210,8 @@ class EvidenceTaskService:
             "unit_id": unit_id,
             "source_unit_id": hit.get("source_unit_id", unit_id),
             "parent_id": hit.get("parent_id"),
-            "record_type": "asset" if is_asset else "text",
+            "record_type": "asset" if is_asset else ("fact" if is_fact else "text"),
+            "evidence_origin": "derived_fact_text" if is_fact else "original_document_text",
             "body_text": body,
             "context_prefix": hit.get("context_prefix", ""),
             "title_path": deepcopy(hit.get("title_path") or []),
@@ -190,6 +224,11 @@ class EvidenceTaskService:
             "search_text": hit.get("search_text") if is_asset else None,
             "search_text_origin": hit.get("search_text_origin") if is_asset else None,
             "search_text_sources": deepcopy(hit.get("search_text_sources") or []) if is_asset else [],
+            "derivation": hit.get("derivation") if is_fact else None,
+            "source_evidence_ids": deepcopy(hit.get("source_evidence_ids") or []) if is_fact else [],
+            "source_evidence": deepcopy(hit.get("source_evidence") or []) if is_fact else [],
+            "extractor_id": hit.get("extractor_id") if is_fact else None,
+            "profile_id": hit.get("profile_id") if is_fact else None,
             "retrieval": _retrieval_audit(hit),
             "security_checked": True,
             "source_verified": True,
@@ -440,6 +479,7 @@ class EvidenceTaskService:
             "schema_version": TASK_CONTEXT_SCHEMA,
             "task_id": "task_" + uuid4().hex,
             "index_id": self.index_id,
+            "evidence_source": self.evidence_source,
             "status": status,
             "query_plan": deepcopy(plan),
             "evidence": evidence_rows,

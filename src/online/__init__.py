@@ -31,11 +31,11 @@ from .planner import (
     validate_evidence_review,
 )
 from .planning import QUERY_PLAN_SCHEMA, TASK_TYPES, build_query_plan, validate_query_plan
-from .service import TASK_CONTEXT_SCHEMA, EvidenceTaskService
+from .service import EVIDENCE_SOURCES, TASK_CONTEXT_SCHEMA, EvidenceTaskService
 from .snapshot import fingerprint_index
 
 __all__ = [
-    "QUERY_PLAN_SCHEMA", "TASK_CONTEXT_SCHEMA", "TASK_TYPES",
+    "QUERY_PLAN_SCHEMA", "TASK_CONTEXT_SCHEMA", "TASK_TYPES", "EVIDENCE_SOURCES",
     "EVIDENCE_REVIEW_SCHEMA", "REVIEW_STATUSES", "CHAT_ANSWER_SCHEMA",
     "CHAT_TURN_RESULT_SCHEMA", "SESSION_SCHEMA", "TURN_SCHEMA", "SUMMARY_SCHEMA",
     "DOCUMENT_CONTEXT_TOOL_SCHEMA", "execute_document_context_tool",

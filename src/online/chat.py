@@ -88,6 +88,7 @@ class AdaptiveChatEngine:
         return {
             "schema_version": CHAT_TURN_RESULT_SCHEMA,
             "question": question,
+            "evidence_source": getattr(self.service, "evidence_source", "knowledge_units"),
             "status": "insufficient",
             "answer": "",
             "stop_reason": "not_started",

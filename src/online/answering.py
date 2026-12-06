@@ -11,7 +11,8 @@ CHAT_ANSWER_SCHEMA = "chat-answer.v1"
 
 
 ANSWER_SYSTEM_PROMPT = """你是基于文档证据的回答器。
-只能依据输入 evidence 中的正文或显式图题回答；历史摘要和检索分数都不是事实来源。
+只能依据输入 evidence 中的正文、派生事实或显式图题回答；历史摘要和检索分数都不是事实来源。
+record_type=fact 且 evidence_origin=derived_fact_text 时，文本是从源知识单元派生的事实而非原文；只能按该实验证据作答，不得把它表述为逐字原文。
 回答用户实际问题，保留条件、时间、版本、单位和例外，不补全文档没有的信息。
 answer_mode=answered 时可以正常回答；answer_mode=partial 时必须明确证据不完整和剩余缺口，不得给完整确定性结论。
 在 answer 中用 [evidence_id] 标注支持相关陈述的证据，并在 evidence_ids 数组列出实际使用的 ID。
