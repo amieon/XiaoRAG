@@ -127,7 +127,7 @@ class RuntimePoolTests(unittest.TestCase):
         self.assertNotIn("error_type", events[-2])
         self.assertTrue(pool.report["gpu_memory_trace"])
         self.assertFalse(pool.report["gpu_cache_cleanup"])
-        self.assertEqual(pool.report["gpu_cache_cleanup_scope"], "both")
+        self.assertEqual(pool.report["gpu_cache_cleanup_scope"], "parent")
         pool.close()
 
     def test_trace_probe_failure_does_not_change_page_result(self):

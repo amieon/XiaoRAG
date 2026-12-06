@@ -28,6 +28,6 @@
   "gpu_free_margin_mb": 4096,
   "gpu_worker_floor_mb": 2048,
   "gpu_cache_cleanup": false,
-  "gpu_cache_cleanup_scope": "both",
+  "gpu_cache_cleanup_scope": "parent",
   "gpu_memory_trace": false
 }

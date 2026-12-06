@@ -75,7 +75,7 @@ class ParserConfig:
     gpu_worker_floor_mb: int = 2048
     # 默认可选实验开关：不牺牲常驻模型吞吐，只有显式开启才逐页清缓存／采样。
     gpu_cache_cleanup: bool = False
-    gpu_cache_cleanup_scope: str = "both"
+    gpu_cache_cleanup_scope: str = "parent"
     gpu_memory_trace: bool = False
 
     def __post_init__(self) -> None:

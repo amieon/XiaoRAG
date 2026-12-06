@@ -231,7 +231,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--gpu-cache-cleanup-scope", choices=("both", "parent", "worker"),
-        help="仅传给 parse：限制缓存清理作用于父进程、OCR 子进程或两者",
+        help="仅传给 parse：限制缓存清理作用于父进程、OCR 子进程或两者；默认 parent",
     )
     parser.add_argument(
         "--gpu-memory-trace", action="store_true",

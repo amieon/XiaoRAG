@@ -41,7 +41,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--gpu-cache-cleanup-scope", choices=("both", "parent", "worker"),
-        help="缓存清理作用域：父进程、OCR 子进程或两者；默认 both",
+        help="缓存清理作用域：父进程、OCR 子进程或两者；默认 parent",
     )
     parser.add_argument(
         "--gpu-memory-trace", action="store_true",
