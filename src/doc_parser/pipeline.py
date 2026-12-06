@@ -75,6 +75,7 @@ class ParserConfig:
     gpu_worker_floor_mb: int = 2048
     # 默认可选实验开关：不牺牲常驻模型吞吐，只有显式开启才逐页清缓存／采样。
     gpu_cache_cleanup: bool = False
+    gpu_cache_cleanup_scope: str = "both"
     gpu_memory_trace: bool = False
 
     def __post_init__(self) -> None:
@@ -107,6 +108,8 @@ class ParserConfig:
         for name in ("gpu_cache_cleanup", "gpu_memory_trace"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
+        if self.gpu_cache_cleanup_scope not in {"both", "parent", "worker"}:
+            raise ValueError("gpu_cache_cleanup_scope must be both, parent, or worker")
         for name in (
             "ocr_pixel_limits", "table_pixel_limits", "formula_pixel_limits",
             "chart_pixel_limits", "seal_pixel_limits",

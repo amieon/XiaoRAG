@@ -456,6 +456,7 @@ def run_folder(
         return summary
 
     cpu_workers = resolve_cpu_workers(config.cpu_workers, len(files))
+    manifest: dict[str, Any] | None = None
     try:
         if cpu_workers == 1:
             summaries = [process(source) for source in files]
@@ -463,34 +464,52 @@ def run_folder(
             with ThreadPoolExecutor(max_workers=cpu_workers, thread_name_prefix="document-cpu") as executor:
                 # executor.map 按输入顺序返回；各文档写不同目录，无需全局输出锁。
                 summaries = list(executor.map(process, files))
+
+        counts = {
+            status: sum(item.get("status") == status for item in summaries)
+            for status in ("success", "failed", "unsupported")
+        }
+        status = "success" if counts["failed"] == 0 else "partial" if counts["success"] else "failed"
+        owns_pool = runtime_pool is None and shared_pool is not None
+        manifest = {
+            "schema_version": BATCH_SCHEMA_VERSION,
+            "status": status,
+            "pipeline": PIPELINE_VERSION,
+            "input_root": str(source_root),
+            "file_count": len(files),
+            "counts": counts,
+            "prepare_only": prepare_only,
+            "knowledge_build": "scripts/build_chunks_batch.py",
+            "parallelism": {
+                "cpu_worker_count": cpu_workers,
+                "gpu": shared_pool.parallelism_report() if shared_pool is not None else {
+                    "worker_count": 0, "reason": "no_visual_page_required_models",
+                },
+            },
+            # 先落盘再关闭原生模型；若关闭阶段进程崩溃，pending 会保留全部页级 trace。
+            "runtime_shutdown": (
+                "pending" if owns_pool else "external_runtime" if shared_pool is not None else "not_required"
+            ),
+            "config": config.to_dict(),
+            "files": summaries,
+        }
+        _write_json(output / "batch-manifest.json", manifest)
     finally:
         if runtime_pool is None and shared_pool is not None:
-            shared_pool.close()
+            try:
+                shared_pool.close()
+            except Exception as exc:
+                if manifest is not None:
+                    manifest["runtime_shutdown"] = "failed"
+                    manifest["runtime_shutdown_error"] = {
+                        "error_type": type(exc).__name__, "error": str(exc),
+                    }
+                    _write_json(output / "batch-manifest.json", manifest)
+                raise
 
-    counts = {
-        status: sum(item.get("status") == status for item in summaries)
-        for status in ("success", "failed", "unsupported")
-    }
-    status = "success" if counts["failed"] == 0 else "partial" if counts["success"] else "failed"
-    manifest = {
-        "schema_version": BATCH_SCHEMA_VERSION,
-        "status": status,
-        "pipeline": PIPELINE_VERSION,
-        "input_root": str(source_root),
-        "file_count": len(files),
-        "counts": counts,
-        "prepare_only": prepare_only,
-        "knowledge_build": "scripts/build_chunks_batch.py",
-        "parallelism": {
-            "cpu_worker_count": cpu_workers,
-            "gpu": shared_pool.parallelism_report() if shared_pool is not None else {
-                "worker_count": 0, "reason": "no_visual_page_required_models",
-            },
-        },
-        "config": config.to_dict(),
-        "files": summaries,
-    }
-    _write_json(output / "batch-manifest.json", manifest)
+    if manifest["runtime_shutdown"] == "pending":
+        manifest["runtime_shutdown"] = "completed"
+        _write_json(output / "batch-manifest.json", manifest)
     return manifest
 
 

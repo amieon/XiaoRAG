@@ -135,8 +135,11 @@ class PaddleModelBackend:
                     os.environ,
                     PYTHONUNBUFFERED="1",
                     PYTHONIOENCODING="utf-8",
-                    # 子进程是独立 CUDA 上下文，必须显式继承同一实验开关。
-                    XIAORAG_GPU_CACHE_CLEANUP="1" if config.gpu_cache_cleanup else "0",
+                    # 子进程是独立 CUDA 上下文；parent／worker 作用域用于定位原生库问题。
+                    XIAORAG_GPU_CACHE_CLEANUP=(
+                        "1" if config.gpu_cache_cleanup
+                        and config.gpu_cache_cleanup_scope in {"both", "worker"} else "0"
+                    ),
                 ),
             )
             ready = _read_response(
@@ -216,6 +219,7 @@ class PaddleModelBackend:
     def close(self) -> None:
         worker = getattr(self, "worker", None)
         if worker is not None:
+            print("[runtime] stopping light OCR worker", file=sys.stderr, flush=True)
             if worker.poll() is None:
                 try:
                     worker.stdin.write(b'{"stop":true}\n')
@@ -224,6 +228,11 @@ class PaddleModelBackend:
                 except (BrokenPipeError, OSError, subprocess.TimeoutExpired):
                     worker.kill()
                     worker.wait()
+            print(
+                f"[runtime] light OCR worker returncode={worker.poll()}",
+                file=sys.stderr,
+                flush=True,
+            )
             for stream in (worker.stdin, worker.stdout):
                 if stream:
                     try:
@@ -231,8 +240,14 @@ class PaddleModelBackend:
                     except OSError:
                         pass
         self.worker = None
-        self.layout_model = None
-        self.vlm_model = None
+        if self.layout_model is not None:
+            print("[runtime] releasing layout model", file=sys.stderr, flush=True)
+            self.layout_model = None
+            print("[runtime] layout model released", file=sys.stderr, flush=True)
+        if self.vlm_model is not None:
+            print("[runtime] releasing VLM model", file=sys.stderr, flush=True)
+            self.vlm_model = None
+            print("[runtime] VLM model released", file=sys.stderr, flush=True)
 
 
 class PageRuntime:
@@ -249,7 +264,10 @@ class PageRuntime:
             try:
                 return self.parser.parse_image(*args, **kwargs)
             finally:
-                if self.config.gpu_cache_cleanup:
+                if (
+                    self.config.gpu_cache_cleanup
+                    and self.config.gpu_cache_cleanup_scope in {"both", "parent"}
+                ):
                     try:
                         # parse_image 已返回／抛出，其局部临时对象先离开作用域再回收。
                         self.backend.cleanup_gpu_cache()

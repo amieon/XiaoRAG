@@ -40,6 +40,10 @@ def main() -> int:
         help="实验：每页后回收父进程及 OCR 子进程的空闲 Paddle 缓存；默认关闭",
     )
     parser.add_argument(
+        "--gpu-cache-cleanup-scope", choices=("both", "parent", "worker"),
+        help="缓存清理作用域：父进程、OCR 子进程或两者；默认 both",
+    )
+    parser.add_argument(
         "--gpu-memory-trace", action="store_true",
         help="实验：用 nvidia-smi 记录每页前后物理显存；默认关闭",
     )
@@ -57,6 +61,7 @@ def main() -> int:
             "gpu_workers": args.gpu_workers,
             "max_gpu_workers": args.max_gpu_workers,
             "gpu_free_margin_mb": args.gpu_free_margin_mb,
+            "gpu_cache_cleanup_scope": args.gpu_cache_cleanup_scope,
         }.items() if value is not None
     }
     if args.gpu_cache_cleanup:

@@ -107,6 +107,7 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(manifest["counts"]["success"], 3)
         self.assertEqual(manifest["counts"]["unsupported"], 1)
         self.assertEqual(manifest["parallelism"]["gpu"]["worker_count"], 0)
+        self.assertEqual(manifest["runtime_shutdown"], "not_required")
         text_ir = DocumentIR.from_dict(json.loads(
             (output / "documents/a.txt/results/document.json").read_text(encoding="utf-8")
         ))
@@ -132,12 +133,54 @@ class OrchestrationTests(unittest.TestCase):
         self.assertTrue(owner.closed)
         self.assertEqual(len(owner.page_calls), 2)
         self.assertEqual(manifest["parallelism"]["gpu"]["mode"], "fake")
+        self.assertEqual(manifest["runtime_shutdown"], "completed")
+        self.assertEqual(
+            json.loads((output / "batch-manifest.json").read_text(encoding="utf-8"))["runtime_shutdown"],
+            "completed",
+        )
         for relative in ("one.png", "nested/two.png"):
             path = output / "documents" / relative / "results/document.json"
             payload = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(payload["pages"][0]["blocks"][0]["text"], "fake:0001.png")
             self.assertIn(Path(relative).name, payload["source_path"])
             self.assertFalse((output / "documents" / relative / "results/knowledge-units").exists())
+
+    def test_batch_manifest_is_pending_on_disk_before_pool_close(self):
+        self._image(self.inputs / "one.png")
+        owner = type("PoolOwner", (), {
+            "created": 0, "closed": False, "page_calls": [], "output": self.root / "out",
+            "during_close": None,
+        })()
+
+        class InspectingPool(FakePool):
+            def close(self):
+                path = self.owner.output / "batch-manifest.json"
+                self.owner.during_close = json.loads(path.read_text(encoding="utf-8"))
+                super().close()
+
+        manifest = run_folder(self.inputs, owner.output, runtime_pool_factory=lambda: InspectingPool(owner))
+        self.assertEqual(owner.during_close["runtime_shutdown"], "pending")
+        self.assertEqual(owner.during_close["files"][0]["status"], "success")
+        self.assertEqual(manifest["runtime_shutdown"], "completed")
+
+    def test_close_failure_preserves_batch_results_and_trace_report(self):
+        self._image(self.inputs / "one.png")
+        owner = type("PoolOwner", (), {"created": 0, "closed": False, "page_calls": []})()
+        output = self.root / "out"
+
+        class FailingClosePool(FakePool):
+            def close(self):
+                raise RuntimeError("simulated close failure")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated close failure"):
+            run_folder(self.inputs, output, runtime_pool_factory=lambda: FailingClosePool(owner))
+
+        manifest = json.loads((output / "batch-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["status"], "success")
+        self.assertEqual(manifest["runtime_shutdown"], "failed")
+        self.assertEqual(manifest["runtime_shutdown_error"]["error_type"], "RuntimeError")
+        self.assertEqual(manifest["parallelism"]["gpu"]["mode"], "fake")
+        self.assertTrue((output / "documents/one.png/results/document.json").is_file())
 
     def test_page_assets_are_rebased_for_document_ir_without_rewriting_page_result(self):
         self._image(self.inputs / "one.png")

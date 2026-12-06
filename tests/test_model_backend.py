@@ -65,22 +65,34 @@ class ModelBackendEncodingTests(unittest.TestCase):
             _read_response(io.BytesIO(response + b"\n"), timeout=2)
 
     def test_worker_process_uses_binary_pipes_and_utf8_environment(self):
-        for enabled in (False, True):
-            with self.subTest(gpu_cache_cleanup=enabled):
+        cases = (
+            (False, "both", "0"),
+            (True, "both", "1"),
+            (True, "parent", "0"),
+            (True, "worker", "1"),
+        )
+        for enabled, scope, expected in cases:
+            with self.subTest(gpu_cache_cleanup=enabled, gpu_cache_cleanup_scope=scope):
                 worker = FakeWorker(b'{"event":"READY"}\n')
                 fake_paddlex = SimpleNamespace(create_model=lambda **kwargs: object())
                 with tempfile.TemporaryDirectory() as temp, \
                         patch.dict(sys.modules, {"paddlex": fake_paddlex}), \
                         patch("doc_parser.model_backend.subprocess.Popen", return_value=worker) as popen:
-                    backend = PaddleModelBackend(temp, ParserConfig(gpu_cache_cleanup=enabled))
+                    backend = PaddleModelBackend(temp, ParserConfig(
+                        gpu_cache_cleanup=enabled, gpu_cache_cleanup_scope=scope,
+                    ))
                     kwargs = popen.call_args.kwargs
                     self.assertNotIn("text", kwargs)
                     self.assertNotIn("encoding", kwargs)
                     self.assertEqual(kwargs["env"]["PYTHONIOENCODING"], "utf-8")
                     self.assertEqual(kwargs["env"]["FLAGS_allocator_strategy"], "naive_best_fit")
-                    self.assertEqual(kwargs["env"]["XIAORAG_GPU_CACHE_CLEANUP"], "1" if enabled else "0")
+                    self.assertEqual(kwargs["env"]["XIAORAG_GPU_CACHE_CLEANUP"], expected)
                     backend.close()
                 self.assertEqual(worker.stdin.getvalue(), b'{"stop":true}\n')
+
+    def test_invalid_cleanup_scope_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "gpu_cache_cleanup_scope"):
+            ParserConfig(gpu_cache_cleanup=True, gpu_cache_cleanup_scope="everything")
 
     def test_cleanup_collects_garbage_before_emptying_paddle_cache(self):
         empty_cache = Mock()
@@ -107,9 +119,9 @@ class ModelBackendEncodingTests(unittest.TestCase):
 
 class PageRuntimeCleanupTests(unittest.TestCase):
     @staticmethod
-    def runtime(*, enabled: bool, parser, cleanup):
+    def runtime(*, enabled: bool, parser, cleanup, scope: str = "both"):
         runtime = PageRuntime.__new__(PageRuntime)
-        runtime.config = ParserConfig(gpu_cache_cleanup=enabled)
+        runtime.config = ParserConfig(gpu_cache_cleanup=enabled, gpu_cache_cleanup_scope=scope)
         runtime.backend = SimpleNamespace(cleanup_gpu_cache=cleanup)
         runtime.parser = SimpleNamespace(parse_image=parser)
         runtime.lock = threading.Lock()
@@ -128,6 +140,16 @@ class PageRuntimeCleanupTests(unittest.TestCase):
         runtime = self.runtime(enabled=True, parser=parser, cleanup=cleanup)
         self.assertEqual(runtime.parse_page(page_no=1), "page-result")
         cleanup.assert_called_once_with()
+
+    def test_parent_cleanup_respects_scope(self):
+        for scope, expected_calls in (("both", 1), ("parent", 1), ("worker", 0)):
+            with self.subTest(scope=scope):
+                cleanup = Mock()
+                runtime = self.runtime(
+                    enabled=True, parser=Mock(return_value="page"), cleanup=cleanup, scope=scope,
+                )
+                self.assertEqual(runtime.parse_page(page_no=1), "page")
+                self.assertEqual(cleanup.call_count, expected_calls)
 
     def test_cleanup_failure_does_not_mask_original_oom(self):
         cleanup = Mock(side_effect=RuntimeError("cleanup failed"))

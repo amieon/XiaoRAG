@@ -52,6 +52,8 @@ def build_stage_commands(args: argparse.Namespace, output: Path) -> list[tuple[s
     ):
         if enabled:
             parse.append(flag)
+    if args.gpu_cache_cleanup_scope is not None:
+        parse.extend(["--gpu-cache-cleanup-scope", args.gpu_cache_cleanup_scope])
     if args.prepare_only:
         parse.append("--prepare-only")
 
@@ -226,6 +228,10 @@ def main() -> None:
     parser.add_argument(
         "--gpu-cache-cleanup", action="store_true",
         help="仅传给 parse：每页后清理父进程与 OCR 子进程的空闲 Paddle 缓存",
+    )
+    parser.add_argument(
+        "--gpu-cache-cleanup-scope", choices=("both", "parent", "worker"),
+        help="仅传给 parse：限制缓存清理作用于父进程、OCR 子进程或两者",
     )
     parser.add_argument(
         "--gpu-memory-trace", action="store_true",

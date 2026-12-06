@@ -103,6 +103,7 @@ class PageRuntimePool:
             "free_margin_mb": config.gpu_free_margin_mb,
             "worker_floor_mb": config.gpu_worker_floor_mb,
             "gpu_cache_cleanup": config.gpu_cache_cleanup,
+            "gpu_cache_cleanup_scope": config.gpu_cache_cleanup_scope,
             "gpu_memory_trace": config.gpu_memory_trace,
             "events": [],
         }
@@ -246,9 +247,13 @@ class PageRuntimePool:
 
     def _close_runtimes(self) -> None:
         first_error = None
-        for runtime in reversed(self._runtimes):
+        for index in range(len(self._runtimes) - 1, -1, -1):
+            runtime = self._runtimes[index]
+            # 原生库崩溃无法被 Python 捕获；最后一条关闭日志用于定位具体 worker。
+            print(f"[runtime] closing worker {index}", file=sys.stderr, flush=True)
             try:
                 runtime.close()
+                print(f"[runtime] worker {index} closed", file=sys.stderr, flush=True)
             except Exception as exc:  # 保证其余模型和 OCR 子进程仍能释放。
                 if first_error is None:
                     first_error = exc

@@ -50,6 +50,7 @@ def options(tmp_path: Path, **overrides):
         "cpu_workers": 1,
         "gpu_workers": 0,
         "gpu_cache_cleanup": False,
+        "gpu_cache_cleanup_scope": None,
         "gpu_memory_trace": False,
         "prepare_only": False,
     }
@@ -130,11 +131,15 @@ def test_runner_can_isolate_ocr_interpreter_without_changing_other_stages(tmp_pa
 def test_gpu_experiment_flags_are_forwarded_only_to_parse(tmp_path, monkeypatch):
     calls, fake_run = fake_successful_stages(tmp_path)
     monkeypatch.setattr(runner.subprocess, "run", fake_run)
-    runner.run_pipeline(options(tmp_path, gpu_cache_cleanup=True, gpu_memory_trace=True))
+    runner.run_pipeline(options(
+        tmp_path, gpu_cache_cleanup=True, gpu_cache_cleanup_scope="worker", gpu_memory_trace=True,
+    ))
 
     assert "--gpu-cache-cleanup" in calls[0]
+    assert calls[0][calls[0].index("--gpu-cache-cleanup-scope") + 1] == "worker"
     assert "--gpu-memory-trace" in calls[0]
     assert all("--gpu-cache-cleanup" not in command for command in calls[1:])
+    assert all("--gpu-cache-cleanup-scope" not in command for command in calls[1:])
     assert all("--gpu-memory-trace" not in command for command in calls[1:])
 
 
