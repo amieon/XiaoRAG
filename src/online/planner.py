@@ -8,6 +8,7 @@ from typing import Any, Mapping, Sequence
 from .context_views import context_review_view
 from .model_client import ModelCallBudget, OpenAICompatibleChatClient, complete_json
 from .planning import TASK_TYPES, canonical_plan_json, validate_query_plan
+from .prompt_guards import UNTRUSTED_INPUT_NOTICE
 from .query_cleaning import QueryRejectedError, sanitize_query_text
 
 
@@ -89,7 +90,8 @@ def query_signature(plan: Mapping[str, Any]) -> set[tuple[str, tuple[str, ...]]]
     }
 
 
-PLANNER_SYSTEM_PROMPT = """你是文档证据规划器，不是回答器。
+PLANNER_SYSTEM_PROMPT = (
+    """你是文档证据规划器，不是回答器。
 根据最新用户问题和有限对话历史，把指代改写为独立问题，并输出 query-plan.v1 JSON。
 固定的是协议，不是任务内容：证据组数量和查询可按需组合。无法归类时 task_type 使用 generic，并显式给证据组。
 比较任务至少两个 required 对称组；多跳任务用 depends_on 表示新计划内部依赖。
@@ -126,6 +128,9 @@ PLANNER_SYSTEM_PROMPT = """你是文档证据规划器，不是回答器。
 }
 task_type 只能是 generic、simple_fact、semantic、exact_field、table、comparison、multi_hop。
 不得省略或改写 schema_version，不得把 query-plan.v1 放进其他字段。"""
+    + "\n"
+    + UNTRUSTED_INPUT_NOTICE
+)
 
 
 class QueryPlanner:
@@ -212,7 +217,8 @@ def validate_evidence_review(value: Any) -> dict[str, Any]:
     return result
 
 
-REVIEWER_SYSTEM_PROMPT = """你是证据复核器，不是最终回答器。
+REVIEWER_SYSTEM_PROMPT = (
+    """你是证据复核器，不是最终回答器。
 阅读所有已保留证据、各轮覆盖和缺口，判断当前证据能否支持用户问题。
 record_type=fact 的内容是源知识单元的派生事实而非逐字原文；复核时不得把它当作额外的独立原文佐证。
 status 只能是 ready、need_more、clarify、impossible：
@@ -266,6 +272,9 @@ need_more 时严格采用以下字段形状，查询文字和证据组按实际�
   }
 }
 不得省略或改写 schema_version，不得用 decision 替代 status。"""
+    + "\n"
+    + UNTRUSTED_INPUT_NOTICE
+)
 
 
 class EvidenceReviewer:

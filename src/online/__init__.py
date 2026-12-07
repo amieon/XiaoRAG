@@ -32,6 +32,7 @@ from .planner import (
 )
 from .conflicts import CONFLICT_SCHEMA, detect_conflicts
 from .planning import QUERY_PLAN_SCHEMA, TASK_TYPES, build_query_plan, validate_query_plan
+from .prompt_guards import UNTRUSTED_INPUT_NOTICE
 from .query_cleaning import (
     QUERY_CLEANING_SCHEMA,
     QueryRejectedError,
@@ -58,6 +59,7 @@ __all__ = [
     "ConversationSession", "principal_scope_hash", "evidence_prompt_view",
     "context_review_view", "fingerprint_index",
     "CONFLICT_SCHEMA", "detect_conflicts", "QUERY_CLEANING_SCHEMA",
+    "UNTRUSTED_INPUT_NOTICE",
     "QueryRejectedError", "detect_prompt_injection", "extract_query_hints",
     "normalize_query_text", "sanitize_query_text", "sanitize_user_query",
 ]

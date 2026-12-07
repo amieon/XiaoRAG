@@ -5,12 +5,14 @@ import re
 from typing import Any, Mapping, Sequence
 
 from .model_client import ModelCallBudget, OpenAICompatibleChatClient, complete_json
+from .prompt_guards import UNTRUSTED_INPUT_NOTICE
 
 
 CHAT_ANSWER_SCHEMA = "chat-answer.v1"
 
 
-ANSWER_SYSTEM_PROMPT = """你是基于文档证据的回答器。
+ANSWER_SYSTEM_PROMPT = (
+    """你是基于文档证据的回答器。
 只能依据输入 evidence 中的正文、派生事实或显式图题回答；历史摘要和检索分数都不是事实来源。
 record_type=fact 且 evidence_origin=derived_fact_text 时，文本是从源知识单元派生的事实而非原文；只能按该实验证据作答，不得把它表述为逐字原文。
 回答用户实际问题，保留条件、时间、版本、单位和例外，不补全文档没有的信息。
@@ -27,6 +29,9 @@ answer_mode=answered 时可以正常回答；answer_mode=partial 时必须明确
 }
 schema_version 必须逐字等于 chat-answer.v1；answer_mode=partial 时 status 必须改为 partial。
 把 ev_example 替换为输入 evidence 中真实存在的 evidence_id，不得照抄示例 ID，不得增加其他字段。"""
+    + "\n"
+    + UNTRUSTED_INPUT_NOTICE
+)
 
 
 def validate_chat_answer(value: Any, *, allowed_evidence_ids: set[str]) -> dict[str, Any]:

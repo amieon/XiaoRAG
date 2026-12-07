@@ -180,6 +180,12 @@ class ConversationSession:
             "evidence_ids": list(result.get("evidence_ids") or []),
             "plans": deepcopy_json(plans),
         }
+        if result.get("status") == "rejected":
+            # 被清洗或安全检查拒绝的问题单独留痕，便于统计命中码与发现新的绕过方式。
+            event["rejection"] = {
+                "error": result.get("error"),
+                "query_cleaning": deepcopy_json(result.get("query_cleaning") or {}),
+            }
         self.turns.append(event)
         self._append(event)
         return event
