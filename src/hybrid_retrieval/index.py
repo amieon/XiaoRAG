@@ -173,11 +173,25 @@ def build_index(
 
 
 def load_manifest(index_dir: str | Path) -> dict[str, Any]:
-    manifest = json.loads((Path(index_dir) / "manifest.json").read_text(encoding="utf-8-sig"))
+    root = Path(index_dir)
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8-sig"))
     if manifest.get("schema_version") != MANIFEST_SCHEMA or manifest.get("index_complete") is not True:
         raise ValueError("unsupported_or_incomplete_retrieval_index")
     if manifest.get("evidence_source", "knowledge_units") not in {"knowledge_units", "facts"}:
         raise ValueError("unsupported_index_evidence_source")
+    # 派生记录必须与清单一致：文件缺失、行数不符或混入其他 schema 都失败关闭。
+    table_row_count = manifest.get("table_row_count", 0)
+    if type(table_row_count) is not int or table_row_count < 0:
+        raise ValueError("invalid_index_table_row_count")
+    table_rows_path = root / "table-rows.jsonl"
+    if table_row_count and not table_rows_path.is_file():
+        raise ValueError("index_table_rows_missing")
+    if table_rows_path.is_file():
+        rows = read_jsonl(table_rows_path)
+        if len(rows) != table_row_count:
+            raise ValueError("index_table_row_count_mismatch")
+        if any(row.get("schema_version") != "retrieval-table-row.v1" for row in rows):
+            raise ValueError("index_table_rows_schema_invalid")
     return manifest
 
 
