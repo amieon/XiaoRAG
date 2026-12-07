@@ -5,6 +5,31 @@ from copy import deepcopy
 from typing import Any, Mapping, Sequence
 
 
+PROMPT_SOURCE_REF_LIMIT = 4
+_PROMPT_SOURCE_REF_KEYS = (
+    "block_id", "unit_id", "unit_index", "unit_type", "page_number",
+    "bbox", "polygon", "char_start", "char_end", "source_type", "confidence", "native_id",
+)
+
+
+def _prompt_source_refs(value: Any) -> tuple[list[dict[str, Any]], int]:
+    """只给模型必要定位；完整页面元数据和原始 source 保留在 TaskContext。"""
+    if not isinstance(value, list):
+        return [], 0
+    compact = []
+    for ref in value[:PROMPT_SOURCE_REF_LIMIT]:
+        if not isinstance(ref, Mapping):
+            continue
+        row = {
+            key: deepcopy(ref[key])
+            for key in _PROMPT_SOURCE_REF_KEYS
+            if key in ref and ref[key] is not None
+        }
+        if row:
+            compact.append(row)
+    return compact, max(0, len(value) - len(compact))
+
+
 def evidence_prompt_view(
     contexts: Sequence[Mapping[str, Any]], *, max_chars: int,
 ) -> dict[str, Any]:
@@ -36,6 +61,7 @@ def evidence_prompt_view(
             if used + cost > max_chars:
                 omitted.add(evidence_id)
                 continue
+            prompt_refs, omitted_ref_count = _prompt_source_refs(row.get("source_refs"))
             selected[evidence_id] = {
                 "evidence_id": evidence_id,
                 "document_id": row.get("document_id"),
@@ -49,7 +75,8 @@ def evidence_prompt_view(
                 "text": text,
                 "title_path": deepcopy(row.get("title_path") or []),
                 "page_numbers": deepcopy(row.get("page_numbers") or []),
-                "source_refs": deepcopy(row.get("source_refs") or []),
+                "source_refs": prompt_refs,
+                "source_ref_omitted_count": omitted_ref_count,
                 "quality_status": row.get("quality_status"),
             }
             used += cost

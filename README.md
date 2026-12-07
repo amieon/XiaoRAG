@@ -682,7 +682,7 @@ TaskContext 的 `status` 为 `sufficient`、`partial`、`insufficient` 或 `forb
   └─ 回答：只读取本轮各次 TaskContext 的保留证据，校验引用后输出
 ```
 
-实际检索次数由覆盖情况动态决定，硬预算由运行时固定。每次执行新计划前，`retrieval_call_upper_bound()` 计算该计划最坏检索调用数，与本轮已经发生的 `session.search()` 次数合并预检；不会等跨轮超支后才补记预算。每个用户问题还有独立的模型调用、估算／上报 token、证据组、Top-K、candidate_k、Context 字符和回答证据字符上限。模型纠错和滚动摘要也消耗同一个模型预算。
+实际检索次数由覆盖情况动态决定，硬预算由运行时固定。每次执行新计划前，`retrieval_call_upper_bound()` 计算该计划最坏检索调用数，与本轮已经发生的 `session.search()` 次数合并预检；不会等跨轮超支后才补记预算。每个用户问题还有独立的模型调用、估算／上报 token、证据组、Top-K、candidate_k、Context 字符和回答证据字符上限。模型纠错和滚动摘要也消耗同一个模型预算。`--evidence-view-chars` 统计正文／图题与 `context_prefix`；发给复核和回答模型的每条证据另只保留最多 4 个紧凑来源定位引用，不重复发送完整 `page_metadata`、原始 `source` 或页图引用，完整 `source_refs` 仍保存在 TaskContext 供审计。
 
 复核模型只输出 `evidence-review.v1`，不能自行执行搜索：
 

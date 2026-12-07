@@ -26,6 +26,7 @@ from online import (
     QueryPlanner,
     build_query_plan,
     complete_json,
+    evidence_prompt_view,
     parse_json_content,
     plan_from_review,
     principal_scope_hash,
@@ -435,6 +436,34 @@ def test_answer_contract_rejects_unknown_unlisted_duplicate_and_missing_citation
     for value, error in cases:
         with pytest.raises(ValueError, match=error):
             validate_chat_answer(value, allowed_evidence_ids={"ev_a", "ev_b"})
+
+
+def test_evidence_prompt_view_compacts_verbose_source_metadata_without_mutating_context():
+    refs = [{
+        "block_id": f"b{index}", "page_number": 1, "char_start": 0, "char_end": 2,
+        "page_metadata": {"large": "x" * 10000},
+        "source": {"text": "不应重复发送的原始块正文"},
+        "page_image_ref": {"path": "page.png"},
+    } for index in range(6)]
+    context = {
+        "evidence_source": "knowledge_units",
+        "evidence": [{
+            "evidence_id": "ev_a", "body_text": "正文", "context_prefix": "",
+            "source_refs": refs,
+        }],
+    }
+    view = evidence_prompt_view([context], max_chars=100)
+    row = view["evidence"][0]
+    assert len(row["source_refs"]) == 4
+    assert row["source_ref_omitted_count"] == 2
+    assert row["source_refs"][0] == {
+        "block_id": "b0", "page_number": 1, "char_start": 0, "char_end": 2,
+    }
+    serialized = json.dumps(row, ensure_ascii=False)
+    assert "page_metadata" not in serialized and "page_image_ref" not in serialized
+    assert "不应重复发送" not in serialized and "x" * 100 not in serialized
+    assert len(context["evidence"][0]["source_refs"]) == 6
+    assert context["evidence"][0]["source_refs"][0]["page_metadata"]["large"] == "x" * 10000
 
 
 def test_answerer_correction_and_runtime_answer_mode_gate():
