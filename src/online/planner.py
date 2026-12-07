@@ -94,7 +94,37 @@ PLANNER_SYSTEM_PROMPT = """你是文档证据规划器，不是回答器。
 比较任务至少两个 required 对称组；多跳任务用 depends_on 表示新计划内部依赖。
 只描述需要从文档获取的证据，不描述计算、写作或其他工具步骤。
 历史摘要只用于理解对话，不是事实证据。不要输出 principals、凭证、索引路径或额外字段。
-所有证据组必须真实必要，不为了凑数拆分。只输出 JSON 对象。"""
+所有证据组必须真实必要，不为了凑数拆分。只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。
+输出对象必须严格采用以下字段形状；示例中的查询文字按实际问题替换，schema_version 必须逐字等于 query-plan.v1：
+{
+  "schema_version": "query-plan.v1",
+  "query": "独立检索问题",
+  "task_type": "generic",
+  "document_ids": [],
+  "evidence_groups": [
+    {
+      "group_id": "g1",
+      "query": "独立检索问题",
+      "required": true,
+      "document_ids": [],
+      "depends_on": [],
+      "min_evidence_count": 1,
+      "min_document_count": 1,
+      "refill_queries": []
+    }
+  ],
+  "limits": {
+    "top_k": 10,
+    "candidate_k": 50,
+    "rrf_k": 60,
+    "dense_weight": 1.0,
+    "bm25_weight": 1.0,
+    "max_refill_rounds": 2,
+    "context_budget_chars": 12000
+  }
+}
+task_type 只能是 generic、simple_fact、semantic、exact_field、table、comparison、multi_hop。
+不得省略或改写 schema_version，不得把 query-plan.v1 放进其他字段。"""
 
 
 class QueryPlanner:
@@ -180,12 +210,57 @@ def validate_evidence_review(value: Any) -> dict[str, Any]:
 REVIEWER_SYSTEM_PROMPT = """你是证据复核器，不是最终回答器。
 阅读所有已保留证据、各轮覆盖和缺口，判断当前证据能否支持用户问题。
 record_type=fact 的内容是源知识单元的派生事实而非逐字原文；复核时不得把它当作额外的独立原文佐证。
-只输出 evidence-review.v1：
+status 只能是 ready、need_more、clarify、impossible：
 ready=可以回答；need_more=仍需新文档证据；clarify=必须先向用户澄清；impossible=在现有范围内无法继续。
 reason 必填。need_more 时必须给独立 query 和 new_evidence_groups，task_type 可用 generic。
 新组是新计划内部的证据需求，不得依赖旧计划 group_id；不得重复已有查询，不得根据检索分数判断正确性。
-ready 不需要 new_evidence_groups；clarify 必须给 clarification。
-不要输出自然语言答案、principals、凭证、索引路径或额外字段。只输出 JSON 对象。"""
+ready、impossible 不需要 new_evidence_groups；clarify 必须给 clarification。
+不要输出自然语言答案、principals、凭证、索引路径、decision 或额外字段。只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。
+schema_version 必须逐字等于 evidence-review.v1。ready 或 impossible 时严格采用以下字段形状：
+{
+  "schema_version": "evidence-review.v1",
+  "status": "ready",
+  "reason": "证据是否充分的理由",
+  "clarification": "",
+  "query": "",
+  "task_type": "generic",
+  "document_ids": [],
+  "new_evidence_groups": [],
+  "limits": {}
+}
+clarify 时使用相同字段形状，把 status 改为 clarify，并在 clarification 填写必须向用户提出的问题；new_evidence_groups 仍为空数组。
+need_more 时严格采用以下字段形状，查询文字和证据组按实际缺口替换：
+{
+  "schema_version": "evidence-review.v1",
+  "status": "need_more",
+  "reason": "仍缺少什么证据",
+  "clarification": "",
+  "query": "新的独立检索问题",
+  "task_type": "generic",
+  "document_ids": [],
+  "new_evidence_groups": [
+    {
+      "group_id": "g1",
+      "query": "新的独立检索问题",
+      "required": true,
+      "document_ids": [],
+      "depends_on": [],
+      "min_evidence_count": 1,
+      "min_document_count": 1,
+      "refill_queries": []
+    }
+  ],
+  "limits": {
+    "top_k": 10,
+    "candidate_k": 50,
+    "rrf_k": 60,
+    "dense_weight": 1.0,
+    "bm25_weight": 1.0,
+    "max_refill_rounds": 2,
+    "context_budget_chars": 12000
+  }
+}
+不得省略或改写 schema_version，不得用 decision 替代 status。"""
 
 
 class EvidenceReviewer:

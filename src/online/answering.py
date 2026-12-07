@@ -17,7 +17,15 @@ record_type=fact 且 evidence_origin=derived_fact_text 时，文本是从源知�
 answer_mode=answered 时可以正常回答；answer_mode=partial 时必须明确证据不完整和剩余缺口，不得给完整确定性结论。
 在 answer 中用 [evidence_id] 标注支持相关陈述的证据，并在 evidence_ids 数组列出实际使用的 ID。
 只能使用输入中存在的 evidence_id，至少引用一条。不要输出 QueryPlan、权限信息、凭证或额外字段。
-只输出 chat-answer.v1 JSON：schema_version、status、answer、evidence_ids。"""
+只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。status 必须与输入 answer_mode 完全一致，严格采用以下字段形状：
+{
+  "schema_version": "chat-answer.v1",
+  "status": "answered",
+  "answer": "基于证据的回答 [ev_example]",
+  "evidence_ids": ["ev_example"]
+}
+schema_version 必须逐字等于 chat-answer.v1；answer_mode=partial 时 status 必须改为 partial。
+把 ev_example 替换为输入 evidence 中真实存在的 evidence_id，不得照抄示例 ID，不得增加其他字段。"""
 
 
 def validate_chat_answer(value: Any, *, allowed_evidence_ids: set[str]) -> dict[str, Any]:

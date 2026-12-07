@@ -190,6 +190,10 @@ def test_planner_accepts_generic_and_runtime_document_scope_without_model_privil
     assert result["document_ids"] == ["doc1"]
     request_text = transport.payloads[0]["messages"][-1]["content"]
     assert "principals" not in request_text and "PGVECTOR_DSN" not in request_text
+    system_prompt = transport.payloads[0]["messages"][0]["content"]
+    assert '"schema_version": "query-plan.v1"' in system_prompt
+    assert '"evidence_groups": [' in system_prompt
+    assert '"limits": {' in system_prompt
 
     inherited = make_plan("继承运行时范围")
     inherited["document_ids"] = []
@@ -645,6 +649,13 @@ def test_real_planner_reviewer_answerer_classes_run_as_one_controlled_turn():
     assert result["status"] == "answered" and result["stop_reason"] == "ready"
     assert result["model_usage"]["used_calls"] == 3
     assert len(transport.payloads) == 3
+    reviewer_prompt = transport.payloads[1]["messages"][0]["content"]
+    assert '"schema_version": "evidence-review.v1"' in reviewer_prompt
+    assert '"new_evidence_groups": []' in reviewer_prompt
+    assert "不得用 decision 替代 status" in reviewer_prompt
+    answer_prompt = transport.payloads[-1]["messages"][0]["content"]
+    assert '"schema_version": "chat-answer.v1"' in answer_prompt
+    assert '"evidence_ids": ["ev_example"]' in answer_prompt
     answer_request = json.dumps(transport.payloads[-1], ensure_ascii=False)
     assert "allowed_principals" not in answer_request and "dsn" not in answer_request.casefold()
 
