@@ -257,6 +257,7 @@ def _parse_pipe(text: str) -> dict[str, Any] | None:
 
 def build_table_structure(
     cells: Any, *, fmt: str, header_detection: str = "explicit", warnings: Any = (),
+    source_row_numbers: Any = None,
 ) -> dict[str, Any]:
     """由已经确定行列与跨度的单元格构造并校验结构。
 
@@ -306,6 +307,10 @@ def build_table_structure(
         "cells": normalized,
         "warnings": list(warnings),
     }
+    if source_row_numbers is not None:
+        if not isinstance(source_row_numbers, (list, tuple)) or len(source_row_numbers) != row_count:
+            raise ValueError("table_structure_source_row_numbers_mismatch")
+        structure["source_row_numbers"] = [int(item) for item in source_row_numbers]
     return validate_table_structure(structure)
 
 
@@ -337,6 +342,14 @@ def validate_table_structure(value: Any) -> dict[str, Any]:
     header_row_count = value.get("header_row_count", 0)
     if type(header_row_count) is not int or not 0 <= header_row_count <= row_count:
         raise ValueError("table_structure_header_row_count_invalid")
+    source_row_numbers = value.get("source_row_numbers")
+    if source_row_numbers is not None:
+        if (
+            not isinstance(source_row_numbers, list)
+            or len(source_row_numbers) != row_count
+            or any(type(item) is not int for item in source_row_numbers)
+        ):
+            raise ValueError("table_structure_source_row_numbers_invalid")
     for cell in cells:
         if not isinstance(cell, dict):
             raise ValueError("table_structure_cell_requires_object")

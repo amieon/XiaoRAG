@@ -42,8 +42,8 @@ def _bounds(value: str) -> tuple[int, int, int, int]:
     return top, bottom, left, right
 
 
-def xlsx_sheet_cells(sheet: Any) -> tuple[list[dict[str, Any]], list[str], str]:
-    """返回（单元格, 告警, 表头检测方式）；行列索引是稠密的逻辑索引。"""
+def xlsx_sheet_cells(sheet: Any) -> tuple[list[dict[str, Any]], list[str], str, list[int]]:
+    """返回（单元格, 告警, 表头检测方式, 原始行号序列）；行列索引是稠密的逻辑索引。"""
     rows = sheet.get("rows")
     if not isinstance(rows, list):
         raise ValueError("native_sheet_requires_rows")
@@ -71,7 +71,7 @@ def xlsx_sheet_cells(sheet: Any) -> tuple[list[dict[str, Any]], list[str], str]:
         row_numbers.update(range(top, bottom + 1))
         column_numbers.update(range(left, right + 1))
     if not row_numbers or not column_numbers:
-        return [], warnings, "none"
+        return [], warnings, "none", []
     row_index = {number: index for index, number in enumerate(sorted(row_numbers))}
     column_index = {number: index for index, number in enumerate(sorted(column_numbers))}
 
@@ -121,13 +121,14 @@ def xlsx_sheet_cells(sheet: Any) -> tuple[list[dict[str, Any]], list[str], str]:
             for item in first_cells:
                 item["is_header"] = True
             detection = "first_row_heuristic"
-    return cells, warnings, detection
+    return cells, warnings, detection, sorted(row_numbers)
 
 
 def xlsx_sheet_structure(sheet: Any) -> dict[str, Any]:
-    cells, warnings, detection = xlsx_sheet_cells(sheet)
+    cells, warnings, detection, source_row_numbers = xlsx_sheet_cells(sheet)
     return build_table_structure(
         cells, fmt="xlsx", header_detection=detection, warnings=warnings,
+        source_row_numbers=source_row_numbers or None,
     )
 
 

@@ -65,6 +65,28 @@ def _source_fields(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _table_row_scope(record: dict[str, Any]) -> dict[str, Any] | None:
+    """行分组 chunk 只覆盖部分行；把范围带出来，避免按整表派生重复行记录。"""
+    metadata = record.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        return None
+    context = metadata.get("context")
+    if not isinstance(context, dict):
+        return None
+    rows = context.get("row_numbers")
+    if not isinstance(rows, list) or any(type(item) is not int or item < 1 for item in rows):
+        return None
+    headers = context.get("header_rows")
+    header_rows = (
+        sorted({item for item in headers if type(item) is int and item > 0})
+        if isinstance(headers, list) else []
+    )
+    return {
+        "row_numbers": sorted(set(rows)),
+        "header_rows": header_rows,
+    }
+
+
 def _content_fields(record: dict[str, Any]) -> dict[str, Any]:
     metadata = record.get("metadata") or {}
     if not isinstance(metadata, dict):
@@ -300,6 +322,7 @@ def adapt_structural_chunks(
             "length": deepcopy(child.get("length")),
             "split_reasons": deepcopy(metadata.get("split_reasons", [])),
             "oversize_character_budget": bool(metadata.get("oversize_character_budget")),
+            "table_row_scope": _table_row_scope(child),
             **_source_fields(child),
             "security": deepcopy(policy),
             "provenance": _provenance(child, producer),

@@ -41,6 +41,13 @@ def _require_structure(value: Any, *, where: str) -> dict[str, Any]:
     header_row_count = value.get("header_row_count", 0)
     if type(header_row_count) is not int or not 0 <= header_row_count <= value["row_count"]:
         raise ValueError(f"table_structure_header_row_count_invalid:{where}")
+    source_row_numbers = value.get("source_row_numbers")
+    if source_row_numbers is not None and (
+        not isinstance(source_row_numbers, list)
+        or len(source_row_numbers) != value["row_count"]
+        or any(type(item) is not int for item in source_row_numbers)
+    ):
+        raise ValueError(f"table_structure_source_row_numbers_invalid:{where}")
     for cell in cells:
         if not isinstance(cell, dict):
             raise ValueError(f"table_structure_cell_requires_object:{where}")
@@ -123,8 +130,25 @@ def _table_blocks(unit: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     return result
 
 
+def _row_scope(unit: Mapping[str, Any]) -> set[int] | None:
+    scope = unit.get("table_row_scope")
+    if scope is None:
+        return None
+    if not isinstance(scope, dict):
+        raise ValueError("table_row_scope_requires_object")
+    rows = scope.get("row_numbers")
+    if not isinstance(rows, list) or any(type(item) is not int or item < 1 for item in rows):
+        raise ValueError("table_row_scope_row_numbers_invalid")
+    return set(rows)
+
+
 def table_row_records(units: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """从检索单元的表格结构派生行级记录；无表格结构的单元直接跳过。"""
+    """从检索单元的表格结构派生行级记录；无表格结构的单元直接跳过。
+
+    行分组 chunk 只覆盖部分行：按 `table_row_scope` 过滤，且必须能通过结构的
+    `source_row_numbers` 映射回原始行号。映射不到时整块跳过，宁可少派生，
+    也不让同一逻辑行被多个分组重复声明成独立证据。
+    """
     records: list[dict[str, Any]] = []
     seen: set[str] = set()
     for unit in units:
@@ -132,12 +156,26 @@ def table_row_records(units: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]
             raise ValueError("table_row_unit_requires_object")
         if unit.get("schema_version") != "retrieval-unit.v1":
             continue
+        scope_rows = _row_scope(unit)
         for block_id, structure in _table_blocks(unit):
+            allowed_indexes: set[int] | None = None
+            source_row_numbers = structure.get("source_row_numbers")
+            if scope_rows is not None:
+                if not isinstance(source_row_numbers, list):
+                    continue
+                allowed_indexes = {
+                    index for index, number in enumerate(source_row_numbers)
+                    if number in scope_rows
+                }
+                if not allowed_indexes:
+                    continue
             headers = _header_by_column(structure)
             header_rows = {
                 cell["row_index"] for cell in structure["cells"] if cell.get("is_header")
             }
             for row_index in range(structure["row_count"]):
+                if allowed_indexes is not None and row_index not in allowed_indexes:
+                    continue
                 if row_index in header_rows and row_index < structure["header_row_count"]:
                     continue
                 cells = _row_cells(structure, row_index)
@@ -169,6 +207,10 @@ def table_row_records(units: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]
                     "derivation": TABLE_ROW_DERIVATION,
                     "table_row": {
                         "row_index": row_index,
+                        "source_row_number": (
+                            source_row_numbers[row_index]
+                            if isinstance(source_row_numbers, list) else None
+                        ),
                         "table_row_count": structure["row_count"],
                         "table_column_count": structure["column_count"],
                         "header_row_count": structure["header_row_count"],
