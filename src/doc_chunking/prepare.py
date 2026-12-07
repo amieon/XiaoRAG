@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
+from .cross_page_paragraphs import propose_cross_page_paragraph_relations
 from .formats import format_groups
 from .model import normalize_document
 from .preprocess import preprocess_document
@@ -60,8 +61,15 @@ def prepare_document(
     proposed_relations = propose_cross_page_table_relations(
         blocks, ir.get("relations", []) or [], native=native,
     )
+    proposed_paragraph_relations = propose_cross_page_paragraph_relations(
+        blocks, ir.get("relations", []) or [], ir=ir,
+    )
     relation_ir = {
-        **ir, "relations": list(ir.get("relations", []) or []) + deepcopy(proposed_relations),
+        **ir, "relations": (
+            list(ir.get("relations", []) or [])
+            + deepcopy(proposed_relations)
+            + deepcopy(proposed_paragraph_relations)
+        ),
     }
     cleaned = preprocess_document(blocks, relation_ir, native, settings)
     # 与学长实现一致：格式通道读取原始清单，PPT 备注可从显式排除区按规则恢复；
@@ -79,6 +87,7 @@ def prepare_document(
         "excluded": cleaned["excluded"],
         "merges": cleaned["merges"],
         "proposed_relations": proposed_relations,
+        "proposed_paragraph_relations": proposed_paragraph_relations,
         "warnings": warnings,
         "format_result": formatted,
         "config": settings,

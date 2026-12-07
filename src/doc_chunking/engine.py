@@ -635,6 +635,7 @@ def chunk_document(
         "missing_source_block_count": len(missing), "parent_count": len(parents),
         "child_count": len(children),
         "proposed_cross_page_table_count": len(prepared["proposed_relations"]),
+        "proposed_cross_page_paragraph_count": len(prepared["proposed_paragraph_relations"]),
         "merged_relation_count": sum(item.get("status") == "merged" for item in prepared["merges"]),
         "rejected_relation_count": sum(item.get("status") == "rejected" for item in prepared["merges"]),
         "oversize_child_count": sum(child["metadata"]["oversize_character_budget"] for child in children),
@@ -666,6 +667,7 @@ def chunk_document(
         "preprocessing": {
             "excluded": prepared["excluded"], "merges": prepared["merges"],
             "proposed_relations": prepared["proposed_relations"],
+            "proposed_paragraph_relations": prepared["proposed_paragraph_relations"],
             "warnings": prepared["warnings"],
         },
         "decision": decision, "self_check": {"status": "passed", **checks},
