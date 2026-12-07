@@ -7,6 +7,11 @@ from .answering import EvidenceAnswerer
 from .context_views import evidence_prompt_view
 from .conversation import ConversationSession, principal_scope_hash
 from .model_client import ModelBudgetExceeded, ModelCallBudget
+from .query_cleaning import (
+    QUERY_CLEANING_SCHEMA,
+    QueryRejectedError,
+    sanitize_user_query,
+)
 from .planner import (
     EvidenceReviewer,
     PlanGuardrails,
@@ -105,12 +110,29 @@ class AdaptiveChatEngine:
     ) -> dict[str, Any]:
         if not isinstance(question, str) or not question.strip():
             raise ValueError("chat_question_requires_nonempty_string")
-        question = question.strip()
         budget = budget or self._budget()
         plans: list[dict[str, Any]] = []
         contexts: list[dict[str, Any]] = []
         reviews: list[dict[str, Any]] = []
-        result = self._base_result(question, plans, contexts, reviews, budget)
+        result = self._base_result(question.strip(), plans, contexts, reviews, budget)
+        try:
+            cleaning = sanitize_user_query(question, name="chat_question")
+        except QueryRejectedError as exc:
+            # 被拒绝的问题不进入规划与检索，也不消耗模型预算。
+            result.update({
+                "status": "rejected", "stop_reason": "query_rejected",
+                "answer": "本轮问题未通过清洗或安全检查，未执行检索。",
+                "error": exc.code,
+                "query_cleaning": {
+                    "schema_version": QUERY_CLEANING_SCHEMA, "normalized": "",
+                    "injection_codes": [exc.code],
+                },
+                "model_usage": budget.snapshot(),
+            })
+            return result
+        question = cleaning["normalized"]
+        result["question"] = question
+        result["query_cleaning"] = cleaning
         try:
             next_plan = self.planner.plan(question, history, budget=budget)
         except (ValueError, RuntimeError) as exc:

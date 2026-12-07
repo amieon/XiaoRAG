@@ -30,6 +30,46 @@ def _prompt_source_refs(value: Any) -> tuple[list[dict[str, Any]], int]:
     return compact, max(0, len(value) - len(compact))
 
 
+def _visible_conflicts(
+    contexts: Sequence[Mapping[str, Any]], visible_ids: set[str],
+) -> list[dict[str, Any]]:
+    """只保留仍能在提示中引用的冲突；被预算挤掉的证据不能要求模型引用。"""
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for context in contexts:
+        for conflict in context.get("conflicts") or []:
+            if not isinstance(conflict, Mapping):
+                continue
+            conflict_id = conflict.get("conflict_id")
+            if isinstance(conflict_id, str) and conflict_id and conflict_id not in by_id:
+                by_id[conflict_id] = conflict
+    result = []
+    for conflict_id in sorted(by_id):
+        conflict = by_id[conflict_id]
+        values = []
+        for value in conflict.get("values") or []:
+            if not isinstance(value, Mapping):
+                continue
+            ids = [
+                item for item in value.get("evidence_ids") or []
+                if isinstance(item, str) and item in visible_ids
+            ]
+            if not ids:
+                continue
+            row = deepcopy(dict(value))
+            row["evidence_ids"] = ids
+            values.append(row)
+        if len(values) < 2:
+            continue
+        row = deepcopy(dict(conflict))
+        row["values"] = values
+        row["distinct_value_count"] = len(values)
+        row["evidence_ids"] = sorted({
+            item for value in values for item in value["evidence_ids"]
+        })
+        result.append(row)
+    return result
+
+
 def evidence_prompt_view(
     contexts: Sequence[Mapping[str, Any]], *, max_chars: int,
 ) -> dict[str, Any]:
@@ -86,6 +126,8 @@ def evidence_prompt_view(
         "used_chars": used,
         "limit_chars": max_chars,
         "omitted_evidence_ids": sorted(omitted),
+        "conflicts": _visible_conflicts(contexts, set(selected)),
+        "conflict_policy": "retain_all_values_no_silent_selection",
     }
 
 
@@ -99,6 +141,9 @@ def context_review_view(contexts: Sequence[Mapping[str, Any]]) -> list[dict[str,
             "query_plan": deepcopy(context.get("query_plan")),
             "coverage": deepcopy(context.get("coverage")),
             "gaps": deepcopy(context.get("gaps") or []),
+            "conflicts": deepcopy(context.get("conflicts") or []),
+            "conflict_detection": context.get("conflict_detection"),
+            "conflict_policy": context.get("conflict_policy"),
             "evidence_groups": [{
                 key: deepcopy(group.get(key))
                 for key in (

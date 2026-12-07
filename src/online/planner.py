@@ -8,6 +8,7 @@ from typing import Any, Mapping, Sequence
 from .context_views import context_review_view
 from .model_client import ModelCallBudget, OpenAICompatibleChatClient, complete_json
 from .planning import TASK_TYPES, canonical_plan_json, validate_query_plan
+from .query_cleaning import QueryRejectedError, sanitize_query_text
 
 
 EVIDENCE_REVIEW_SCHEMA = "evidence-review.v1"
@@ -142,9 +143,13 @@ class QueryPlanner:
     ) -> dict[str, Any]:
         if not isinstance(question, str) or not question.strip():
             raise ValueError("chat_question_requires_nonempty_string")
+        try:
+            cleaned = sanitize_query_text(question, name="chat_question")
+        except QueryRejectedError as exc:
+            raise ValueError(str(exc)) from exc
         return complete_json(
             self.client, system_prompt=PLANNER_SYSTEM_PROMPT,
-            payload={"latest_question": question.strip(), "history": deepcopy(history)},
+            payload={"latest_question": cleaned, "history": deepcopy(history)},
             validator=self.guardrails.constrain, budget=budget,
             max_tokens=self.max_tokens, response_format=self.response_format,
         )

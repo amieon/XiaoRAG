@@ -6,6 +6,8 @@ import json
 import math
 from typing import Any, Iterable, Mapping
 
+from .query_cleaning import QueryRejectedError, sanitize_query_text
+
 
 QUERY_PLAN_SCHEMA = "query-plan.v1"
 TASK_TYPES = {"generic", "simple_fact", "semantic", "exact_field", "table", "comparison", "multi_hop"}
@@ -23,6 +25,25 @@ def _text(value: Any, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name}_requires_nonempty_string")
     return " ".join(value.split())
+
+
+def _query_text(value: Any, name: str) -> str:
+    """查询文本额外做清洗与提示注入过滤；拒绝码保持可匹配。"""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name}_requires_nonempty_string")
+    try:
+        return sanitize_query_text(value, name=name)
+    except QueryRejectedError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _query_strings(values: Any, name: str) -> list[str]:
+    if not isinstance(values, (list, tuple)):
+        raise ValueError(f"{name}_requires_string_list")
+    result = [_query_text(value, f"{name}_item") for value in values]
+    if len(set(result)) != len(result):
+        raise ValueError(f"{name}_must_be_unique")
+    return result
 
 
 def _strings(values: Any, name: str) -> list[str]:
@@ -101,12 +122,14 @@ def _groups(values: Any, task_type: str, query: str, document_ids: list[str]) ->
         scoped_documents = _strings(raw.get("document_ids", []), "evidence_group_document_ids")
         if document_ids and scoped_documents and not set(scoped_documents).issubset(document_ids):
             raise ValueError("evidence_group_document_scope_escapes_query_plan")
-        refill_queries = _strings(raw.get("refill_queries", []), "evidence_group_refill_queries")
+        refill_queries = _query_strings(
+            raw.get("refill_queries", []), "evidence_group_refill_queries",
+        )
         if len(refill_queries) > 4:
             raise ValueError("evidence_group_refill_queries_limited_to_4")
         groups.append({
             "group_id": _text(group_id, "evidence_group_id"),
-            "query": _text(group_query, "evidence_group_query"),
+            "query": _query_text(group_query, "evidence_group_query"),
             "required": required,
             "document_ids": scoped_documents,
             "depends_on": _strings(raw.get("depends_on", []), "evidence_group_depends_on"),
@@ -163,7 +186,7 @@ def validate_query_plan(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(f"query_plan_unknown_fields:{','.join(unknown)}")
     if value.get("schema_version") != QUERY_PLAN_SCHEMA:
         raise ValueError("unsupported_query_plan_schema")
-    query = _text(value.get("query"), "query")
+    query = _query_text(value.get("query"), "query")
     task_type = value.get("task_type", "semantic")
     if task_type not in TASK_TYPES:
         raise ValueError("unsupported_task_type")

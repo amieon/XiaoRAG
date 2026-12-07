@@ -30,7 +30,17 @@ from .planner import (
     retrieval_call_upper_bound,
     validate_evidence_review,
 )
+from .conflicts import CONFLICT_SCHEMA, detect_conflicts
 from .planning import QUERY_PLAN_SCHEMA, TASK_TYPES, build_query_plan, validate_query_plan
+from .query_cleaning import (
+    QUERY_CLEANING_SCHEMA,
+    QueryRejectedError,
+    detect_prompt_injection,
+    extract_query_hints,
+    normalize_query_text,
+    sanitize_query_text,
+    sanitize_user_query,
+)
 from .service import EVIDENCE_SOURCES, TASK_CONTEXT_SCHEMA, EvidenceTaskService
 from .snapshot import fingerprint_index
 
@@ -47,4 +57,7 @@ __all__ = [
     "EvidenceAnswerer", "validate_chat_answer", "AdaptiveChatEngine",
     "ConversationSession", "principal_scope_hash", "evidence_prompt_view",
     "context_review_view", "fingerprint_index",
+    "CONFLICT_SCHEMA", "detect_conflicts", "QUERY_CLEANING_SCHEMA",
+    "QueryRejectedError", "detect_prompt_injection", "extract_query_hints",
+    "normalize_query_text", "sanitize_query_text", "sanitize_user_query",
 ]

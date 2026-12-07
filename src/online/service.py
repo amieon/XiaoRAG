@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from hybrid_retrieval.reranking import rerank_rrf_hits
 
+from .conflicts import detect_conflicts
 from .planning import validate_query_plan
 
 
@@ -229,6 +230,15 @@ class EvidenceTaskService:
             "source_evidence": deepcopy(hit.get("source_evidence") or []) if is_fact else [],
             "extractor_id": hit.get("extractor_id") if is_fact else None,
             "profile_id": hit.get("profile_id") if is_fact else None,
+            # 事实字段随证据保留，供冲突检测与后续对象／字段匹配使用。
+            "fact_type": hit.get("fact_type") if is_fact else None,
+            "subject": hit.get("subject") if is_fact else None,
+            "predicate": hit.get("predicate") if is_fact else None,
+            "object_text": hit.get("object_text") if is_fact else None,
+            "value_raw": hit.get("value_raw") if is_fact else None,
+            "value_normalized": deepcopy(hit.get("value_normalized")) if is_fact else None,
+            "value_unit": hit.get("value_unit") if is_fact else None,
+            "qualifiers": deepcopy(hit.get("qualifiers") or []) if is_fact else [],
             "retrieval": _retrieval_audit(hit),
             "security_checked": True,
             "source_verified": True,
@@ -475,6 +485,15 @@ class EvidenceTaskService:
                 "group_ids": sorted(group_ids_by_evidence[evidence_id], key=group_order.get),
             })
         evidence_rows.sort(key=lambda row: (row["retrieval"].get("rank", 10**12), row["evidence_id"]))
+        # 冲突只在已保留证据上检测：调用方看到什么，就报告什么。
+        conflict_result = detect_conflicts(evidence_rows, evidence_source=self.evidence_source)
+        conflicts = conflict_result["conflicts"]
+        if status != "sufficient":
+            answer_policy = "insufficient_evidence_do_not_conclude"
+        elif conflicts:
+            answer_policy = "answer_with_conflict_notice_do_not_silently_choose"
+        else:
+            answer_policy = "answer_from_task_context_evidence_only"
         return {
             "schema_version": TASK_CONTEXT_SCHEMA,
             "task_id": "task_" + uuid4().hex,
@@ -490,8 +509,10 @@ class EvidenceTaskService:
                 "context_covered_group_count": context_count,
                 "retained_evidence_count": len(evidence_rows),
             },
-            "conflicts": [],
-            "conflict_detection": "not_inferred_from_unstructured_retrieval_hits",
+            "conflicts": conflicts,
+            "conflict_detection": conflict_result["conflict_detection"],
+            "conflict_policy": conflict_result["conflict_policy"],
+            "conflict_limitations": conflict_result["conflict_limitations"],
             "gaps": gaps,
             "refill_rounds": max((state["refill_rounds"] for state in states.values()), default=0),
             "context_budget": {
@@ -504,9 +525,6 @@ class EvidenceTaskService:
                 "fail_always_rejected": True,
             },
             "security_policy": "allowed_principals_intersection_before_ranking;default_deny",
-            "answer_policy": (
-                "answer_from_task_context_evidence_only"
-                if status == "sufficient" else "insufficient_evidence_do_not_conclude"
-            ),
+            "answer_policy": answer_policy,
             "validation": "coverage_is_not_answer_correctness; scores_are_ranking_signals_only",
         }
