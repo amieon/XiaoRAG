@@ -84,9 +84,12 @@ class ModelBackendEncodingTests(unittest.TestCase):
                     kwargs = popen.call_args.kwargs
                     self.assertNotIn("text", kwargs)
                     self.assertNotIn("encoding", kwargs)
-                    self.assertEqual(kwargs["env"]["PYTHONIOENCODING"], "utf-8")
-                    self.assertEqual(kwargs["env"]["FLAGS_allocator_strategy"], "naive_best_fit")
-                    self.assertEqual(kwargs["env"]["XIAORAG_GPU_CACHE_CLEANUP"], expected)
+                    # Windows 的 os.environ 会把键名统一转成大写；环境变量名在
+                    # Windows 上本就不区分大小写，因此断言必须大小写无关。
+                    env = {str(key).upper(): value for key, value in kwargs["env"].items()}
+                    self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
+                    self.assertEqual(env["FLAGS_ALLOCATOR_STRATEGY"], "naive_best_fit")
+                    self.assertEqual(env["XIAORAG_GPU_CACHE_CLEANUP"], expected)
                     backend.close()
                 self.assertEqual(worker.stdin.getvalue(), b'{"stop":true}\n')
 
