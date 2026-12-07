@@ -255,6 +255,60 @@ def _parse_pipe(text: str) -> dict[str, Any] | None:
     return _structure(cells, "pipe", warnings)
 
 
+def build_table_structure(
+    cells: Any, *, fmt: str, header_detection: str = "explicit", warnings: Any = (),
+) -> dict[str, Any]:
+    """由已经确定行列与跨度的单元格构造并校验结构。
+
+    供原生通道（DOCX/XLSX/PPTX）使用：这些来源本身就有精确结构，不需要从文本反推。
+    """
+    if not isinstance(cells, (list, tuple)) or not cells:
+        raise ValueError("table_structure_requires_nonempty_cells")
+    normalized: list[dict[str, Any]] = []
+    for cell in cells:
+        if not isinstance(cell, dict):
+            raise ValueError("table_structure_cell_requires_object")
+        values = (
+            ("row_index", cell.get("row_index"), 0),
+            ("col_index", cell.get("col_index"), 0),
+            ("row_span", cell.get("row_span", 1), 1),
+            ("col_span", cell.get("col_span", 1), 1),
+        )
+        for name, value, minimum in values:
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"table_structure_cell_{name}_invalid")
+        text = cell.get("text", "")
+        if not isinstance(text, str):
+            raise ValueError("table_structure_cell_text_requires_string")
+        normalized.append({
+            "row_index": cell["row_index"], "col_index": cell["col_index"],
+            "row_span": cell.get("row_span", 1), "col_span": cell.get("col_span", 1),
+            "text": _clean(text), "is_header": bool(cell.get("is_header")),
+        })
+    row_count = max(item["row_index"] + item["row_span"] for item in normalized)
+    column_count = max(item["col_index"] + item["col_span"] for item in normalized)
+    header_row_count = 0
+    for index in range(row_count):
+        row_cells = [item for item in normalized if item["row_index"] == index]
+        if row_cells and all(item["is_header"] for item in row_cells):
+            header_row_count = index + 1
+        else:
+            break
+    structure = {
+        "schema_version": TABLE_STRUCTURE_SCHEMA,
+        "format": fmt,
+        "row_count": row_count,
+        "column_count": column_count,
+        "header_row_count": header_row_count,
+        "header_row_indexes": sorted({item["row_index"] for item in normalized if item["is_header"]}),
+        "header_detection": header_detection,
+        "cell_count": len(normalized),
+        "cells": normalized,
+        "warnings": list(warnings),
+    }
+    return validate_table_structure(structure)
+
+
 def parse_table_text(text: Any) -> dict[str, Any] | None:
     """把表格识别文本解析为结构；无法识别时返回 None，不猜测结构。"""
     if not isinstance(text, str) or not text.strip():

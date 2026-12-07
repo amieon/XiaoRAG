@@ -46,6 +46,10 @@ def segment_native_page(page: Page, max_chars: int = DEFAULT_NATIVE_BLOCK_CHARS)
         return page, False
     blocks: list[Block] = []
     for block in page.blocks:
+        if isinstance(block.metadata.get("table_structure"), dict):
+            # 结构化表格一旦按字符切分，行列与单元格定位就失效；宁可保留整块。
+            blocks.append(block)
+            continue
         spans = split_native_text(block.text, max_chars)
         if len(spans) <= 1:
             blocks.append(block)

@@ -13,6 +13,7 @@ from document_identity import document_key_for_source
 
 from .docx_numbering import DocxNumbering
 from .document_ir import Block, DocumentIR, Page, SourceRef
+from .docx_tables import table_structure, table_text
 from .preparation import _docx_native_heading
 
 
@@ -22,13 +23,6 @@ def _source_sha256(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _table_text(table: Any) -> str:
-    return "\n".join(
-        "\t".join("\n".join(p.text for p in cell.paragraphs).strip() for cell in row.cells)
-        for row in table.rows
-    ).strip()
 
 
 def native_docx_to_ir(source: str | Path) -> DocumentIR:
@@ -86,7 +80,7 @@ def native_docx_to_ir(source: str | Path) -> DocumentIR:
         elif isinstance(item, Table):
             table_index = table_count
             table_count += 1
-            text = _table_text(item)
+            text = table_text(item)
             if not text:
                 continue
             native_id = f"word/document.xml/body/table/{table_index}"
@@ -106,6 +100,8 @@ def native_docx_to_ir(source: str | Path) -> DocumentIR:
                     "native_id": native_id, "table_index": table_index,
                     "raw_label": "docx_table", "native_structures": [],
                     "list_structures": [], "coordinate_system": "docx_native_order",
+                    # 原生表格结构精确可得，不需要从文本反推。
+                    "table_structure": table_structure(item),
                 },
             ))
 

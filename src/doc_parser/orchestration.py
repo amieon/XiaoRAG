@@ -53,34 +53,76 @@ def _collect_pages(root: Path) -> list[tuple[Path, Path, dict]]:
     return items
 
 
-def _native_text(native: dict) -> str:
+def _native_blocks(native: dict) -> list[tuple[str, str, dict]]:
+    """把原生对象拆成块；表格保持独立块并携带精确结构，不再拼进段落文本。"""
     kind = native.get("format")
+    blocks: list[tuple[str, str, dict]] = []
     if kind == "text":
-        return str(native.get("text", ""))
-    if kind == "json":
-        return "```json\n" + json.dumps(native.get("value"), ensure_ascii=False, indent=2, default=str) + "\n```"
-    if kind == "docx":
-        chunks = [item.get("text", "") for item in native.get("paragraphs", [])]
-        for table in native.get("tables", []):
-            chunks.extend("\t".join("\n".join(cell) for cell in row) for row in table)
-        return "\n\n".join(item for item in chunks if item)
-    if kind == "pptx":
-        chunks = []
+        text = str(native.get("text", "")).strip()
+        if text:
+            blocks.append(("paragraph", text, {"native_format": "text"}))
+    elif kind == "json":
+        text = "```json\n" + json.dumps(native.get("value"), ensure_ascii=False, indent=2, default=str) + "\n```"
+        blocks.append(("paragraph", text, {"native_format": "json"}))
+    elif kind == "docx":
+        text = "\n\n".join(
+            item.get("text", "") for item in native.get("paragraphs", []) if item.get("text")
+        ).strip()
+        if text:
+            blocks.append(("paragraph", text, {"native_format": "docx"}))
+        structures = native.get("table_structures") or []
+        for index, table in enumerate(native.get("tables", [])):
+            rendered = "\n".join("\t".join("\n".join(cell) for cell in row) for row in table).strip()
+            if not rendered:
+                continue
+            metadata = {"native_format": "docx", "table_index": index}
+            if index < len(structures):
+                metadata["table_structure"] = structures[index]
+            blocks.append(("table", rendered, metadata))
+    elif kind == "pptx":
+        text_chunks: list[str] = []
+        table_index = 0
         for slide in native.get("slides", []):
             for shape in slide.get("shapes", []):
                 if shape.get("text"):
-                    chunks.append(shape["text"])
-                for row in shape.get("table", []) or []:
-                    chunks.append("\t".join(row))
-        return "\n\n".join(chunks)
-    if kind == "xlsx":
-        chunks = []
+                    text_chunks.append(shape["text"])
+                rows = shape.get("table") or []
+                if not rows:
+                    continue
+                rendered = "\n".join("\t".join(row) for row in rows).strip()
+                if not rendered:
+                    continue
+                metadata = {"native_format": "pptx", "table_index": table_index}
+                if isinstance(shape.get("table_structure"), dict):
+                    metadata["table_structure"] = shape["table_structure"]
+                table_index += 1
+                blocks.append(("table", rendered, metadata))
+        text = "\n\n".join(text_chunks).strip()
+        if text:
+            blocks.insert(0, ("paragraph", text, {"native_format": "pptx"}))
+    elif kind == "xlsx":
         for sheet in native.get("sheets", []):
-            rows = ["\t".join("" if value is None else str(value) for value in row)
-                    for row in sheet.get("rows", [])]
-            chunks.append(f"## {sheet.get('name', 'Sheet')}\n" + "\n".join(rows))
-        return "\n\n".join(chunks)
-    return ""
+            rows = sheet.get("rows", [])
+            rendered_rows = []
+            for row in rows:
+                if isinstance(row, dict):
+                    values = row.get("values") or []
+                else:
+                    values = row
+                rendered_rows.append("\t".join("" if value is None else str(value) for value in values))
+            rendered = ("## " + str(sheet.get("name", "Sheet")) + "\n" + "\n".join(rendered_rows)).strip()
+            if not rendered:
+                continue
+            metadata = {"native_format": "xlsx", "sheet_name": sheet.get("name")}
+            if isinstance(sheet.get("table_structure"), dict):
+                metadata["table_structure"] = sheet["table_structure"]
+            blocks.append(("table", rendered, metadata))
+    return blocks
+
+
+def _native_text(native: dict) -> str:
+    """兼容旧调用：按块顺序拼接文本。"""
+    return "\n\n".join(text for _, text, _ in _native_blocks(native) if text)
 
 
 def _native_pages(
@@ -98,34 +140,37 @@ def _native_pages(
         if manifest_path.is_file() and _read(manifest_path).get("page_count", 0):
             continue
         native = _read(objects_path)
-        text = _native_text(native).strip()
-        if not text:
+        entries = _native_blocks(native)
+        if not entries:
             continue
         page_no = starting_page_no + len(pages)
         page_id = f"{document_id}_p{page_no:04d}"
-        block_id = f"{page_id}_b0000"
         relative_raw = objects_path.relative_to(prepared_root).as_posix()
+        blocks = [
+            Block(
+                block_id=f"{page_id}_b{index:04d}",
+                page_id=page_id,
+                block_type=block_type,
+                bbox=[0.0, 0.0, 1.0, 1.0],
+                text=text,
+                reading_order=index,
+                confidence=1.0,
+                source=SourceRef(
+                    engine="native_extraction",
+                    raw_page=page_no,
+                    raw_block_id=str(index),
+                    raw_path=relative_raw,
+                ),
+                metadata={"coordinate_system": "native_text", **metadata},
+            )
+            for index, (block_type, text, metadata) in enumerate(entries)
+        ]
         page = Page(
             page_id=page_id,
             page_no=page_no,
             width=1.0,
             height=1.0,
-            blocks=[Block(
-                block_id=block_id,
-                page_id=page_id,
-                block_type="paragraph",
-                bbox=[0.0, 0.0, 1.0, 1.0],
-                text=text,
-                reading_order=0,
-                confidence=1.0,
-                source=SourceRef(
-                    engine="native_extraction",
-                    raw_page=page_no,
-                    raw_block_id="0",
-                    raw_path=relative_raw,
-                ),
-                metadata={"native_format": native.get("format"), "coordinate_system": "native_text"},
-            )],
+            blocks=blocks,
             source=SourceRef(engine="native_extraction", raw_page=page_no, raw_path=relative_raw),
             metadata={"native_only": True, "source_document_id": package_root.name},
         )

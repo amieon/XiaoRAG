@@ -14,6 +14,12 @@ import tempfile
 import zipfile
 
 from .archive_security import iter_archive_documents_safely
+from .docx_tables import table_structure as docx_table_structure
+from .native_tables import (
+    pptx_table_structure,
+    xlsx_data_regions,
+    xlsx_sheet_structure,
+)
 from .process_output import decode_process_output
 
 
@@ -184,6 +190,7 @@ def _extract_docx(path: Path) -> dict:
         "lists": lists,
         "tables": [[[[p.text for p in cell.paragraphs] for cell in row.cells]
                     for row in table.rows] for table in document.tables],
+        "table_structures": [docx_table_structure(table) for table in document.tables],
         "sections": sections,
         "images": [part.partname for part in document.part.related_parts.values()
                    if "image/" in str(part.content_type)],
@@ -203,6 +210,7 @@ def _extract_pptx(path: Path) -> dict:
                 item["text"] = shape.text
             if getattr(shape, "has_table", False):
                 item["table"] = [[cell.text for cell in row.cells] for row in shape.table.rows]
+                item["table_structure"] = pptx_table_structure(shape.table)
             shapes.append(item)
         slides.append({"slide": index + 1, "shapes": shapes})
     return {"format": "pptx", "slides": slides}
@@ -218,11 +226,22 @@ def _extract_xlsx(path: Path) -> dict:
         for row in sheet.iter_rows():
             values = [cell.value for cell in row]
             if any(value is not None for value in values):
-                rows.append(values)
-        sheets.append({"name": sheet.title, "state": sheet.sheet_state,
-                       "max_row": sheet.max_row, "max_column": sheet.max_column,
-                       "merged_cells": [str(rng) for rng in sheet.merged_cells.ranges],
-                       "rows": rows})
+                # 行必须带 row_number 与单元格坐标，切块层的表格通道依赖它们。
+                rows.append({
+                    "row_number": row[0].row,
+                    "values": values,
+                    "cells": [
+                        {"coordinate": cell.coordinate, "column": cell.column, "value": cell.value}
+                        for cell in row
+                    ],
+                })
+        entry = {"name": sheet.title, "state": sheet.sheet_state,
+                 "max_row": sheet.max_row, "max_column": sheet.max_column,
+                 "merged_cells": [str(rng) for rng in sheet.merged_cells.ranges],
+                 "rows": rows}
+        entry["data_regions"] = xlsx_data_regions(entry)
+        entry["table_structure"] = xlsx_sheet_structure(entry)
+        sheets.append(entry)
     workbook.close()
     return {"format": "xlsx", "sheets": sheets}
 
