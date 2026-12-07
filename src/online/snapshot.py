@@ -13,6 +13,7 @@ from hybrid_retrieval.index import load_manifest, read_jsonl
 _INDEX_FILES = (
     "manifest.json", "embeddings.npy", "embedding-unit-ids.json",
     "units.jsonl", "parents.jsonl", "assets.jsonl", "asset-search.jsonl",
+    "table-rows.jsonl",
     "bm25-index.json",
 )
 

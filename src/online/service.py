@@ -61,7 +61,7 @@ class EvidenceTaskService:
             raise ValueError("evidence_source_does_not_match_index_manifest")
         expected_schemas = (
             {"retrieval-fact.v1"} if evidence_source == "facts"
-            else {"retrieval-unit.v1", "retrieval-asset-search.v1"}
+            else {"retrieval-unit.v1", "retrieval-asset-search.v1", "retrieval-table-row.v1"}
         )
         if any(unit.get("schema_version") not in expected_schemas for unit in catalog.values()):
             raise ValueError("evidence_source_does_not_match_unit_catalog_schema")
@@ -152,6 +152,8 @@ class EvidenceTaskService:
         hit = {**hit, **catalog_unit}
         if "record_type" not in hit and catalog_unit.get("schema_version") == "retrieval-asset-search.v1":
             hit["record_type"] = "asset"
+        if "record_type" not in hit and catalog_unit.get("schema_version") == "retrieval-table-row.v1":
+            hit["record_type"] = "table_row"
         document_id = hit.get("document_id")
         if not isinstance(document_id, str) or not document_id:
             return None, "document_id_missing"
@@ -166,6 +168,7 @@ class EvidenceTaskService:
         if not pages and not any(ref.get("page_number") is not None for ref in refs):
             return None, "source_page_missing"
         is_asset = hit.get("record_type") == "asset"
+        is_table_row = hit.get("record_type") == "table_row"
         is_fact = self.evidence_source == "facts"
         if is_fact:
             if (
@@ -183,7 +186,26 @@ class EvidenceTaskService:
                 or len(source_evidence) != len(source_evidence_ids)
             ):
                 return None, "fact_source_evidence_missing"
-        if is_asset:
+        if is_table_row:
+            # 表格行是派生视图：必须带显式来源标记与单元格结构，且不得冒充原文。
+            row_text = hit.get("search_text")
+            table_row = hit.get("table_row")
+            if (
+                not isinstance(row_text, str) or not row_text.strip()
+                or hit.get("search_text_origin") != "table_row_cells"
+                or hit.get("derivation") != "derived_table_row_not_original_body"
+            ):
+                return None, "table_row_search_text_missing"
+            if not isinstance(table_row, dict) or type(table_row.get("row_index")) is not int:
+                return None, "table_row_structure_missing"
+            cells = table_row.get("cells")
+            if not isinstance(cells, list) or not cells or any(
+                not isinstance(cell, dict) for cell in cells
+            ):
+                return None, "table_row_cells_missing"
+            text = row_text.strip()
+            body = ""
+        elif is_asset:
             caption = hit.get("search_text")
             assets = hit.get("asset_refs")
             if not isinstance(caption, str) or not caption.strip() or hit.get("search_text_origin") != "explicit_caption":
@@ -211,8 +233,14 @@ class EvidenceTaskService:
             "unit_id": unit_id,
             "source_unit_id": hit.get("source_unit_id", unit_id),
             "parent_id": hit.get("parent_id"),
-            "record_type": "asset" if is_asset else ("fact" if is_fact else "text"),
-            "evidence_origin": "derived_fact_text" if is_fact else "original_document_text",
+            "record_type": (
+                "asset" if is_asset
+                else ("table_row" if is_table_row else ("fact" if is_fact else "text"))
+            ),
+            "evidence_origin": (
+                "derived_fact_text" if is_fact
+                else ("derived_table_row_text" if is_table_row else "original_document_text")
+            ),
             "body_text": body,
             "context_prefix": hit.get("context_prefix", ""),
             "title_path": deepcopy(hit.get("title_path") or []),
@@ -225,7 +253,8 @@ class EvidenceTaskService:
             "search_text": hit.get("search_text") if is_asset else None,
             "search_text_origin": hit.get("search_text_origin") if is_asset else None,
             "search_text_sources": deepcopy(hit.get("search_text_sources") or []) if is_asset else [],
-            "derivation": hit.get("derivation") if is_fact else None,
+            "derivation": hit.get("derivation") if (is_fact or is_table_row) else None,
+            "table_row": deepcopy(hit.get("table_row")) if is_table_row else None,
             "source_evidence_ids": deepcopy(hit.get("source_evidence_ids") or []) if is_fact else [],
             "source_evidence": deepcopy(hit.get("source_evidence") or []) if is_fact else [],
             "extractor_id": hit.get("extractor_id") if is_fact else None,

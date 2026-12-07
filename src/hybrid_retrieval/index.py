@@ -10,6 +10,7 @@ import numpy as np
 from .bm25 import build_bm25, load_bm25, save_bm25, search_bm25
 from .embedding import search_dense
 from .assets import copy_materialized_assets
+from .table_rows import table_row_records
 
 
 MANIFEST_SCHEMA = "hybrid-retrieval-index.v1"
@@ -119,7 +120,10 @@ def build_index(
             raise ValueError("fact_index_does_not_accept_asset_units")
     else:
         raise ValueError("index_requires_one_consistent_unit_schema")
-    search_records = [*units, *asset_search]
+    table_rows = table_row_records(units)
+    if evidence_source == "facts" and table_rows:
+        raise ValueError("fact_index_does_not_accept_table_rows")
+    search_records = [*units, *asset_search, *table_rows]
     search_ids = [record["unit_id"] for record in search_records]
     if len(set(search_ids)) != len(search_ids):
         raise ValueError("index_search_record_ids_must_be_unique")
@@ -145,6 +149,7 @@ def build_index(
     _write_jsonl(output / "parents.jsonl", parents)
     _write_jsonl(output / "assets.jsonl", assets)
     _write_jsonl(output / "asset-search.jsonl", asset_search)
+    _write_jsonl(output / "table-rows.jsonl", table_rows)
     save_bm25(output / "bm25-index.json", bm25)
     manifest = {
         "schema_version": MANIFEST_SCHEMA,
@@ -158,6 +163,8 @@ def build_index(
         "asset_file_count": asset_manifest["asset_file_count"],
         "search_record_count": len(search_records),
         "asset_search_text_policy": "explicit_caption_only",
+        "table_row_count": len(table_rows),
+        "table_row_policy": "derived_from_table_structure_rows_only",
         "sparse_algorithm": "bm25", "tokenizer": bm25["tokenizer"],
         "index_complete": True,
     }
@@ -184,7 +191,9 @@ def query_index(
     units = read_jsonl(index_dir / "units.jsonl")
     asset_search_path = index_dir / "asset-search.jsonl"
     asset_search = read_jsonl(asset_search_path) if asset_search_path.is_file() else []
-    by_id = {unit["unit_id"]: unit for unit in [*units, *asset_search]}
+    table_rows_path = index_dir / "table-rows.jsonl"
+    table_rows = read_jsonl(table_rows_path) if table_rows_path.is_file() else []
+    by_id = {unit["unit_id"]: unit for unit in [*units, *asset_search, *table_rows]}
     if mode == "bm25":
         hits = search_bm25(load_bm25(index_dir / "bm25-index.json"), query, top_k=top_k)
     elif mode == "dense":
@@ -203,9 +212,12 @@ def query_index(
             raise ValueError("index_hit_references_missing_unit")
         is_asset = unit.get("schema_version") == "retrieval-asset-search.v1"
         is_fact = unit.get("schema_version") == "retrieval-fact.v1"
+        is_table_row = unit.get("schema_version") == "retrieval-table-row.v1"
         result.append({
             "mode": mode, **hit, "document_id": unit["document_id"],
-            "record_type": "asset" if is_asset else ("fact" if is_fact else "text"),
+            "record_type": (
+                "asset" if is_asset else ("table_row" if is_table_row else ("fact" if is_fact else "text"))
+            ),
             "asset_unit_id": unit.get("asset_unit_id") if is_asset else None,
             "source_unit_id": unit.get("source_unit_id", unit["unit_id"]),
             "parent_id": unit["parent_id"], "text": unit["embedding_text"],
@@ -218,5 +230,7 @@ def query_index(
             "search_text_origin": unit.get("search_text_origin") if is_asset else None,
             "search_text_sources": unit.get("search_text_sources", []) if is_asset else [],
             "quality_status": unit.get("quality_status", "unknown"),
+            "table_row": unit.get("table_row") if is_table_row else None,
+            "derivation": unit.get("derivation") if (is_fact or is_table_row) else None,
         })
     return result

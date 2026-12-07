@@ -94,6 +94,7 @@ def fuse_rrf(
                 "page_numbers", "security", "record_type", "asset_unit_id",
                 "source_unit_id", "asset_refs", "content_kinds", "search_text",
                 "search_text_origin", "search_text_sources", "quality_status",
+                "table_row", "derivation",
             ):
                 if key in hit:
                     row[key] = hit[key]
@@ -153,7 +154,9 @@ class LocalBm25Session:
         units = read_jsonl(self.index_dir / "units.jsonl")
         asset_search_path = self.index_dir / "asset-search.jsonl"
         asset_search = read_jsonl(asset_search_path) if asset_search_path.is_file() else []
-        search_records = [*units, *asset_search]
+        table_rows_path = self.index_dir / "table-rows.jsonl"
+        table_rows = read_jsonl(table_rows_path) if table_rows_path.is_file() else []
+        search_records = [*units, *asset_search, *table_rows]
         self.units_by_id = {unit.get("unit_id"): unit for unit in search_records}
         if len(self.units_by_id) != len(search_records) or None in self.units_by_id:
             raise ValueError("hybrid_local_unit_ids_must_be_unique")
@@ -180,10 +183,13 @@ class LocalBm25Session:
                 raise ValueError("hybrid_bm25_hit_references_missing_unit")
             is_asset = unit.get("schema_version") == "retrieval-asset-search.v1"
             is_fact = unit.get("schema_version") == "retrieval-fact.v1"
+            is_table_row = unit.get("schema_version") == "retrieval-table-row.v1"
             result.append({
                 "mode": "bm25", **hit,
                 "document_id": unit["document_id"], "parent_id": unit["parent_id"],
-                "record_type": "asset" if is_asset else ("fact" if is_fact else "text"),
+                "record_type": (
+                    "asset" if is_asset else ("table_row" if is_table_row else ("fact" if is_fact else "text"))
+                ),
                 "asset_unit_id": unit.get("asset_unit_id") if is_asset else None,
                 "source_unit_id": unit.get("source_unit_id", unit["unit_id"]),
                 "text": unit["embedding_text"], "body_text": unit["body_text"],
@@ -195,6 +201,8 @@ class LocalBm25Session:
                 "search_text_origin": unit.get("search_text_origin") if is_asset else None,
                 "search_text_sources": unit.get("search_text_sources", []) if is_asset else [],
                 "quality_status": unit.get("quality_status", "unknown"),
+                "table_row": unit.get("table_row") if is_table_row else None,
+                "derivation": unit.get("derivation") if (is_fact or is_table_row) else None,
             })
         return result
 

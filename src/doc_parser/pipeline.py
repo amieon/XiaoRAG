@@ -16,6 +16,7 @@ from chapter_tree.context import build_crop_context
 from chapter_tree.reading_order import upstream_reading_order_metadata
 
 from .document_ir import Block, DocumentIR, Page, SourceRef
+from .table_structure import parse_table_text
 from .routing import (
     GateConfig,
     VisualGate,
@@ -542,13 +543,22 @@ class RegionPipeline:
                 "asset_path": asset_path,
                 "context": context,
             }
+            block_type = _block_type(region.label)
+            block_text = str(result.get("result") or "").strip()
+            if block_type == "table":
+                # 表格识别文本可能是 HTML、OTSL 或管道表；无法解析时保留原文并显式标记。
+                structure = parse_table_text(block_text)
+                if structure is not None:
+                    metadata["table_structure"] = structure
+                else:
+                    metadata["table_structure_error"] = "unparsed_table_text"
             blocks.append(Block(
                 block_id=f"{page_id}_b{region.index:04d}",
                 page_id=page_id,
-                block_type=_block_type(region.label),
+                block_type=block_type,
                 bbox=region.bbox,
                 polygon=region.polygon,
-                text=str(result.get("result") or "").strip(),
+                text=block_text,
                 reading_order=region.index,
                 confidence=_confidence(result, str(route.get("engine")), region.metadata),
                 source=SourceRef(

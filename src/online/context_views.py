@@ -119,6 +119,10 @@ def evidence_prompt_view(
                 "source_ref_omitted_count": omitted_ref_count,
                 "quality_status": row.get("quality_status"),
             }
+            if row.get("record_type") == "table_row":
+                # 表格行需要把表头与单元格结构一并给模型，否则无法核对行列定位。
+                selected[evidence_id]["table_row"] = deepcopy(row.get("table_row") or {})
+                selected[evidence_id]["derivation"] = row.get("derivation")
             used += cost
     return {
         "evidence_source": evidence_source,
