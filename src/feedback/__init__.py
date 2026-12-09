@@ -1,5 +1,11 @@
 """结果回流记录：问题单与审核决策。"""
 
+from .gate import (
+    GATE_SCHEMA,
+    GatePolicy,
+    evaluate_gate,
+    validate_gate,
+)
 from .executor import (
     EXECUTION_SCHEMA,
     EXECUTABLE_ACTIONS,
@@ -40,4 +46,5 @@ __all__ = [
     "read_jsonl", "validate_issue", "validate_update",
     "EXECUTION_SCHEMA", "EXECUTABLE_ACTIONS", "accepted_updates", "apply_updates",
     "build_execution", "pending_updates", "plan_update", "validate_execution",
+    "GATE_SCHEMA", "GatePolicy", "evaluate_gate", "validate_gate",
 ]
