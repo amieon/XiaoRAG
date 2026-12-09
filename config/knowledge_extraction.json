@@ -1,5 +1,9 @@
 {
   "schema_version": "knowledge-extraction-config.v1",
+  "context": {
+    "max_requests": 0,
+    "max_context_units": 2
+  },
   "extractor": {
     "type": "rules",
     "profile_id": "open-generic-v1",

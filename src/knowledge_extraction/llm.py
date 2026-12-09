@@ -5,7 +5,7 @@ from abc import abstractmethod
 import json
 import os
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib import error, request
 
 from .base import AssertionExtractor
@@ -23,6 +23,21 @@ Relation 使用开放的 relation_type、source_text、target_text，不建立�
 qualifiers 保留原文中的条件、时间、范围、单位、例外等限定；没有则输出空数组。
 evidence_quotes 必须逐字复制 body_text 中足以支持该记录的原文切片，可有多条；不得复制 context_prefix。
 保留 subject、predicate、object 等字段的表面文本；value_normalized 可选且只能是有限标量，不确定时为 null。
+如果当前单元明显被切断（例如条件在上一单元、结论在下一单元），先输出已能确认的记录，
+再在可选字段 need_context 里申请相邻单元：{"direction":"next"|"prev"|"both","reason":"..."}。
+不需要上下文时不要输出该字段；不要为了申请上下文而编造记录。
+只输出 JSON 对象，不要 Markdown、解释或额外字段：
+{"facts":[{"fact_type":"attribute","subject":"...","predicate":"...","object":"...","value_raw":null,"value_normalized":null,"value_unit":null,"qualifiers":[{"type":"condition","text":"...","value":null}],"evidence_quotes":["..."]}],"relations":[{"relation_type":"...","source_text":"...","target_text":"...","qualifiers":[],"evidence_quotes":["..."]}]}
+"""
+
+
+CONTEXT_SYSTEM_PROMPT = """你是文档类型无关的事实与关系候选提取器，不是摘要器。
+当前单元是 body_text；context_units 是程序放行的相邻单元正文，只用于补全被切断的语义。
+不得使用外部知识，不得补全省略对象，不得把推测写成事实。
+evidence_quotes 必须逐字复制 body_text 或某个 context_unit 正文中的切片，并且只能出现在其中一个单元里；
+不得复制 context_prefix 或标题路径。
+Fact 的 fact_type 只能是 attribute、event、state；attribute 必须有 object、value_raw 或 value_normalized 之一。
+qualifiers 保留原文中的条件、时间、范围、单位、例外等限定；没有则输出空数组。
 只输出 JSON 对象，不要 Markdown、解释或额外字段：
 {"facts":[{"fact_type":"attribute","subject":"...","predicate":"...","object":"...","value_raw":null,"value_normalized":null,"value_unit":null,"qualifiers":[{"type":"condition","text":"...","value":null}],"evidence_quotes":["..."]}],"relations":[{"relation_type":"...","source_text":"...","target_text":"...","qualifiers":[],"evidence_quotes":["..."]}]}
 """
@@ -111,13 +126,27 @@ class ChatAssertionExtractor(AssertionExtractor):
         """执行一次聊天调用并返回 OpenAI 兼容响应。"""
 
     def extract(self, unit: ExtractionUnit) -> ExtractionCandidates:
+        return self._run(SYSTEM_PROMPT, {"unit": unit.extraction_payload()}, unit)
+
+    def extract_with_context(
+        self, unit: ExtractionUnit, context_units: Sequence[ExtractionUnit],
+    ) -> ExtractionCandidates:
+        payload = {
+            "unit": unit.extraction_payload(),
+            "context_units": [item.extraction_payload() for item in context_units],
+        }
+        return self._run(CONTEXT_SYSTEM_PROMPT, payload, unit)
+
+    def _run(
+        self, system_prompt: str, user_payload: dict[str, Any], unit: ExtractionUnit,
+    ) -> ExtractionCandidates:
         if not unit.body_text.strip():
             return ExtractionCandidates()
         payload: dict[str, Any] = {
             "model": self.model, "temperature": 0, "max_tokens": self.max_tokens,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps({"unit": unit.extraction_payload()}, ensure_ascii=False)},
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
             ],
         }
         if self.use_response_format:

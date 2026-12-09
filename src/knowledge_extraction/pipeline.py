@@ -1,8 +1,13 @@
-"""候选提取 → Evidence 硬校验 → Fact／Relation 发布。"""
+"""候选提取 → Evidence 硬校验 → Fact／Relation 发布。
+
+上下文按需申请：提取器认为单元被切断时可以申请相邻单元，程序侧做同文档、
+非父子、质量与预算门禁后放行；带上下文重新提取后，Evidence 在"主单元 + 放行
+的上下文单元"范围内逐字绑定，跨单元的事实记录多个 source_unit_ids。
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .base import AssertionExtractor
 from .evidence import EvidenceBinder, EvidenceBindingError
@@ -14,6 +19,28 @@ from .structural import build_structural_relations
 from .units import ExtractionUnit
 
 
+_DEFAULT_QUALITY = ("pass", "review", "unknown")
+
+
+@dataclass(frozen=True)
+class ContextOptions:
+    """按需上下文的预算与门禁；max_requests=0 表示关闭（保持既有单单元行为）。"""
+
+    max_requests: int = 0
+    max_context_units: int = 2
+    accepted_quality_statuses: tuple[str, ...] = _DEFAULT_QUALITY
+
+    def __post_init__(self) -> None:
+        for name in ("max_requests", "max_context_units"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"context_options_{name}_must_be_nonnegative_integer")
+        if not isinstance(self.accepted_quality_statuses, tuple) or not self.accepted_quality_statuses:
+            raise ValueError("context_options_accepted_quality_statuses_required")
+        if any(item not in {"pass", "review", "fail", "unknown"} for item in self.accepted_quality_statuses):
+            raise ValueError("context_options_accepted_quality_statuses_invalid")
+
+
 @dataclass(slots=True)
 class UnitExtractionResult:
     unit_id: str
@@ -22,6 +49,8 @@ class UnitExtractionResult:
     relations: list[Relation] = field(default_factory=list)
     evidence: list[Evidence] = field(default_factory=list)
     rejected: list[dict[str, Any]] = field(default_factory=list)
+    context_requests: list[dict[str, Any]] = field(default_factory=list)
+    context_unit_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -30,7 +59,52 @@ class UnitExtractionResult:
             "relations": [item.to_dict() for item in self.relations],
             "evidence": [item.to_dict() for item in self.evidence],
             "rejected": self.rejected,
+            "context_requests": list(self.context_requests),
+            "context_unit_ids": list(self.context_unit_ids),
         }
+
+
+def _context_rejection(
+    primary: ExtractionUnit, candidate: ExtractionUnit, options: ContextOptions,
+) -> str | None:
+    if candidate.document_id != primary.document_id:
+        return "different_document"
+    if (
+        candidate.unit_id == primary.parent_id
+        or candidate.unit_id in primary.child_ids
+        or primary.unit_id == candidate.parent_id
+        or primary.unit_id in candidate.child_ids
+    ):
+        # 父子单元共享正文，放进来只会让 quote 绑定歧义、证据重复。
+        return "ancestor_or_descendant_unit"
+    if not candidate.body_text.strip():
+        return "empty_body_text"
+    quality = candidate.metadata.get("quality_status", "unknown")
+    if quality not in options.accepted_quality_statuses:
+        return "quality_not_accepted"
+    return None
+
+
+def _context_units(
+    units: list[ExtractionUnit], index: int, primary: ExtractionUnit,
+    direction: str, options: ContextOptions,
+) -> tuple[list[ExtractionUnit], list[dict[str, Any]]]:
+    order: list[ExtractionUnit] = []
+    if direction in {"prev", "both"}:
+        order.extend(reversed(units[:index]))
+    if direction in {"next", "both"}:
+        order.extend(units[index + 1:])
+    granted: list[ExtractionUnit] = []
+    skipped: list[dict[str, Any]] = []
+    for candidate in order:
+        if len(granted) >= options.max_context_units:
+            break
+        reason = _context_rejection(primary, candidate, options)
+        if reason is not None:
+            skipped.append({"unit_id": candidate.unit_id, "reason": reason})
+            continue
+        granted.append(candidate)
+    return granted, skipped
 
 
 class KnowledgeExtractionPipeline:
@@ -43,15 +117,20 @@ class KnowledgeExtractionPipeline:
     ) -> Fact:
         evidence_ids = [item.evidence_id for item in evidence]
         extractor_id = self.extractor.descriptor()["extractor_id"]
-        fact_id = stable_id("fact_", {
+        source_unit_ids = sorted({item.unit_id for item in evidence})
+        payload = {
             "document_id": unit.document_id, "unit_id": unit.unit_id,
             "candidate": candidate.to_dict(), "evidence_ids": evidence_ids,
             "extractor_id": extractor_id, "profile_id": self.extractor.profile_id,
-        })
+        }
+        if len(source_unit_ids) > 1:
+            # 单单元事实的 ID 与既有实现保持一致；跨单元才把来源集合纳入指纹。
+            payload["source_unit_ids"] = source_unit_ids
         return Fact(
-            fact_id=fact_id, document_id=unit.document_id, candidate=candidate,
-            source_unit_ids=[unit.unit_id], evidence_ids=evidence_ids,
-            extractor_id=extractor_id, profile_id=self.extractor.profile_id,
+            fact_id=stable_id("fact_", payload), document_id=unit.document_id,
+            candidate=candidate, source_unit_ids=source_unit_ids,
+            evidence_ids=evidence_ids, extractor_id=extractor_id,
+            profile_id=self.extractor.profile_id,
         )
 
     def _relation(
@@ -59,28 +138,36 @@ class KnowledgeExtractionPipeline:
     ) -> Relation:
         evidence_ids = [item.evidence_id for item in evidence]
         extractor_id = self.extractor.descriptor()["extractor_id"]
-        relation_id = stable_id("rel_", {
+        source_unit_ids = sorted({item.unit_id for item in evidence})
+        payload = {
             "document_id": unit.document_id, "unit_id": unit.unit_id,
             "candidate": candidate.to_dict(), "evidence_ids": evidence_ids,
-            "origin": "model", "extractor_id": extractor_id, "profile_id": self.extractor.profile_id,
-        })
+            "origin": "model", "extractor_id": extractor_id,
+            "profile_id": self.extractor.profile_id,
+        }
+        if len(source_unit_ids) > 1:
+            payload["source_unit_ids"] = source_unit_ids
         return Relation(
-            relation_id=relation_id, document_id=unit.document_id,
+            relation_id=stable_id("rel_", payload), document_id=unit.document_id,
             relation_type=candidate.relation_type, source_text=candidate.source_text,
             target_text=candidate.target_text, qualifiers=candidate.qualifiers,
-            source_unit_ids=[unit.unit_id], evidence_ids=evidence_ids,
+            source_unit_ids=source_unit_ids, evidence_ids=evidence_ids,
             origin="model", derivation="assertion_extractor",
             extractor_id=extractor_id, profile_id=self.extractor.profile_id,
         )
 
-    def extract_unit(self, unit: ExtractionUnit) -> UnitExtractionResult:
-        candidates = self.extractor.extract(unit)
-        result = UnitExtractionResult(unit_id=unit.unit_id, unit_content_hash=unit.content_hash)
+    def _publish(
+        self, unit: ExtractionUnit, candidates, result: UnitExtractionResult,
+        scope: list[ExtractionUnit],
+    ) -> UnitExtractionResult:
         evidence_by_id: dict[str, Evidence] = {}
         for candidate_type, rows in (("fact", candidates.facts), ("relation", candidates.relations)):
             for index, candidate in enumerate(rows):
                 try:
-                    bound = self.binder.bind_many(unit, candidate.evidence_quotes)
+                    if len(scope) > 1:
+                        bound = self.binder.bind_across(scope, candidate.evidence_quotes)
+                    else:
+                        bound = self.binder.bind_many(unit, candidate.evidence_quotes)
                     if candidate_type == "fact":
                         record = self._fact(unit, candidate, bound)
                         result.facts.append(record)
@@ -98,6 +185,50 @@ class KnowledgeExtractionPipeline:
         result.evidence = list(evidence_by_id.values())
         return result
 
+    def extract_unit(
+        self, unit: ExtractionUnit, context_units: Iterable[ExtractionUnit] = (),
+    ) -> UnitExtractionResult:
+        """单次提取；给出 context_units 时在扩展范围内绑定 Evidence。"""
+        scope = [unit, *list(context_units)]
+        result = UnitExtractionResult(unit_id=unit.unit_id, unit_content_hash=unit.content_hash)
+        result.context_unit_ids = [item.unit_id for item in scope[1:]]
+        candidates = self.extractor.extract(unit)
+        return self._publish(unit, candidates, result, scope)
+
+    def extract_unit_with_context(
+        self, unit: ExtractionUnit, *,
+        neighbors: Callable[[str], tuple[list[ExtractionUnit], list[dict[str, Any]]]],
+        options: ContextOptions,
+    ) -> UnitExtractionResult:
+        """提取器可申请相邻单元；每次申请都记录方向、理由、放行与跳过原因。"""
+        result = UnitExtractionResult(unit_id=unit.unit_id, unit_content_hash=unit.content_hash)
+        candidates = self.extractor.extract(unit)
+        scope = [unit]
+        while candidates.need_context is not None:
+            request = candidates.need_context
+            attempt = len(result.context_requests) + 1
+            if attempt > options.max_requests:
+                result.context_requests.append({
+                    "attempt": attempt, "direction": request.direction,
+                    "reason": request.reason, "granted_unit_ids": [], "skipped": [],
+                    "denied": "context_request_budget_exhausted",
+                })
+                break
+            granted, skipped = neighbors(request.direction)
+            result.context_requests.append({
+                "attempt": attempt, "direction": request.direction,
+                "reason": request.reason,
+                "granted_unit_ids": [item.unit_id for item in granted],
+                "skipped": skipped,
+                "denied": None if granted else "no_eligible_context_unit",
+            })
+            if not granted:
+                break
+            scope = [unit, *granted]
+            candidates = self.extractor.extract_with_context(unit, granted)
+        result.context_unit_ids = [item.unit_id for item in scope[1:]]
+        return self._publish(unit, candidates, result, scope)
+
 
 def extract_document(
     units: Iterable[ExtractionUnit],
@@ -105,6 +236,7 @@ def extract_document(
     *,
     document_ir: dict[str, Any] | None = None,
     include_numbered_references: bool = True,
+    context_options: ContextOptions | None = None,
 ) -> dict[str, Any]:
     """生成一个文档的派生快照；不修改 units 或 DocumentIR。"""
     units = list(units)
@@ -116,7 +248,22 @@ def extract_document(
         units, document_ir, include_numbered_references=include_numbered_references,
     )
     pipeline = KnowledgeExtractionPipeline(extractor) if extractor is not None else None
-    unit_results = [pipeline.extract_unit(unit) for unit in units] if pipeline is not None else []
+    options = context_options or ContextOptions()
+    positions = {unit.unit_id: index for index, unit in enumerate(units)}
+    unit_results = []
+    if pipeline is not None:
+        for unit in units:
+            if options.max_requests:
+                index = positions[unit.unit_id]
+                unit_results.append(pipeline.extract_unit_with_context(
+                    unit,
+                    neighbors=lambda direction, unit=unit, index=index: _context_units(
+                        units, index, unit, direction, options,
+                    ),
+                    options=options,
+                ))
+            else:
+                unit_results.append(pipeline.extract_unit(unit))
     rejected_count = sum(len(item.rejected) for item in unit_results)
     return {
         "schema_version": SCHEMA_VERSION, "document_id": document_id,
@@ -132,5 +279,7 @@ def extract_document(
             "evidence_count": len({item.evidence_id for item in unit_results for item in item.evidence} | {item.evidence_id for item in structural.evidence}),
             "rejected_candidate_count": rejected_count,
             "structural_diagnostic_count": len(structural.diagnostics),
+            "context_request_count": sum(len(item.context_requests) for item in unit_results),
+            "context_unit_count": sum(len(item.context_unit_ids) for item in unit_results),
         },
     }

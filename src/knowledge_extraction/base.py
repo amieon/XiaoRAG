@@ -4,7 +4,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import hashlib
 import json
-from typing import Any
+from typing import Any, Sequence
 
 from .models import ExtractionCandidates, OPEN_GENERIC_PROFILE
 from .units import ExtractionUnit
@@ -23,6 +23,12 @@ class AssertionExtractor(ABC):
     @abstractmethod
     def extract(self, unit: ExtractionUnit) -> ExtractionCandidates:
         """返回未绑定 Evidence 的候选；发布前必须经过统一 pipeline 校验。"""
+
+    def extract_with_context(
+        self, unit: ExtractionUnit, context_units: Sequence[ExtractionUnit],
+    ) -> ExtractionCandidates:
+        """带相邻单元上下文重新提取；默认实现忽略上下文。"""
+        return self.extract(unit)
 
     def parameters(self) -> dict[str, Any]:
         """可公开的非敏感参数；不得返回 API key、token 或请求头。"""

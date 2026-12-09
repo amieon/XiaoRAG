@@ -171,36 +171,70 @@ class RelationCandidate:
         )
 
 
+CONTEXT_DIRECTIONS = {"next", "prev", "both"}
+
+
+@dataclass(slots=True)
+class ContextRequest:
+    """提取器认为当前单元被切断时，向程序申请相邻单元的上下文。"""
+
+    direction: str
+    reason: str
+
+    def __post_init__(self) -> None:
+        if self.direction not in CONTEXT_DIRECTIONS:
+            raise ValueError("context_request_direction_must_be_next_prev_or_both")
+        self.reason = _text(self.reason, name="context_request.reason")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"direction": self.direction, "reason": self.reason}
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "ContextRequest":
+        if not isinstance(value, Mapping):
+            raise ValueError("context_request_requires_object")
+        _check_keys(value, {"direction", "reason"}, name="context_request")
+        return cls(direction=value.get("direction"), reason=value.get("reason"))
+
+
 @dataclass(slots=True)
 class ExtractionCandidates:
     facts: list[FactCandidate] = field(default_factory=list)
     relations: list[RelationCandidate] = field(default_factory=list)
+    need_context: ContextRequest | None = None
 
     def __post_init__(self) -> None:
         if any(not isinstance(item, FactCandidate) for item in self.facts):
             raise ValueError("facts_require_fact_candidate_list")
         if any(not isinstance(item, RelationCandidate) for item in self.relations):
             raise ValueError("relations_require_relation_candidate_list")
+        if self.need_context is not None and not isinstance(self.need_context, ContextRequest):
+            raise ValueError("need_context_requires_context_request")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "facts": [item.to_dict() for item in self.facts],
             "relations": [item.to_dict() for item in self.relations],
         }
+        if self.need_context is not None:
+            payload["need_context"] = self.need_context.to_dict()
+        return payload
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "ExtractionCandidates":
         if not isinstance(value, Mapping):
             raise ValueError("model_json_requires_object")
-        _check_keys(value, {"facts", "relations"}, name="model_json")
+        _check_keys(value, {"facts", "relations", "need_context"}, name="model_json")
         if "facts" not in value or "relations" not in value:
             raise ValueError("model_json_requires_facts_and_relations_arrays")
         facts, relations = value["facts"], value["relations"]
         if not isinstance(facts, list) or not isinstance(relations, list):
             raise ValueError("model_json_requires_facts_and_relations_arrays")
+        request = value.get("need_context")
         return cls(
             facts=[FactCandidate.from_dict(item) for item in facts],
             relations=[RelationCandidate.from_dict(item) for item in relations],
+            need_context=None if request is None else ContextRequest.from_dict(request),
         )
 
 

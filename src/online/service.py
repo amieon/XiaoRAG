@@ -262,6 +262,25 @@ class EvidenceTaskService:
                 or hit.get("derivation") != "derived_fact_text_not_original_body"
             ):
                 return None, "fact_source_binding_missing"
+            declared_units = hit.get("source_unit_ids")
+            if declared_units is not None and (
+                not isinstance(declared_units, list) or not declared_units
+                or any(not isinstance(item, str) or not item for item in declared_units)
+                or hit.get("source_unit_id") not in declared_units
+            ):
+                return None, "fact_source_unit_ids_invalid"
+            declared_hashes = hit.get("source_unit_content_hashes")
+            if declared_hashes is not None:
+                if (
+                    not isinstance(declared_hashes, dict)
+                    or any(
+                        not isinstance(key, str) or not isinstance(value, str)
+                        for key, value in declared_hashes.items()
+                    )
+                ):
+                    return None, "fact_source_unit_hashes_invalid"
+                if declared_hashes.get(hit.get("source_unit_id")) != hit.get("source_unit_content_hash"):
+                    return None, "fact_source_unit_hash_mismatch"
             source_evidence = hit.get("source_evidence")
             source_evidence_ids = hit.get("source_evidence_ids")
             if (
@@ -341,6 +360,10 @@ class EvidenceTaskService:
             "derivation": hit.get("derivation") if (is_fact or is_table_row) else None,
             "table_row": deepcopy(hit.get("table_row")) if is_table_row else None,
             "source_evidence_ids": deepcopy(hit.get("source_evidence_ids") or []) if is_fact else [],
+            "source_unit_ids": (
+                deepcopy(hit.get("source_unit_ids") or [hit.get("source_unit_id")])
+                if is_fact else []
+            ),
             "source_evidence": deepcopy(hit.get("source_evidence") or []) if is_fact else [],
             "extractor_id": hit.get("extractor_id") if is_fact else None,
             "profile_id": hit.get("profile_id") if is_fact else None,

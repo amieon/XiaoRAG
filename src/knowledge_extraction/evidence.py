@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any
+from typing import Any, Sequence
 
 from .models import Evidence, stable_id
 from .units import ExtractionUnit
@@ -57,6 +57,37 @@ class EvidenceBinder:
             unit_content_hash=unit.content_hash, quote=quote, body_start=start, body_end=end,
             source_refs=refs, mapping=mapping,
         )
+
+    def bind_across(
+        self, units: Sequence[ExtractionUnit], quotes: list[str],
+    ) -> list[Evidence]:
+        """跨多个单元绑定：每条 quote 必须恰好在一个单元里唯一出现。
+
+        多个单元都命中或都不命中都拒绝，避免把同一句话绑到错误来源。
+        """
+        if not quotes:
+            raise EvidenceBindingError("model_candidate_requires_evidence_quote")
+        by_id: dict[str, ExtractionUnit] = {}
+        for unit in units:
+            if unit.unit_id in by_id:
+                raise EvidenceBindingError("duplicate_context_unit_id")
+            by_id[unit.unit_id] = unit
+        result: list[Evidence] = []
+        seen: set[str] = set()
+        for quote in quotes:
+            matches = [
+                unit for unit in units
+                if quote in unit.body_text and unit.body_text.find(quote, unit.body_text.find(quote) + 1) < 0
+            ]
+            if not matches:
+                raise EvidenceBindingError("evidence_quote_not_in_any_unit")
+            if len(matches) > 1:
+                raise EvidenceBindingError("ambiguous_evidence_quote_across_units")
+            evidence = self.bind(matches[0], quote)
+            if evidence.evidence_id not in seen:
+                result.append(evidence)
+                seen.add(evidence.evidence_id)
+        return result
 
     def bind_many(self, unit: ExtractionUnit, quotes: list[str]) -> list[Evidence]:
         if not quotes:

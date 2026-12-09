@@ -22,6 +22,19 @@ def _required_text(value: Any, name: str) -> str:
     return value.strip()
 
 
+_QUALITY_PRIORITY = {"fail": 3, "review": 2, "unknown": 1, "pass": 0}
+
+
+def _combine_quality(statuses: Any) -> str:
+    """多源单元取最差质量：任一来源不可靠，整条事实都不能当成高置信。"""
+    worst = "pass"
+    for status in statuses:
+        value = status if status in _QUALITY_PRIORITY else "unknown"
+        if _QUALITY_PRIORITY[value] > _QUALITY_PRIORITY[worst]:
+            worst = value
+    return worst
+
+
 def _json_value(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
 
@@ -131,18 +144,35 @@ def adapt_facts(
             raise ValueError("fact_retrieval_requires_source_verified_status")
         source_ids = fact.get("source_unit_ids")
         evidence_ids = fact.get("evidence_ids")
-        if not isinstance(source_ids, list) or len(source_ids) != 1 or not isinstance(source_ids[0], str):
-            raise ValueError("fact_retrieval_requires_exactly_one_source_unit")
+        if (
+            not isinstance(source_ids, list) or not source_ids
+            or any(not isinstance(item, str) or not item for item in source_ids)
+            or len(set(source_ids)) != len(source_ids)
+        ):
+            raise ValueError("fact_retrieval_requires_unique_source_units")
         if not isinstance(evidence_ids, list) or not evidence_ids or any(
             not isinstance(item, str) or not item for item in evidence_ids
         ) or len(set(evidence_ids)) != len(evidence_ids):
             raise ValueError("fact_retrieval_requires_unique_evidence_ids")
+        # 跨单元事实：每个源单元都要在快照里，且权限策略必须一致，
+        # 否则一条事实会绕过较严格那侧的权限边界。
+        resolved: dict[str, tuple[Mapping[str, Any], str]] = {}
+        for candidate_id in source_ids:
+            candidate_source = sources.get((document_id, candidate_id))
+            if candidate_source is None:
+                raise ValueError("fact_source_unit_missing_from_retrieval_snapshot")
+            resolved[candidate_id] = (
+                candidate_source,
+                hashlib.sha256(candidate_source["body_text"].encode("utf-8")).hexdigest(),
+            )
+        securities = {
+            json.dumps(item["security"], ensure_ascii=False, sort_keys=True, allow_nan=False)
+            for item, _ in resolved.values()
+        }
+        if len(securities) > 1:
+            raise ValueError("fact_sources_security_mismatch")
         source_id = source_ids[0]
-        source = sources.get((document_id, source_id))
-        if source is None:
-            raise ValueError("fact_source_unit_missing_from_retrieval_snapshot")
-        source_body = source["body_text"]
-        source_body_hash = hashlib.sha256(source_body.encode("utf-8")).hexdigest()
+        source, source_body_hash = resolved[source_id]
         bound_evidence = []
         refs = []
         ref_keys = set()
@@ -150,9 +180,13 @@ def adapt_facts(
             evidence = evidence_by_id.get(evidence_id)
             if evidence is None:
                 raise ValueError("fact_evidence_missing_from_extraction_snapshot")
+            evidence_unit = evidence.get("unit_id")
+            if evidence_unit not in resolved:
+                raise ValueError("fact_evidence_unit_not_declared_as_source")
+            evidence_source, evidence_hash = resolved[evidence_unit]
             _validate_evidence(
-                evidence, fact=fact, source_id=source_id, source=source,
-                source_body_hash=source_body_hash,
+                evidence, fact=fact, source_id=evidence_unit, source=evidence_source,
+                source_body_hash=evidence_hash,
             )
             bound_evidence.append(deepcopy(dict(evidence)))
             for ref in evidence["source_refs"]:
@@ -178,6 +212,22 @@ def adapt_facts(
         parent_id = source.get("parent_id")
         if not isinstance(source_unit_id, str) or not source_unit_id or not isinstance(parent_id, str) or not parent_id:
             raise ValueError("fact_source_parent_identity_missing")
+        # 检索层使用的命名空间化单元 id 列表，与 source_unit_id 同一口径。
+        unit_refs: list[str] = []
+        unit_hashes: dict[str, str] = {}
+        for candidate_id in source_ids:
+            item, digest = resolved[candidate_id]
+            ref = (
+                item.get("parent_id")
+                if item.get("schema_version") == "retrieval-parent.v1"
+                else item.get("unit_id")
+            )
+            if not isinstance(ref, str) or not ref:
+                raise ValueError("fact_source_parent_identity_missing")
+            unit_refs.append(ref)
+            unit_hashes[ref] = digest
+        if len(set(unit_refs)) != len(unit_refs):
+            raise ValueError("fact_source_unit_refs_must_be_unique")
         result.append({
             "schema_version": FACT_SCHEMA,
             "unit_id": fact_id,
@@ -185,6 +235,8 @@ def adapt_facts(
             "document_id": document_id,
             "parent_id": parent_id,
             "source_unit_id": source_unit_id,
+            "source_unit_ids": unit_refs,
+            "source_unit_content_hashes": unit_hashes,
             "source_chunk_id": source_id,
             "source_unit_content_hash": source_body_hash,
             "embedding_text": embedding_text,
@@ -212,8 +264,13 @@ def adapt_facts(
             "page_numbers": pages,
             "security": deepcopy(source["security"]),
             "asset_refs": [],
-            "content_kinds": deepcopy(source.get("content_kinds") or []),
-            "quality_status": source.get("quality_status", "unknown"),
+            "content_kinds": sorted({
+                kind for item, _ in resolved.values()
+                for kind in (item.get("content_kinds") or [])
+            }),
+            "quality_status": _combine_quality(
+                item.get("quality_status", "unknown") for item, _ in resolved.values()
+            ),
             "quality": deepcopy(source.get("quality", {"status": source.get("quality_status", "unknown")})),
             "provenance": {
                 "source_producer": (source.get("provenance") or {}).get("producer"),

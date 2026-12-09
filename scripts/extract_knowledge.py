@@ -24,6 +24,7 @@ if str(SRC) not in sys.path:
 
 from knowledge_extraction import ExtractionUnit, build_extractor, extract_document
 from knowledge_extraction.models import SCHEMA_VERSION
+from knowledge_extraction.pipeline import ContextOptions
 
 
 def _read_json(path: Path) -> Any:
@@ -84,13 +85,35 @@ def _build_extractor(args):
     return build_extractor(settings)
 
 
+def _context_options(args) -> ContextOptions:
+    """命令行优先，其次配置文件；默认关闭，保持既有单单元行为。"""
+    settings = {}
+    try:
+        config = _read_json(args.config)
+        if isinstance(config, dict) and isinstance(config.get("context"), dict):
+            settings = dict(config["context"])
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+        settings = {}
+    max_requests = args.max_context_requests
+    if max_requests is None:
+        max_requests = settings.get("max_requests", 0)
+    max_context_units = args.max_context_units
+    if max_context_units is None:
+        max_context_units = settings.get("max_context_units", 2)
+    return ContextOptions(
+        max_requests=max_requests, max_context_units=max_context_units,
+    )
+
+
 def _extract_one(source: Path, output: Path, args, extractor) -> dict:
     """处理一份文档；批量调用方复用同一个 extractor，避免重复加载模型。"""
     units = [ExtractionUnit.from_dict(row) for row in _input_rows(source)]
     document_ir = _read_json(args.document_ir) if args.document_ir else None
+    context_options = _context_options(args)
     result = extract_document(
         units, extractor, document_ir=document_ir,
         include_numbered_references=not args.no_numbered_references,
+        context_options=context_options,
     )
     output.mkdir(parents=True, exist_ok=True)
     facts, relations, rejected = [], [], []
@@ -123,6 +146,19 @@ def _extract_one(source: Path, output: Path, args, extractor) -> dict:
     _write_json(output / "diagnostics.json", {
         "schema_version": SCHEMA_VERSION, "structural": result["structural"]["diagnostics"],
     })
+    _write_json(output / "context-requests.json", {
+        "schema_version": SCHEMA_VERSION,
+        "max_requests": context_options.max_requests,
+        "max_context_units": context_options.max_context_units,
+        "units": [
+            {
+                "unit_id": unit_result["unit_id"],
+                "context_unit_ids": unit_result["context_unit_ids"],
+                "requests": unit_result["context_requests"],
+            }
+            for unit_result in result["units"]
+        ],
+    })
     manifest = {
         "schema_version": SCHEMA_VERSION, "document_id": result["document_id"],
         "source_content_hashes": result["source_content_hashes"], "extractor": result["extractor"],
@@ -130,6 +166,7 @@ def _extract_one(source: Path, output: Path, args, extractor) -> dict:
         "files": {
             "facts": "facts.jsonl", "relations": "relations.jsonl", "evidence": "evidence.jsonl",
             "rejected": "rejected.json", "diagnostics": "diagnostics.json",
+            "context_requests": "context-requests.json",
         },
         "scope": "derived_records_only; original_knowledge_units_unchanged",
         "validation": "model_candidates_require_exact_unit_body_evidence; no_model_accuracy_claim",
@@ -208,6 +245,13 @@ def main() -> int:
     parser.add_argument("--structure-only", action="store_true", help="不调用语义提取器，只生成确定性结构关系")
     parser.add_argument("--no-numbered-references", action="store_true", help="关闭唯一编号题注引用解析")
     parser.add_argument("--fail-on-rejected", action="store_true", help="存在未通过 Evidence 校验的候选时返回退出码 2")
+    parser.add_argument(
+        "--max-context-requests", type=int,
+        help="每个单元最多申请几次相邻上下文；0 关闭（默认读配置，仍缺省为 0）",
+    )
+    parser.add_argument(
+        "--max-context-units", type=int, help="每次申请最多放行几个相邻单元（默认 2）",
+    )
     args = parser.parse_args()
     source, output = args.input.resolve(), args.output.resolve()
     if not source.exists():
