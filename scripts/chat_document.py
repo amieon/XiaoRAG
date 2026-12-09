@@ -11,6 +11,13 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from feedback import (
+    append_jsonl,
+    build_issue,
+    context_from_turn,
+    issues_from_turn,
+    scope_from_turn,
+)
 from hybrid_retrieval.hybrid import PgvectorHybridSession
 from hybrid_retrieval.reranking import CrossEncoderReranker
 from online import (
@@ -89,6 +96,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-fallback", action="store_true", help="routed 模式关闭跨源回退",
     )
     parser.add_argument("--routing-seed", type=int, default=0, help="random 路由的固定种子")
+    parser.add_argument(
+        "--feedback-dir", type=Path, default=Path("var/feedback"),
+        help="问题单与审核决策的存放目录",
+    )
+    parser.add_argument("--reporter", default="user", help="问题单报告人标识")
+    parser.add_argument(
+        "--collect-issues", action="store_true",
+        help="每轮自动把缺口与冲突写成问题单草稿（默认只在 --feedback 模式下记录）",
+    )
     parser.add_argument("--trace", action="store_true", help="每轮打印停止原因、预算和证据 ID，不打印凭证")
     return parser
 
@@ -209,6 +225,8 @@ def main() -> int:
         return 2
 
     print(f"会话 {session.session_id}；输入 q／quit／exit 退出，输入 /new 新建会话。")
+    print("输入 --feedback 进入反馈模式，为上一轮结果填写问题单。")
+    last_result: dict | None = None
     while True:
         try:
             question = input("你> ").strip()
@@ -229,12 +247,48 @@ def main() -> int:
             except (ValueError, RuntimeError, OSError) as exc:
                 print(f"新建会话失败：{exc}")
             continue
+        if question.startswith("--feedback"):
+            # 反馈是旁路采集：不影响任何一轮回答，只把上一轮的证据上下文写成问题单。
+            if last_result is None:
+                print("还没有可反馈的轮次。")
+                continue
+            try:
+                summary = question[len("--feedback"):].strip() or input("问题描述> ").strip()
+                why = input("为什么需要修改（可留空）> ").strip() or "用户反馈本轮结果需要修正"
+                category = input(
+                    "类别 page_quality/table_structure/unit_boundary/fact_extraction/"
+                    "index/retrieval_eval/permission/other（默认 other）> "
+                ).strip() or "other"
+                kind = input("类型 answer/retrieval/gap/conflict/other（默认 answer）> ").strip() or "answer"
+                issue = build_issue(
+                    kind=kind, category=category, summary=summary, why=why,
+                    reporter_id=args.reporter, scope=scope_from_turn(last_result),
+                    context=context_from_turn(last_result),
+                )
+                appended = append_jsonl(
+                    args.feedback_dir / "issues.jsonl", [issue], key="issue_id",
+                )
+                print(f"已记录问题单 {issue['issue_id']}（新增 {appended} 条）")
+            except (ValueError, OSError, EOFError, KeyboardInterrupt) as exc:
+                print(f"反馈记录失败：{exc}")
+            continue
         try:
             result = engine.run_session_turn(session, question)
         except (ValueError, RuntimeError, OSError) as exc:
             # 单轮失败不删除会话，也不破坏后续输入；旧证据不会直接用于下一轮回答。
             print(f"本轮失败：{exc}")
             continue
+        last_result = result
+        if args.collect_issues:
+            try:
+                collected = issues_from_turn(result, reporter_id=args.reporter)
+                appended = append_jsonl(
+                    args.feedback_dir / "issues.jsonl", collected, key="issue_id",
+                )
+                if appended:
+                    print(f"已自动记录 {appended} 条问题单草稿。")
+            except (ValueError, OSError) as exc:
+                print(f"问题单采集失败：{exc}")
         print("助手> " + (result.get("answer") or "本轮没有可显示的回答。"))
         if args.trace:
             _trace(result)
