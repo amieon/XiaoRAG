@@ -165,7 +165,13 @@ class AdaptiveChatEngine:
             if signature in seen_plans or (seen_queries and not queries - seen_queries):
                 stop_reason = "repeated_plan_or_queries"
                 break
-            upper_bound = retrieval_call_upper_bound(next_plan)
+            upper_bound = retrieval_call_upper_bound(
+                next_plan,
+                allow_source_fallback=bool(getattr(self.service, "routing_allow_fallback", True)),
+                allow_scope_fallback=bool(
+                    getattr(self.service, "routing_chapter_scope_fallback", True)
+                ),
+            )
             if search_used + upper_bound > self.max_search_calls:
                 stop_reason = "search_call_budget_exhausted"
                 break

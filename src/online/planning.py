@@ -11,10 +11,13 @@ from .query_cleaning import QueryRejectedError, sanitize_query_text
 
 QUERY_PLAN_SCHEMA = "query-plan.v1"
 EVIDENCE_SOURCE_CHOICES = {"knowledge_units", "facts", "auto"}
+TITLE_PATH_LIMIT = 8
+TITLE_SEGMENT_LIMIT = 200
 TASK_TYPES = {"generic", "simple_fact", "semantic", "exact_field", "table", "comparison", "multi_hop"}
 _GROUP_KEYS = {
     "group_id", "query", "required", "document_ids", "depends_on",
     "min_evidence_count", "min_document_count", "refill_queries", "evidence_source",
+    "title_paths",
 }
 _LIMIT_KEYS = {
     "top_k", "candidate_k", "rrf_k", "dense_weight", "bm25_weight",
@@ -101,6 +104,26 @@ def _limits(value: Mapping[str, Any] | None) -> dict[str, Any]:
     return result
 
 
+def _title_paths(value: Any, name: str) -> list[list[str]]:
+    """章节范围：每条路径是标题层级序列，匹配时按前缀命中（含全部子章节）。"""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)) or len(value) > TITLE_PATH_LIMIT:
+        raise ValueError(f"{name}_requires_at_most_{TITLE_PATH_LIMIT}_paths")
+    result: list[list[str]] = []
+    for path in value:
+        if not isinstance(path, (list, tuple)) or not path or len(path) > TITLE_PATH_LIMIT:
+            raise ValueError(f"{name}_requires_nonempty_path_with_at_most_{TITLE_PATH_LIMIT}_segments")
+        segments = []
+        for segment in path:
+            if not isinstance(segment, str) or not segment.strip() or len(segment) > TITLE_SEGMENT_LIMIT:
+                raise ValueError(f"{name}_requires_nonempty_segment")
+            segments.append(" ".join(segment.split()))
+        if segments not in result:
+            result.append(segments)
+    return result
+
+
 def _evidence_source(value: Any, name: str, fallback: str) -> str:
     if value is None:
         return fallback
@@ -111,6 +134,7 @@ def _evidence_source(value: Any, name: str, fallback: str) -> str:
 
 def _groups(
     values: Any, task_type: str, query: str, document_ids: list[str], plan_source: str,
+    plan_title_paths: list[list[str]],
 ) -> list[dict[str, Any]]:
     if values is None:
         if task_type != "semantic":
@@ -154,10 +178,19 @@ def _groups(
             "evidence_source": _evidence_source(
                 raw.get("evidence_source"), "evidence_group_evidence_source", plan_source,
             ),
+            "title_paths": _title_paths(
+                raw.get("title_paths"), "evidence_group_title_paths",
+            ),
         })
     ids = [group["group_id"] for group in groups]
     if len(set(ids)) != len(ids):
         raise ValueError("evidence_group_ids_must_be_unique")
+    # 组级章节范围必须落在计划级范围之内，模型不能借组级字段扩大范围。
+    if plan_title_paths:
+        for group in groups:
+            for path in group["title_paths"]:
+                if not any(path[:len(plan_path)] == plan_path for plan_path in plan_title_paths):
+                    raise ValueError("evidence_group_title_scope_escapes_query_plan")
     # 运行时硬约束：表格任务拿不到行列定位，比较任务必须同源，否则无法对齐。
     if task_type == "table" and any(
         group["evidence_source"] == "facts" for group in groups
@@ -204,7 +237,7 @@ def validate_query_plan(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("query_plan_requires_object")
     allowed = {
         "schema_version", "query", "task_type", "document_ids",
-        "evidence_groups", "limits", "evidence_source",
+        "evidence_groups", "limits", "evidence_source", "title_paths",
     }
     unknown = sorted(set(value) - allowed)
     if unknown:
@@ -217,14 +250,17 @@ def validate_query_plan(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("unsupported_task_type")
     document_ids = _strings(value.get("document_ids", []), "query_plan_document_ids")
     plan_source = _evidence_source(value.get("evidence_source"), "query_plan_evidence_source", "auto")
+    plan_title_paths = _title_paths(value.get("title_paths"), "query_plan_title_paths")
     return {
         "schema_version": QUERY_PLAN_SCHEMA,
         "query": query,
         "task_type": task_type,
         "document_ids": document_ids,
         "evidence_source": plan_source,
+        "title_paths": plan_title_paths,
         "evidence_groups": _groups(
             value.get("evidence_groups"), task_type, query, document_ids, plan_source,
+            plan_title_paths,
         ),
         "limits": _limits(value.get("limits")),
     }
@@ -235,6 +271,7 @@ def build_query_plan(
     evidence_groups: list[dict[str, Any]] | None = None,
     document_ids: Iterable[str] = (), limits: Mapping[str, Any] | None = None,
     evidence_source: str | None = None,
+    title_paths: list[list[str]] | None = None,
 ) -> dict[str, Any]:
     """单语义问题可零配置；比较／多跳等任务必须显式给出证据组。"""
     if isinstance(document_ids, (str, bytes)):
@@ -249,6 +286,8 @@ def build_query_plan(
     }
     if evidence_source is not None:
         payload["evidence_source"] = evidence_source
+    if title_paths is not None:
+        payload["title_paths"] = title_paths
     return validate_query_plan(payload)
 
 

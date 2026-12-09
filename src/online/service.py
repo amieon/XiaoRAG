@@ -133,9 +133,17 @@ class EvidenceTaskService:
         seed = config.get("random_seed", 0)
         if type(seed) is not int:
             raise ValueError("routing_random_seed_must_be_integer")
+        chapter_scope = config.get("chapter_scope", True)
+        if type(chapter_scope) is not bool:
+            raise ValueError("routing_chapter_scope_must_be_boolean")
+        chapter_scope_fallback = config.get("chapter_scope_fallback", True)
+        if type(chapter_scope_fallback) is not bool:
+            raise ValueError("routing_chapter_scope_fallback_must_be_boolean")
         self.routing_mode = mode
         self.routing_allow_fallback = allow_fallback
         self.routing_seed = seed
+        self.routing_chapter_scope = chapter_scope
+        self.routing_chapter_scope_fallback = chapter_scope_fallback
 
     @staticmethod
     def _normalize_sessions(session, evidence_source: str) -> dict[str, Any]:
@@ -156,12 +164,28 @@ class EvidenceTaskService:
             sessions = {evidence_source: sessions[evidence_source]}
         return sessions
 
+    @staticmethod
+    def _scope_paths(plan: Mapping[str, Any], group: Mapping[str, Any]) -> list[list[str]]:
+        """组级章节范围优先，否则继承计划级；空表示不限制章节。"""
+        group_paths = group.get("title_paths") or []
+        return list(group_paths) if group_paths else list(plan.get("title_paths") or [])
+
+    @staticmethod
+    def _matches_scope(title_path: Any, scope_paths: list[list[str]]) -> bool:
+        if not isinstance(title_path, list):
+            return False
+        return any(title_path[:len(path)] == path for path in scope_paths)
+
     def _eligible_ids(
         self, plan: Mapping[str, Any], group: Mapping[str, Any], principals: set[str],
-        source: str,
+        source: str, *, scoped: bool = True,
     ) -> set[str]:
         plan_documents = set(plan["document_ids"])
         group_documents = set(group["document_ids"])
+        scope_paths = (
+            self._scope_paths(plan, group)
+            if scoped and self.routing_chapter_scope else []
+        )
         result = set()
         for unit_id, unit in self.sessions[source].units_by_id.items():
             document_id = unit.get("document_id")
@@ -176,6 +200,8 @@ class EvidenceTaskService:
                 continue
             allowed = security.get("allowed_principals")
             if not isinstance(allowed, list) or not principals.intersection(allowed):
+                continue
+            if scope_paths and not self._matches_scope(unit.get("title_path"), scope_paths):
                 continue
             result.add(unit_id)
         return result
@@ -477,7 +503,9 @@ class EvidenceTaskService:
             group["group_id"]: {
                 "evidence": {}, "attempts": [], "rejected": Counter(),
                 "refill_rounds": 0, "dependency_blocked": False,
-                "eligible_counts": {}, "sources_used": [],
+                "eligible_counts": {}, "unscoped_eligible": {}, "sources_used": [],
+                "scope_paths": [], "scope_fallback_used": False,
+                "scope_fallback_reason": None,
             }
             for group in groups
         }
@@ -487,7 +515,7 @@ class EvidenceTaskService:
 
         def execute(
             group: dict[str, Any], source: str, round_no: int, queries: list[str],
-            candidate_k: int,
+            candidate_k: int, scoped: bool = True,
         ) -> None:
             state = states[group["group_id"]]
             if any(not self._covered(
@@ -497,8 +525,14 @@ class EvidenceTaskService:
                 state["dependency_blocked"] = True
                 return
             state["dependency_blocked"] = False
-            allowed = self._eligible_ids(plan, group, caller, source)
-            state["eligible_counts"][source] = len(allowed)
+            scope_paths = self._scope_paths(plan, group) if self.routing_chapter_scope else []
+            if scope_paths:
+                state["scope_paths"] = scope_paths
+                state["unscoped_eligible"][source] = len(
+                    self._eligible_ids(plan, group, caller, source, scoped=False)
+                )
+            allowed = self._eligible_ids(plan, group, caller, source, scoped=scoped)
+            state["eligible_counts"][(source, scoped)] = len(allowed)
             if not allowed:
                 return
             for query in queries:
@@ -517,8 +551,8 @@ class EvidenceTaskService:
                     }:
                         state["evidence"][evidence["evidence_id"]] = evidence
                 state["attempts"].append({
-                    "round": round_no, "source": source, "query": query,
-                    "candidate_k": candidate_k, "hit_count": len(hits),
+                    "round": round_no, "source": source, "scoped": scoped,
+                    "query": query, "candidate_k": candidate_k, "hit_count": len(hits),
                     "accepted_new_count": len(state["evidence"]) - before,
                 })
                 state["refill_rounds"] = max(state["refill_rounds"], round_no)
@@ -561,6 +595,33 @@ class EvidenceTaskService:
                     base_k * (2 ** round_no),
                 )
 
+        # 章节范围回退：范围把候选全排除时退回全局，只在同一来源内重试。
+        for group in groups:
+            if not group["required"]:
+                continue
+            group_id = group["group_id"]
+            state, decision = states[group_id], decisions[group_id]
+            if self._covered(group, state["evidence"].values()):
+                continue
+            if not state["scope_paths"] or not self.routing_chapter_scope_fallback:
+                continue
+            if state["dependency_blocked"]:
+                continue
+            if not state["unscoped_eligible"].get(decision["source"]):
+                continue
+            state["scope_fallback_used"] = True
+            state["scope_fallback_reason"] = "chapter_scope_not_covered"
+            for round_no in range(0, max_refill + 1):
+                if self._covered(group, state["evidence"].values()):
+                    break
+                queries = [group["query"]] if round_no <= 1 else group["refill_queries"]
+                if not queries:
+                    continue
+                execute(
+                    group, decision["source"], round_no, queries,
+                    base_k * (2 ** round_no), scoped=False,
+                )
+
         # 回退：只对"没找到"类缺口换源，权限／质量、依赖与预算缺口不换源。
         for group in groups:
             if not group["required"]:
@@ -571,7 +632,11 @@ class EvidenceTaskService:
                 continue
             if decision["fallback"] is None or state["dependency_blocked"]:
                 continue
-            if not state["eligible_counts"].get(decision["source"]):
+            primary_eligible = sum(
+                value for (source, _), value in state["eligible_counts"].items()
+                if source == decision["source"]
+            )
+            if not primary_eligible:
                 continue
             decision["fallback_used"] = True
             decision["fallback_reason"] = "primary_source_not_covered"
@@ -582,7 +647,8 @@ class EvidenceTaskService:
                 if not queries:
                     continue
                 execute(
-                    group, decision["fallback"], round_no, queries, base_k * (2 ** round_no),
+                    group, decision["fallback"], round_no, queries,
+                    base_k * (2 ** round_no), scoped=False,
                 )
         return self._context(plan, groups, states, decisions)
 
@@ -665,11 +731,20 @@ class EvidenceTaskService:
             group_id = group["group_id"]
             state = states[group_id]
             eligible_total = sum(state["eligible_counts"].values())
+            scoped_total = sum(
+                value for (_, scoped), value in state["eligible_counts"].items() if scoped
+            )
+            unscoped_total = sum(state["unscoped_eligible"].values())
+            scope_excluded_all = (
+                bool(state["scope_paths"]) and scoped_total == 0 and unscoped_total > 0
+            )
             if group["required"] and not retrieved_coverage[group_id]:
                 if status == "forbidden":
                     reason = "caller_principals_required"
                 elif state["dependency_blocked"]:
                     reason = "dependency_evidence_group_not_covered"
+                elif scope_excluded_all:
+                    reason = "chapter_scope_excluded_all_candidates"
                 elif not eligible_total:
                     reason = "no_permission_and_quality_eligible_candidates"
                 else:
@@ -717,6 +792,11 @@ class EvidenceTaskService:
                     "fallback_used": decision.get("fallback_used", False),
                     "fallback_reason": decision.get("fallback_reason"),
                     "sources_used": list(state["sources_used"]),
+                    "chapter_scope": {
+                        "title_paths": list(state["scope_paths"]),
+                        "fallback_used": state["scope_fallback_used"],
+                        "fallback_reason": state["scope_fallback_reason"],
+                    },
                 },
             })
 
@@ -764,6 +844,8 @@ class EvidenceTaskService:
                 "mode": self.routing_mode,
                 "allow_fallback": self.routing_allow_fallback,
                 "random_seed": self.routing_seed,
+                "chapter_scope": self.routing_chapter_scope,
+                "chapter_scope_fallback": self.routing_chapter_scope_fallback,
                 "available_sources": sorted(self.sessions),
             },
             "status": status,

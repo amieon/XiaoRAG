@@ -73,7 +73,10 @@ def _group_may_fallback(plan: Mapping[str, Any], group: Mapping[str, Any]) -> bo
     return group.get("evidence_source", "auto") in {"auto", "facts"}
 
 
-def retrieval_call_upper_bound(plan: Mapping[str, Any]) -> int:
+def retrieval_call_upper_bound(
+    plan: Mapping[str, Any], *, allow_source_fallback: bool = True,
+    allow_scope_fallback: bool = True,
+) -> int:
     """执行前计算最坏检索调用数，供跨重规划轮次的硬预算准入。
 
     可能跨源回退的组按两倍计：这是保守上界，always_units 等消融模式会略高估，
@@ -87,7 +90,14 @@ def retrieval_call_upper_bound(plan: Mapping[str, Any]) -> int:
             group_total += 1
         if group["required"] and refill_rounds >= 2:
             group_total += len(group["refill_queries"])
-        total += group_total * (2 if _group_may_fallback(plan, group) else 1)
+        multiplier = 1
+        if allow_source_fallback and _group_may_fallback(plan, group):
+            multiplier *= 2
+        if allow_scope_fallback and (
+            group.get("title_paths") or plan.get("title_paths")
+        ):
+            multiplier *= 2
+        total += group_total * multiplier
     return total
 
 
@@ -111,6 +121,8 @@ PLANNER_SYSTEM_PROMPT = (
 历史摘要只用于理解对话，不是事实证据。不要输出 principals、凭证、索引路径或额外字段。
 所有证据组必须真实必要，不为了凑数拆分。
 可选字段 evidence_source（knowledge_units／facts／auto）用于指定该组从哪类索引取证据；不确定时写 auto，由运行时按任务类型路由。表格任务不得写 facts，比较任务的各组必须写同一个值。
+可选字段 title_paths 是章节范围：数组的数组，每条路径是标题层级序列（如 [["第一章","1.2 范围"]]），命中时包含该章节及其全部子章节。
+只在问题明确指向某个章节时填写；不确定就留空，范围过窄时运行时会回退到全局。
 只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。
 输出对象必须严格采用以下字段形状；示例中的查询文字按实际问题替换，schema_version 必须逐字等于 query-plan.v1：
 {
