@@ -150,6 +150,10 @@ def _join(left: dict, right: dict, relation: dict, native: dict,
     source_ids = [fragment["block_id"] for fragment in fragments]
     metadata["chunk_preprocess"] = {"source_block_ids": source_ids, "relation_ids": list(relation_ids),
                                      "join_separator": "\n", "logical_object": left["kind"]}
+    acceptance = _metadata(relation).get("acceptance")
+    if isinstance(acceptance, dict):
+        # 合并来源留痕：自动接受还是人工接受、依据哪条策略，回滚与审计都要用。
+        metadata["acceptance"] = deepcopy(acceptance)
     detail = {"source_block_ids": source_ids}
     if left["kind"] == "table":
         left_rows, right_rows = _rows(left, native), _rows(right, native)

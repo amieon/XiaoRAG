@@ -3,7 +3,11 @@
   "preprocess": {
     "strip_furniture": true,
     "strip_toc": true,
-    "merge_cross_page": true
+    "merge_cross_page": true,
+    "cross_page_auto_accept": {
+      "table": true,
+      "paragraph": "no"
+    }
   },
   "formats": {
     "slide_merge_below_chars": 0,

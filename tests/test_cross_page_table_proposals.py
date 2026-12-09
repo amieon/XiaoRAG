@@ -47,19 +47,37 @@ def table_ir(*, right_rows=None, right_text="表格续页", accepted=None, parag
     }
 
 
-def test_repeated_header_produces_only_proposed_candidate_and_m1_does_not_merge():
+def test_repeated_header_proposal_is_auto_accepted_and_merged_by_default():
     original = table_ir()
     snapshot = deepcopy(original)
     prepared = prepare_document(original)
     assert original == snapshot
-    assert len(prepared["blocks"]) == 2
     proposal, = prepared["proposed_relations"]
     assert proposal["relation_type"] == "cross_page_table"
     assert proposal["source_id"] == "left" and proposal["target_id"] == "right"
+    # 提案本身仍保持 proposed 快照；接受状态写在注入关系与决策记录里。
     assert proposal["metadata"]["status"] == "proposed"
     assert proposal["metadata"]["accepted"] is False
     assert "matching_repeated_header_rows:1" in proposal["evidence"]
+    assert prepared["cross_page_policy"] == {"table": True, "paragraph": "no"}
+    decision, = prepared["cross_page_decisions"]
+    assert decision["accepted"] is True
+    assert decision["policy"] == "table_default_auto_accept"
+    assert len(prepared["blocks"]) == 1
     audit = next(item for item in prepared["merges"] if item["relation_id"] == proposal["relation_id"])
+    assert audit["status"] == "merged"
+
+
+def test_table_auto_accept_can_be_disabled_to_keep_the_old_proposed_only_behavior():
+    prepared = prepare_document(
+        table_ir(),
+        config={"preprocess": {"cross_page_auto_accept": {"table": False, "paragraph": "no"}}},
+    )
+    assert len(prepared["blocks"]) == 2
+    decision, = prepared["cross_page_decisions"]
+    assert decision["accepted"] is False
+    assert decision["policy"] == "table_policy_disabled"
+    audit = next(item for item in prepared["merges"])
     assert audit["status"] == "rejected"
     assert audit["reason"] == "relation_not_explicitly_accepted"
 
@@ -80,7 +98,8 @@ def test_explicit_continuation_marker_can_propose_without_repeated_header():
     proposal, = prepared["proposed_relations"]
     assert "explicit_continuation_marker" in proposal["evidence"]
     assert proposal["metadata"]["repeat_header_rows"] == 0
-    assert len(prepared["blocks"]) == 2
+    # 显式续表标记属于文档自声明证据，默认接受并合并。
+    assert len(prepared["blocks"]) == 1
 
 
 def test_different_headers_intervening_body_and_paragraphs_do_not_get_candidates():

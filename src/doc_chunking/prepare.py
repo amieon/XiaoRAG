@@ -16,6 +16,9 @@ DEFAULT_CONFIG = {
         "strip_furniture": True,
         "strip_toc": True,
         "merge_cross_page": True,
+        # 跨页自动接受策略：表格默认接受（提案本身就要求显式续表标记或完全相同的
+        # 重复表头）；段落默认不合并，按置信档位显式开启。
+        "cross_page_auto_accept": {"table": True, "paragraph": "no"},
     },
     "formats": {
         "slide_merge_below_chars": 0,
@@ -41,6 +44,69 @@ def _config(config: dict[str, Any] | None) -> dict[str, Any]:
     return result
 
 
+_PARAGRAPH_TIERS = {"no": set(), "high": {"high"}, "medium": {"high", "medium"}}
+
+
+def _cross_page_policy(settings: dict[str, Any]) -> dict[str, Any]:
+    """读取并校验跨页自动接受策略；缺省时使用 DEFAULT_CONFIG 的保守默认值。"""
+    policy = settings.get("cross_page_auto_accept")
+    if policy is None:
+        policy = deepcopy(DEFAULT_CONFIG["preprocess"]["cross_page_auto_accept"])
+    if not isinstance(policy, dict):
+        raise ValueError("cross_page_auto_accept_requires_object")
+    table = policy.get("table", True)
+    if type(table) is not bool:
+        raise ValueError("cross_page_auto_accept_table_must_be_boolean")
+    paragraph = policy.get("paragraph", "no")
+    if paragraph not in _PARAGRAPH_TIERS:
+        raise ValueError("cross_page_auto_accept_paragraph_must_be_no_high_or_medium")
+    return {"table": table, "paragraph": paragraph}
+
+
+def _apply_auto_accept(
+    proposals: list[dict[str, Any]], *, kind: str, policy: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按策略把候选标成已接受，并返回逐条决策记录。
+
+    接受只是把关系标成 accepted；真正合并仍由 preprocess_document 的门禁执行，
+    依赖、页码连续性与类型一致性等检查一条都不会少。
+    """
+    relations: list[dict[str, Any]] = []
+    decisions: list[dict[str, Any]] = []
+    for proposal in proposals:
+        metadata = proposal.get("metadata") if isinstance(proposal.get("metadata"), dict) else {}
+        tier = metadata.get("confidence_tier")
+        if kind == "table":
+            accept = policy["table"]
+            rule = "table_default_auto_accept" if accept else "table_policy_disabled"
+        else:
+            accept = tier in _PARAGRAPH_TIERS[policy["paragraph"]]
+            rule = f"paragraph_policy:{policy['paragraph']}"
+        decisions.append({
+            "relation_id": proposal.get("relation_id"),
+            "relation_type": proposal.get("relation_type"),
+            "source_id": proposal.get("source_id"),
+            "target_id": proposal.get("target_id"),
+            "confidence_tier": tier,
+            "evidence": deepcopy(proposal.get("evidence") or []),
+            "policy": rule,
+            "accepted": accept,
+        })
+        relation = deepcopy(proposal)
+        if accept:
+            relation["accepted"] = True
+            relation["decision"] = "accepted"
+            relation["status"] = "accepted"
+            accepted_metadata = deepcopy(metadata)
+            accepted_metadata.update({
+                "accepted": True, "decision": "accepted", "status": "accepted",
+                "acceptance": {"mode": "auto", "policy": rule},
+            })
+            relation["metadata"] = accepted_metadata
+        relations.append(relation)
+    return relations, decisions
+
+
 def prepare_document(
     ir: dict[str, Any],
     native: dict[str, Any] | None = None,
@@ -64,11 +130,19 @@ def prepare_document(
     proposed_paragraph_relations = propose_cross_page_paragraph_relations(
         blocks, ir.get("relations", []) or [], ir=ir,
     )
+    policy = _cross_page_policy(settings["preprocess"])
+    table_relations, table_decisions = _apply_auto_accept(
+        proposed_relations, kind="table", policy=policy,
+    )
+    paragraph_relations, paragraph_decisions = _apply_auto_accept(
+        proposed_paragraph_relations, kind="paragraph", policy=policy,
+    )
+    cross_page_decisions = [*table_decisions, *paragraph_decisions]
     relation_ir = {
         **ir, "relations": (
             list(ir.get("relations", []) or [])
-            + deepcopy(proposed_relations)
-            + deepcopy(proposed_paragraph_relations)
+            + table_relations
+            + paragraph_relations
         ),
     }
     cleaned = preprocess_document(blocks, relation_ir, native, settings)
@@ -88,6 +162,8 @@ def prepare_document(
         "merges": cleaned["merges"],
         "proposed_relations": proposed_relations,
         "proposed_paragraph_relations": proposed_paragraph_relations,
+        "cross_page_policy": policy,
+        "cross_page_decisions": cross_page_decisions,
         "warnings": warnings,
         "format_result": formatted,
         "config": settings,
