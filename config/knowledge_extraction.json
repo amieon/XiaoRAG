@@ -1,8 +1,11 @@
 {
   "schema_version": "knowledge-extraction-config.v1",
   "context": {
+    "mode": "unit",
     "max_requests": 0,
-    "max_context_units": 2
+    "max_context_units": 2,
+    "max_total_requests": 0,
+    "max_total_context_chars": 0
   },
   "extractor": {
     "type": "rules",

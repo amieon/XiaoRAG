@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 from typing import Any, Callable, Iterable
 
 from .base import AssertionExtractor
@@ -22,19 +23,31 @@ from .units import ExtractionUnit
 _DEFAULT_QUALITY = ("pass", "review", "unknown")
 
 
+EXTRACTION_MODES = {"unit", "queue"}
+
+
 @dataclass(frozen=True)
 class ContextOptions:
-    """按需上下文的预算与门禁；max_requests=0 表示关闭（保持既有单单元行为）。"""
+    """按需上下文的预算与门禁；max_requests=0 表示关闭（保持既有单单元行为）。
+
+    mode="queue" 时按阅读顺序推进叶子单元：已提取的单元只标记不删除，仍可作为
+    上下文被读取；向后申请只能读已提取单元，向前申请可以读尚未提取的单元。
+    """
 
     max_requests: int = 0
     max_context_units: int = 2
     accepted_quality_statuses: tuple[str, ...] = _DEFAULT_QUALITY
+    mode: str = "unit"
+    max_total_requests: int = 0
+    max_total_context_chars: int = 0
 
     def __post_init__(self) -> None:
-        for name in ("max_requests", "max_context_units"):
+        for name in ("max_requests", "max_context_units", "max_total_requests", "max_total_context_chars"):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"context_options_{name}_must_be_nonnegative_integer")
+        if self.mode not in EXTRACTION_MODES:
+            raise ValueError("context_options_mode_must_be_unit_or_queue")
         if not isinstance(self.accepted_quality_statuses, tuple) or not self.accepted_quality_statuses:
             raise ValueError("context_options_accepted_quality_statuses_required")
         if any(item not in {"pass", "review", "fail", "unknown"} for item in self.accepted_quality_statuses):
@@ -230,6 +243,102 @@ class KnowledgeExtractionPipeline:
         return self._publish(unit, candidates, result, scope)
 
 
+def _leaf_units(units: list[ExtractionUnit]) -> tuple[list[ExtractionUnit], list[str]]:
+    """按阅读顺序返回叶子单元；作为别人 parent 的单元不再单独抽取，避免同文重复。"""
+    parents = {unit.parent_id for unit in units if unit.parent_id}
+    order = [unit for unit in units if unit.unit_id not in parents]
+    skipped = [unit.unit_id for unit in units if unit.unit_id in parents]
+    return order, skipped
+
+
+def _extract_queue(
+    units: list[ExtractionUnit], pipeline: "KnowledgeExtractionPipeline", options: ContextOptions,
+) -> tuple[list[UnitExtractionResult], dict[str, Any]]:
+    order, skipped_parents = _leaf_units(units)
+    extracted: set[str] = set()
+    results: list[UnitExtractionResult] = []
+    traces: list[dict[str, Any]] = []
+    used_requests = 0
+    used_chars = 0
+
+    for index, primary in enumerate(order):
+        def provider(direction: str, index: int = index, primary: ExtractionUnit = primary):
+            nonlocal used_requests, used_chars
+            used_requests += 1
+            if options.max_total_requests and used_requests > options.max_total_requests:
+                return [], [{"unit_id": None, "reason": "queue_request_budget_exhausted"}]
+            pool: list[tuple[ExtractionUnit, str]] = []
+            if direction in {"prev", "both"}:
+                pool.extend((item, "prev") for item in reversed(order[:index]))
+            if direction in {"next", "both"}:
+                pool.extend((item, "next") for item in order[index + 1:])
+            granted: list[ExtractionUnit] = []
+            skipped: list[dict[str, Any]] = []
+            for candidate, segment in pool:
+                if len(granted) >= options.max_context_units:
+                    break
+                reason = _context_rejection(primary, candidate, options)
+                if reason is None and segment == "prev" and candidate.unit_id not in extracted:
+                    reason = "not_yet_extracted"
+                if reason is None:
+                    cost = len(candidate.body_text)
+                    if options.max_total_context_chars and used_chars + cost > options.max_total_context_chars:
+                        reason = "queue_context_budget_exhausted"
+                    else:
+                        used_chars += cost
+                if reason is not None:
+                    skipped.append({"unit_id": candidate.unit_id, "reason": reason})
+                    continue
+                granted.append(candidate)
+            return granted, skipped
+
+        remaining = options.max_requests
+        if options.max_total_requests:
+            remaining = min(remaining, max(0, options.max_total_requests - (used_requests - 1)))
+        per_unit = ContextOptions(
+            max_requests=remaining, max_context_units=options.max_context_units,
+            accepted_quality_statuses=options.accepted_quality_statuses, mode="unit",
+        )
+        result = pipeline.extract_unit_with_context(
+            primary, neighbors=provider, options=per_unit,
+        )
+        results.append(result)
+        extracted.add(primary.unit_id)
+        traces.append({
+            "order_index": index, "unit_id": primary.unit_id,
+            "context_unit_ids": list(result.context_unit_ids),
+            "extracted": True,
+        })
+
+    # 同一候选 + 同一组 Evidence 只保留一次：上下文里已经抽到的事实，
+    # 轮到该单元自己提取时可能重复出现。
+    seen: dict[str, str] = {}
+    duplicates: list[dict[str, Any]] = []
+    for result in results:
+        kept = []
+        for fact in result.facts:
+            key = json.dumps(
+                {"candidate": fact.candidate.to_dict(), "evidence_ids": sorted(fact.evidence_ids)},
+                ensure_ascii=False, sort_keys=True,
+            )
+            if key in seen:
+                duplicates.append({"unit_id": result.unit_id, "fact_id": fact.fact_id, "kept_fact_id": seen[key]})
+                continue
+            seen[key] = fact.fact_id
+            kept.append(fact)
+        result.facts = kept
+
+    return results, {
+        "mode": "queue",
+        "order": [unit.unit_id for unit in order],
+        "skipped_parent_unit_ids": skipped_parents,
+        "traces": traces,
+        "duplicates": duplicates,
+        "used_requests": used_requests,
+        "used_context_chars": used_chars,
+    }
+
+
 def extract_document(
     units: Iterable[ExtractionUnit],
     extractor: AssertionExtractor | None,
@@ -251,7 +360,10 @@ def extract_document(
     options = context_options or ContextOptions()
     positions = {unit.unit_id: index for index, unit in enumerate(units)}
     unit_results = []
-    if pipeline is not None:
+    queue_info: dict[str, Any] = {"mode": "unit"}
+    if pipeline is not None and options.mode == "queue":
+        unit_results, queue_info = _extract_queue(units, pipeline, options)
+    elif pipeline is not None:
         for unit in units:
             if options.max_requests:
                 index = positions[unit.unit_id]
@@ -270,6 +382,7 @@ def extract_document(
         "source_content_hashes": sorted({item.source_content_hash for item in units if item.source_content_hash}),
         "extractor": extractor.descriptor() if extractor is not None else None,
         "units": [item.to_dict() for item in unit_results],
+        "queue": queue_info,
         "structural": structural.to_dict(),
         "counts": {
             "unit_count": len(units), "semantic_unit_count": len(unit_results),

@@ -100,8 +100,17 @@ def _context_options(args) -> ContextOptions:
     max_context_units = args.max_context_units
     if max_context_units is None:
         max_context_units = settings.get("max_context_units", 2)
+    mode = args.extraction_mode or settings.get("mode", "unit")
+    max_total_requests = args.max_total_requests
+    if max_total_requests is None:
+        max_total_requests = settings.get("max_total_requests", 0)
+    max_total_context_chars = args.max_total_context_chars
+    if max_total_context_chars is None:
+        max_total_context_chars = settings.get("max_total_context_chars", 0)
     return ContextOptions(
-        max_requests=max_requests, max_context_units=max_context_units,
+        max_requests=max_requests, max_context_units=max_context_units, mode=mode,
+        max_total_requests=max_total_requests,
+        max_total_context_chars=max_total_context_chars,
     )
 
 
@@ -150,6 +159,8 @@ def _extract_one(source: Path, output: Path, args, extractor) -> dict:
         "schema_version": SCHEMA_VERSION,
         "max_requests": context_options.max_requests,
         "max_context_units": context_options.max_context_units,
+        "mode": context_options.mode,
+        "queue": result.get("queue"),
         "units": [
             {
                 "unit_id": unit_result["unit_id"],
@@ -251,6 +262,14 @@ def main() -> int:
     )
     parser.add_argument(
         "--max-context-units", type=int, help="每次申请最多放行几个相邻单元（默认 2）",
+    )
+    parser.add_argument(
+        "--extraction-mode", choices=("unit", "queue"),
+        help="unit=逐单元提取（默认）；queue=按阅读顺序推进叶子单元，已提取只标记不删除",
+    )
+    parser.add_argument("--max-total-requests", type=int, help="queue 模式全局申请上限；0 不限")
+    parser.add_argument(
+        "--max-total-context-chars", type=int, help="queue 模式全局上下文字符预算；0 不限",
     )
     args = parser.parse_args()
     source, output = args.input.resolve(), args.output.resolve()
