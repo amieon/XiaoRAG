@@ -291,6 +291,8 @@ def adapt_structural_chunks(
             "title_path": _string_list(parent, "title_path"),
             "clause_path": _string_list(parent, "clause_path"),
             "kind": parent.get("kind"),
+            # 邻接扩展需要显式子块顺序；不靠 unit_id 字典序猜阅读顺序。
+            "child_ids": [namespaced(item) for item in _string_list(parent, "child_ids")],
             **_content_fields(parent),
             "length": deepcopy(parent.get("length")),
             **_source_fields(parent),

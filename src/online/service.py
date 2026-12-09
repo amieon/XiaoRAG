@@ -144,6 +144,15 @@ class EvidenceTaskService:
         self.routing_seed = seed
         self.routing_chapter_scope = chapter_scope
         self.routing_chapter_scope_fallback = chapter_scope_fallback
+        parent_expansion = config.get("parent_expansion", "fallback")
+        if parent_expansion not in {"off", "fallback", "always"}:
+            raise ValueError("routing_parent_expansion_must_be_off_fallback_or_always")
+        neighbors = config.get("parent_expansion_neighbors", 1)
+        if type(neighbors) is not int or neighbors < 0:
+            raise ValueError("routing_parent_expansion_neighbors_must_be_nonnegative_integer")
+        self.routing_parent_expansion = parent_expansion
+        self.routing_expansion_neighbors = neighbors
+        self._sibling_cache: dict[str, dict[str, list[str]]] = {}
 
     @staticmethod
     def _normalize_sessions(session, evidence_source: str) -> dict[str, Any]:
@@ -412,12 +421,151 @@ class EvidenceTaskService:
 
     @staticmethod
     def _covered(group: Mapping[str, Any], evidence: Iterable[Mapping[str, Any]]) -> bool:
-        rows = list(evidence)
+        # 扩展上下文是补充材料，不参与覆盖计数：否则整节全文一进来就"覆盖"了。
+        rows = [
+            row for row in evidence
+            if row.get("derivation") != "expanded_parent_context"
+        ]
         documents = {row["document_id"] for row in rows}
         return (
             len(_logical_keys(rows)) >= group["min_evidence_count"]
             and len(documents) >= group["min_document_count"]
         )
+
+    def _record_allowed(
+        self, plan: Mapping[str, Any], group: Mapping[str, Any], principals: set[str],
+        record: Mapping[str, Any],
+    ) -> bool:
+        """扩展记录必须过与检索候选同一套门禁：文档范围、章节范围、质量、权限。"""
+        document_id = record.get("document_id")
+        if plan["document_ids"] and document_id not in set(plan["document_ids"]):
+            return False
+        if group["document_ids"] and document_id not in set(group["document_ids"]):
+            return False
+        if record.get("quality_status", "unknown") not in self.accepted_quality_statuses:
+            return False
+        security = record.get("security")
+        if not isinstance(security, Mapping):
+            return False
+        allowed = security.get("allowed_principals")
+        if not isinstance(allowed, list) or not principals.intersection(allowed):
+            return False
+        scope_paths = self._scope_paths(plan, group) if self.routing_chapter_scope else []
+        if scope_paths and not self._matches_scope(record.get("title_path"), scope_paths):
+            return False
+        return True
+
+    def _sibling_index(self, source: str) -> dict[str, list[str]]:
+        cached = self._sibling_cache.get(source)
+        if cached is not None:
+            return cached
+        session = self.sessions[source]
+        parents = getattr(session, "parents_by_id", {}) or {}
+        by_parent: dict[str, list[str]] = {}
+        for unit_id, unit in session.units_by_id.items():
+            parent_id = unit.get("parent_id")
+            if isinstance(parent_id, str) and parent_id:
+                by_parent.setdefault(parent_id, []).append(unit_id)
+        for parent_id, ids in by_parent.items():
+            declared = (parents.get(parent_id) or {}).get("child_ids")
+            if isinstance(declared, list) and set(declared) == set(ids):
+                order = {value: index for index, value in enumerate(declared)}
+                ids.sort(key=lambda value: (order.get(value, len(order)), value))
+            else:
+                ids.sort()
+        self._sibling_cache[source] = by_parent
+        return by_parent
+
+    def _needs_expansion(self, source: str, unit_id: str) -> bool:
+        """原子单元（表格、列表项、条款、资产、派生视图）本来就不会被切断，不扩展。"""
+        unit = self.sessions[source].units_by_id.get(unit_id)
+        if not isinstance(unit, Mapping):
+            return False
+        if unit.get("schema_version") != "retrieval-unit.v1":
+            return False
+        reasons = unit.get("split_reasons") or []
+        atomic = {"atomic_structural_unit", "atomic_list_item", "atomic_ir_block"}
+        return not any(reason in atomic for reason in reasons if isinstance(reason, str))
+
+    def _expansion_candidates(
+        self, plan: Mapping[str, Any], group: Mapping[str, Any], principals: set[str],
+        evidence: Mapping[str, Any],
+    ) -> list[tuple[str, Mapping[str, Any]]]:
+        source = evidence.get("evidence_source")
+        session = self.sessions.get(source)
+        if session is None or not self._needs_expansion(source, evidence.get("unit_id", "")):
+            return []
+        parent_id = evidence.get("parent_id")
+        if not isinstance(parent_id, str) or not parent_id:
+            return []
+        candidates: list[tuple[str, Mapping[str, Any]]] = []
+        siblings = self._sibling_index(source).get(parent_id, [])
+        if evidence["unit_id"] in siblings:
+            position = siblings.index(evidence["unit_id"])
+            for offset in range(1, self.routing_expansion_neighbors + 1):
+                for index in (position - offset, position + offset):
+                    if 0 <= index < len(siblings):
+                        unit = session.units_by_id.get(siblings[index])
+                        if isinstance(unit, Mapping) and self._record_allowed(
+                            plan, group, principals, unit,
+                        ):
+                            candidates.append(("sibling", unit))
+        parent = (getattr(session, "parents_by_id", {}) or {}).get(parent_id)
+        if isinstance(parent, Mapping) and self._record_allowed(plan, group, principals, parent):
+            candidates.append(("parent", parent))
+        return candidates
+
+    def _expanded_evidence(
+        self, source: str, kind: str, record: Mapping[str, Any], origin: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        body = record.get("body_text")
+        if not isinstance(body, str) or not body.strip():
+            return None
+        refs = record.get("source_refs")
+        pages = record.get("page_numbers")
+        if not isinstance(refs, list) or not refs or not isinstance(pages, list):
+            return None
+        text = body
+        unit_id = record.get("parent_id") if kind == "parent" else record.get("unit_id")
+        if not isinstance(unit_id, str) or not unit_id:
+            return None
+        return {
+            "evidence_id": _evidence_id(self.index_ids[source], {"unit_id": unit_id, "document_id": record.get("document_id")}, text),
+            "document_id": record.get("document_id"),
+            "unit_id": unit_id,
+            "source_unit_id": unit_id,
+            "parent_id": record.get("parent_id"),
+            "evidence_source": source,
+            "record_type": "text",
+            "evidence_origin": "original_document_text",
+            "body_text": body,
+            "context_prefix": record.get("context_prefix", ""),
+            "title_path": deepcopy(record.get("title_path") or []),
+            "clause_path": deepcopy(record.get("clause_path") or []),
+            "page_numbers": deepcopy(pages),
+            "source_refs": deepcopy(refs),
+            "quality_status": record.get("quality_status", "unknown"),
+            "content_hash": record.get("content_hash"),
+            "asset_refs": [],
+            "search_text": None,
+            "search_text_origin": None,
+            "search_text_sources": [],
+            "derivation": "expanded_parent_context",
+            "expansion_kind": kind,
+            "expanded_from": [origin["evidence_id"]],
+            "table_row": None,
+            "source_evidence_ids": [],
+            "source_evidence": [],
+            "source_unit_ids": [],
+            "extractor_id": None,
+            "profile_id": None,
+            "fact_type": None, "subject": None, "predicate": None, "object_text": None,
+            "value_raw": None, "value_normalized": None, "value_unit": None, "qualifiers": [],
+            # 扩展材料没有检索排名，统一排在原始证据之后。
+            "retrieval": {"mode": "expansion", "rank": 10**12},
+            "security_checked": True,
+            "source_verified": True,
+        }
 
     @staticmethod
     def _ordered_groups(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -650,12 +798,12 @@ class EvidenceTaskService:
                     group, decision["fallback"], round_no, queries,
                     base_k * (2 ** round_no), scoped=False,
                 )
-        return self._context(plan, groups, states, decisions)
+        return self._context(plan, groups, states, decisions, principals=caller)
 
     def _context(
         self, plan: dict[str, Any], groups: list[dict[str, Any]],
         states: dict[str, dict[str, Any]], decisions: Mapping[str, dict[str, Any]],
-        *, status: str | None = None,
+        *, status: str | None = None, principals: set[str] | None = None,
     ) -> dict[str, Any]:
         group_order = {group["group_id"]: index for index, group in enumerate(groups)}
         evidence_by_id: dict[str, dict[str, Any]] = {}
@@ -714,6 +862,42 @@ class EvidenceTaskService:
             )
             for group in groups
         }
+        # 覆盖满足之后，用剩余预算按"同父相邻 → parent 全文"阶梯补充上下文；
+        # 扩展记录不参与覆盖计数，也不会挤掉必选组的原始证据。
+        expansion_added: dict[str, list[str]] = {group["group_id"]: [] for group in groups}
+        expansion_chars = 0
+        if status != "forbidden" and self.routing_parent_expansion != "off" and principals:
+            budget_limit = plan["limits"]["context_budget_chars"]
+            for group in allocation_groups:
+                group_id = group["group_id"]
+                if self.routing_parent_expansion == "fallback" and context_coverage[group_id]:
+                    continue
+                for evidence_id in list(retained_by_group[group_id]):
+                    origin = evidence_by_id[evidence_id]
+                    if origin.get("derivation"):
+                        continue
+                    for kind, record in self._expansion_candidates(
+                        plan, group, principals, origin,
+                    ):
+                        expanded = self._expanded_evidence(
+                            origin.get("evidence_source"), kind, record, origin,
+                        )
+                        if expanded is None:
+                            continue
+                        new_id = expanded["evidence_id"]
+                        if new_id in retained_ids:
+                            continue
+                        cost = len(expanded["context_prefix"]) + len(expanded["body_text"])
+                        if used_chars + cost > budget_limit:
+                            continue
+                        used_chars += cost
+                        expansion_chars += cost
+                        evidence_by_id[new_id] = expanded
+                        retained_ids.add(new_id)
+                        retained_by_group[group_id].add(new_id)
+                        group_ids_by_evidence.setdefault(new_id, set()).add(group_id)
+                        expansion_added[group_id].append(new_id)
+
         required = [group for group in groups if group["required"]]
         retrieved_count = sum(retrieved_coverage[group["group_id"]] for group in required)
         context_count = sum(context_coverage[group["group_id"]] for group in required)
@@ -798,6 +982,7 @@ class EvidenceTaskService:
                         "fallback_reason": state["scope_fallback_reason"],
                     },
                 },
+                "expanded_evidence_ids": expansion_added[group_id],
             })
 
         evidence_rows = []
@@ -846,7 +1031,14 @@ class EvidenceTaskService:
                 "random_seed": self.routing_seed,
                 "chapter_scope": self.routing_chapter_scope,
                 "chapter_scope_fallback": self.routing_chapter_scope_fallback,
+                "parent_expansion": self.routing_parent_expansion,
+                "parent_expansion_neighbors": self.routing_expansion_neighbors,
                 "available_sources": sorted(self.sessions),
+            },
+            "expansion": {
+                "mode": self.routing_parent_expansion,
+                "added_count": sum(len(value) for value in expansion_added.values()),
+                "added_chars": expansion_chars,
             },
             "status": status,
             "query_plan": deepcopy(plan),

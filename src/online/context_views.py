@@ -120,6 +120,9 @@ def evidence_prompt_view(
                 "quality_status": row.get("quality_status"),
                 "evidence_source": row.get("evidence_source"),
                 "same_source_unit_as": deepcopy(row.get("same_source_unit_as") or []),
+                "derivation": row.get("derivation"),
+                "expansion_kind": row.get("expansion_kind"),
+                "expanded_from": deepcopy(row.get("expanded_from") or []),
             }
             if row.get("record_type") == "table_row":
                 # 表格行需要把表头与单元格结构一并给模型，否则无法核对行列定位。

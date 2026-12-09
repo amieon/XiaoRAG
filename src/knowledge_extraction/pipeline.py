@@ -310,33 +310,60 @@ def _extract_queue(
             "extracted": True,
         })
 
-    # 同一候选 + 同一组 Evidence 只保留一次：上下文里已经抽到的事实，
-    # 轮到该单元自己提取时可能重复出现。
-    seen: dict[str, str] = {}
-    duplicates: list[dict[str, Any]] = []
-    for result in results:
-        kept = []
-        for fact in result.facts:
-            key = json.dumps(
-                {"candidate": fact.candidate.to_dict(), "evidence_ids": sorted(fact.evidence_ids)},
-                ensure_ascii=False, sort_keys=True,
-            )
-            if key in seen:
-                duplicates.append({"unit_id": result.unit_id, "fact_id": fact.fact_id, "kept_fact_id": seen[key]})
-                continue
-            seen[key] = fact.fact_id
-            kept.append(fact)
-        result.facts = kept
-
     return results, {
         "mode": "queue",
         "order": [unit.unit_id for unit in order],
         "skipped_parent_unit_ids": skipped_parents,
         "traces": traces,
-        "duplicates": duplicates,
         "used_requests": used_requests,
         "used_context_chars": used_chars,
     }
+
+
+def _evidence_identity(evidence: Evidence) -> tuple:
+    """与单元无关的证据身份：quote + 源块区间。parent 与 child 共享同一段原文时一致。"""
+    return (
+        evidence.quote,
+        tuple(sorted(
+            (str(ref.get("block_id")), ref.get("char_start"), ref.get("char_end"))
+            for ref in evidence.source_refs
+        )),
+    )
+
+
+def _deduplicate_results(results: list[UnitExtractionResult]) -> list[dict[str, Any]]:
+    """同一候选 + 同一证据身份只保留一次。
+
+    parent 的正文是 children 的拼接，同时抽取两者会把同一句话绑到两个单元；
+    证据 ID 含 unit_id，因此按 ID 去重无效，必须按 quote + 源块区间判断。
+    """
+    seen: dict[str, str] = {}
+    duplicates: list[dict[str, Any]] = []
+    for result in results:
+        by_id = {item.evidence_id: item for item in result.evidence}
+        kept: list[Fact] = []
+        for fact in result.facts:
+            identities = [
+                _evidence_identity(by_id[evidence_id])
+                for evidence_id in fact.evidence_ids if evidence_id in by_id
+            ]
+            if len(identities) != len(fact.evidence_ids):
+                kept.append(fact)
+                continue
+            key = json.dumps(
+                {"candidate": fact.candidate.to_dict(), "evidence": sorted(identities)},
+                ensure_ascii=False, sort_keys=True,
+            )
+            if key in seen:
+                duplicates.append({
+                    "unit_id": result.unit_id, "fact_id": fact.fact_id,
+                    "kept_fact_id": seen[key],
+                })
+                continue
+            seen[key] = fact.fact_id
+            kept.append(fact)
+        result.facts = kept
+    return duplicates
 
 
 def extract_document(
@@ -376,6 +403,9 @@ def extract_document(
                 ))
             else:
                 unit_results.append(pipeline.extract_unit(unit))
+    duplicates = _deduplicate_results(unit_results) if unit_results else []
+    if queue_info.get("mode") == "queue":
+        queue_info["duplicates"] = duplicates
     rejected_count = sum(len(item.rejected) for item in unit_results)
     return {
         "schema_version": SCHEMA_VERSION, "document_id": document_id,
@@ -383,6 +413,7 @@ def extract_document(
         "extractor": extractor.descriptor() if extractor is not None else None,
         "units": [item.to_dict() for item in unit_results],
         "queue": queue_info,
+        "duplicates": duplicates,
         "structural": structural.to_dict(),
         "counts": {
             "unit_count": len(units), "semantic_unit_count": len(unit_results),

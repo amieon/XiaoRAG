@@ -160,6 +160,12 @@ class LocalBm25Session:
         self.units_by_id = {unit.get("unit_id"): unit for unit in search_records}
         if len(self.units_by_id) != len(search_records) or None in self.units_by_id:
             raise ValueError("hybrid_local_unit_ids_must_be_unique")
+        parents_path = self.index_dir / "parents.jsonl"
+        parents = read_jsonl(parents_path) if parents_path.is_file() else []
+        # parent 不参与检索，只作为命中 child 之后的扩展上下文来源。
+        self.parents_by_id = {
+            row.get("parent_id"): row for row in parents if isinstance(row.get("parent_id"), str)
+        }
         self.unit_count = len(units)
         self.bm25_index = load_bm25(self.index_dir / "bm25-index.json")
         if self.bm25_index.get("document_count") != len(search_records):
