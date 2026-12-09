@@ -77,7 +77,7 @@ def evidence_prompt_view(
         raise ValueError("evidence_view_max_chars_must_be_positive_integer")
     rows_by_context = [list(context.get("evidence") or []) for context in contexts]
     sources = {context.get("evidence_source", "knowledge_units") for context in contexts}
-    if len(sources) > 1 or not sources <= {"knowledge_units", "facts"}:
+    if len(sources) > 1 or not sources <= {"knowledge_units", "facts", "routed"}:
         raise ValueError("evidence_view_requires_one_consistent_evidence_source")
     evidence_source = next(iter(sources), "knowledge_units")
     selected: dict[str, dict[str, Any]] = {}
@@ -118,6 +118,8 @@ def evidence_prompt_view(
                 "source_refs": prompt_refs,
                 "source_ref_omitted_count": omitted_ref_count,
                 "quality_status": row.get("quality_status"),
+                "evidence_source": row.get("evidence_source"),
+                "same_source_unit_as": deepcopy(row.get("same_source_unit_as") or []),
             }
             if row.get("record_type") == "table_row":
                 # 表格行需要把表头与单元格结构一并给模型，否则无法核对行列定位。

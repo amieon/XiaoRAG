@@ -192,17 +192,16 @@ def detect_conflicts(
         and row["evidence_id"]
     ]
     conflicts: list[dict[str, Any]] = []
-    if evidence_source == "facts":
-        conflicts.extend(_fact_conflicts(rows))
+    # 按证据行自身类型判断来源：routed 模式下两种来源会同时出现。
+    conflicts.extend(_fact_conflicts(rows))
     conflicts.extend(_key_value_conflicts(rows))
     conflicts.sort(key=lambda item: (
         item["type"], item["subject"], item["predicate"], item["conflict_id"],
     ))
+    has_fact = any(row.get("record_type") == "fact" for row in rows)
     return {
         "conflicts": conflicts,
-        "conflict_detection": (
-            DETECTION_FACTS if evidence_source == "facts" else DETECTION_UNITS
-        ),
+        "conflict_detection": DETECTION_FACTS if has_fact else DETECTION_UNITS,
         "conflict_policy": CONFLICT_POLICY,
         "conflict_limitations": CONFLICT_LIMITATIONS,
     }

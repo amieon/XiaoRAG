@@ -66,16 +66,28 @@ class PlanGuardrails:
         return plan
 
 
+def _group_may_fallback(plan: Mapping[str, Any], group: Mapping[str, Any]) -> bool:
+    """routed 模式下可能跨源回退的组：精确类任务且首选 facts。"""
+    if plan.get("task_type") not in {"simple_fact", "exact_field"}:
+        return False
+    return group.get("evidence_source", "auto") in {"auto", "facts"}
+
+
 def retrieval_call_upper_bound(plan: Mapping[str, Any]) -> int:
-    """执行前计算最坏检索调用数，供跨重规划轮次的硬预算准入。"""
+    """执行前计算最坏检索调用数，供跨重规划轮次的硬预算准入。
+
+    可能跨源回退的组按两倍计：这是保守上界，always_units 等消融模式会略高估，
+    但绝不会低估而让检索预算被悄悄突破。
+    """
     refill_rounds = plan["limits"]["max_refill_rounds"]
     total = 0
     for group in plan["evidence_groups"]:
-        total += 1  # 第 0 轮
+        group_total = 1  # 第 0 轮
         if group["required"] and refill_rounds >= 1:
-            total += 1
+            group_total += 1
         if group["required"] and refill_rounds >= 2:
-            total += len(group["refill_queries"])
+            group_total += len(group["refill_queries"])
+        total += group_total * (2 if _group_may_fallback(plan, group) else 1)
     return total
 
 
@@ -97,7 +109,9 @@ PLANNER_SYSTEM_PROMPT = (
 比较任务至少两个 required 对称组；多跳任务用 depends_on 表示新计划内部依赖。
 只描述需要从文档获取的证据，不描述计算、写作或其他工具步骤。
 历史摘要只用于理解对话，不是事实证据。不要输出 principals、凭证、索引路径或额外字段。
-所有证据组必须真实必要，不为了凑数拆分。只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。
+所有证据组必须真实必要，不为了凑数拆分。
+可选字段 evidence_source（knowledge_units／facts／auto）用于指定该组从哪类索引取证据；不确定时写 auto，由运行时按任务类型路由。表格任务不得写 facts，比较任务的各组必须写同一个值。
+只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。
 输出对象必须严格采用以下字段形状；示例中的查询文字按实际问题替换，schema_version 必须逐字等于 query-plan.v1：
 {
   "schema_version": "query-plan.v1",

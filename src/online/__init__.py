@@ -31,7 +31,13 @@ from .planner import (
     validate_evidence_review,
 )
 from .conflicts import CONFLICT_SCHEMA, detect_conflicts
-from .planning import QUERY_PLAN_SCHEMA, TASK_TYPES, build_query_plan, validate_query_plan
+from .planning import (
+    EVIDENCE_SOURCE_CHOICES,
+    QUERY_PLAN_SCHEMA,
+    TASK_TYPES,
+    build_query_plan,
+    validate_query_plan,
+)
 from .prompt_guards import UNTRUSTED_INPUT_NOTICE
 from .query_cleaning import (
     QUERY_CLEANING_SCHEMA,
@@ -42,7 +48,12 @@ from .query_cleaning import (
     sanitize_query_text,
     sanitize_user_query,
 )
-from .service import EVIDENCE_SOURCES, TASK_CONTEXT_SCHEMA, EvidenceTaskService
+from .service import (
+    EVIDENCE_SOURCES,
+    ROUTING_MODES,
+    TASK_CONTEXT_SCHEMA,
+    EvidenceTaskService,
+)
 from .snapshot import fingerprint_index
 
 __all__ = [
@@ -59,6 +70,7 @@ __all__ = [
     "ConversationSession", "principal_scope_hash", "evidence_prompt_view",
     "context_review_view", "fingerprint_index",
     "CONFLICT_SCHEMA", "detect_conflicts", "QUERY_CLEANING_SCHEMA",
+    "EVIDENCE_SOURCE_CHOICES", "ROUTING_MODES",
     "UNTRUSTED_INPUT_NOTICE",
     "QueryRejectedError", "detect_prompt_injection", "extract_query_hints",
     "normalize_query_text", "sanitize_query_text", "sanitize_user_query",

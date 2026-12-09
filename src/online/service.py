@@ -2,6 +2,10 @@
 
 检索分数只负责排序；覆盖判断只看通过门禁的证据数量与独立来源数，
 不把向量、BM25、RRF 或重排分数解释为答案正确概率。
+
+routed 模式在多个单一来源索引之上做**组级来源路由**：每个证据组按任务类型或
+显式字段选择 knowledge_units 或 facts，允许在"没找到"类缺口上回退一次。
+权限、质量、依赖与预算缺口不触发回退；跨源命中同一原文时只计一次独立证据。
 """
 from __future__ import annotations
 
@@ -18,8 +22,26 @@ from .planning import validate_query_plan
 
 
 TASK_CONTEXT_SCHEMA = "task-context.v1"
-EVIDENCE_SOURCES = {"knowledge_units", "facts"}
+EVIDENCE_SOURCES = {"knowledge_units", "facts", "routed"}
+SESSION_SOURCES = {"knowledge_units", "facts"}
+ROUTING_MODES = {"routed", "always_units", "always_facts", "random"}
 _QUALITY_STATUSES = {"pass", "review", "fail", "unknown"}
+_SOURCE_SCHEMAS = {
+    "facts": {"retrieval-fact.v1"},
+    "knowledge_units": {
+        "retrieval-unit.v1", "retrieval-asset-search.v1", "retrieval-table-row.v1",
+    },
+}
+# task_type → (首选源, 是否允许回退)；None 表示继承前置组。
+_ROUTE_TABLE = {
+    "simple_fact": ("facts", True),
+    "exact_field": ("facts", True),
+    "semantic": ("knowledge_units", False),
+    "table": ("knowledge_units", False),
+    "comparison": ("knowledge_units", False),
+    "multi_hop": (None, False),
+    "generic": ("knowledge_units", False),
+}
 _RETRIEVAL_FIELDS = (
     "mode", "rank", "score", "cosine_distance", "rrf_score", "rrf_rank",
     "dense_rank", "dense_score", "dense_contribution",
@@ -39,6 +61,20 @@ def _retrieval_audit(hit: Mapping[str, Any]) -> dict[str, Any]:
     return {key: deepcopy(hit[key]) for key in _RETRIEVAL_FIELDS if key in hit}
 
 
+def _logical_keys(rows: list[Mapping[str, Any]]) -> set[tuple[str, str]]:
+    """独立证据计数：同一原文的 unit 视图与 fact 视图只算一次。"""
+    unit_ids = {row["unit_id"] for row in rows if row.get("record_type") != "fact"}
+    keys: set[tuple[str, str]] = set()
+    for row in rows:
+        if row.get("record_type") == "fact":
+            if row.get("source_unit_id") in unit_ids:
+                continue
+            keys.add(("fact", row["unit_id"]))
+        else:
+            keys.add(("record", row["unit_id"]))
+    return keys
+
+
 class EvidenceTaskService:
     """把现有混合检索会话包装为证据组服务；身份由可信运行时另行绑定。"""
 
@@ -46,42 +82,88 @@ class EvidenceTaskService:
         self, session, *, index_id: str, reranker=None, rerank_k: int = 30,
         accepted_quality_statuses: Iterable[str] = ("pass",),
         evidence_source: str = "knowledge_units",
+        routing: Mapping[str, Any] | None = None,
     ) -> None:
         if not isinstance(index_id, str) or not index_id.strip():
             raise ValueError("online_index_id_required")
         if evidence_source not in EVIDENCE_SOURCES:
-            raise ValueError("evidence_source_must_be_knowledge_units_or_facts")
-        catalog = getattr(session, "units_by_id", None)
-        if not isinstance(catalog, dict) or not catalog:
-            raise ValueError("evidence_session_requires_nonempty_unit_catalog")
-        manifest = getattr(session, "local_manifest", None)
-        if isinstance(manifest, Mapping) and manifest.get(
-            "evidence_source", "knowledge_units",
-        ) != evidence_source:
-            raise ValueError("evidence_source_does_not_match_index_manifest")
-        expected_schemas = (
-            {"retrieval-fact.v1"} if evidence_source == "facts"
-            else {"retrieval-unit.v1", "retrieval-asset-search.v1", "retrieval-table-row.v1"}
-        )
-        if any(unit.get("schema_version") not in expected_schemas for unit in catalog.values()):
-            raise ValueError("evidence_source_does_not_match_unit_catalog_schema")
+            raise ValueError("evidence_source_must_be_knowledge_units_facts_or_routed")
         if type(rerank_k) is not int or rerank_k < 1:
             raise ValueError("rerank_k_must_be_positive_integer")
         qualities = set(accepted_quality_statuses)
         if not qualities or not qualities <= _QUALITY_STATUSES or "fail" in qualities:
             raise ValueError("accepted_quality_statuses_must_be_nonempty_and_exclude_fail")
-        self.session = session
+
+        sessions = self._normalize_sessions(session, evidence_source)
+        for source, item in sessions.items():
+            catalog = getattr(item, "units_by_id", None)
+            if not isinstance(catalog, dict) or not catalog:
+                raise ValueError("evidence_session_requires_nonempty_unit_catalog")
+            manifest = getattr(item, "local_manifest", None)
+            if isinstance(manifest, Mapping) and manifest.get(
+                "evidence_source", "knowledge_units",
+            ) != source:
+                raise ValueError("evidence_source_does_not_match_index_manifest")
+            if any(
+                unit.get("schema_version") not in _SOURCE_SCHEMAS[source]
+                for unit in catalog.values()
+            ):
+                raise ValueError("evidence_source_does_not_match_unit_catalog_schema")
+
+        self.sessions = sessions
+        self.session = next(iter(sessions.values()))
         self.index_id = index_id.strip()
         self.evidence_source = evidence_source
+        self.index_ids = {
+            source: (self.index_id if len(sessions) == 1 else f"{self.index_id}:{source}")
+            for source in sessions
+        }
         self.reranker = reranker
         self.rerank_k = rerank_k
         self.accepted_quality_statuses = tuple(sorted(qualities))
+        config = dict(routing or {})
+        mode = config.get("mode", "routed" if evidence_source == "routed" else "single_source")
+        if evidence_source != "routed":
+            mode = "single_source"
+        if mode != "single_source" and mode not in ROUTING_MODES:
+            raise ValueError("routing_mode_must_be_routed_always_units_always_facts_or_random")
+        allow_fallback = config.get("allow_fallback", True)
+        if type(allow_fallback) is not bool:
+            raise ValueError("routing_allow_fallback_must_be_boolean")
+        seed = config.get("random_seed", 0)
+        if type(seed) is not int:
+            raise ValueError("routing_random_seed_must_be_integer")
+        self.routing_mode = mode
+        self.routing_allow_fallback = allow_fallback
+        self.routing_seed = seed
 
-    def _eligible_ids(self, plan: Mapping[str, Any], group: Mapping[str, Any], principals: set[str]) -> set[str]:
+    @staticmethod
+    def _normalize_sessions(session, evidence_source: str) -> dict[str, Any]:
+        if isinstance(session, Mapping):
+            sessions = dict(session)
+            if not sessions:
+                raise ValueError("evidence_sessions_require_nonempty_mapping")
+            for source in sessions:
+                if source not in SESSION_SOURCES:
+                    raise ValueError("evidence_session_source_must_be_knowledge_units_or_facts")
+        else:
+            if evidence_source not in SESSION_SOURCES:
+                raise ValueError("routed_requires_session_mapping")
+            sessions = {evidence_source: session}
+        if evidence_source in SESSION_SOURCES:
+            if evidence_source not in sessions:
+                raise ValueError("evidence_source_session_missing")
+            sessions = {evidence_source: sessions[evidence_source]}
+        return sessions
+
+    def _eligible_ids(
+        self, plan: Mapping[str, Any], group: Mapping[str, Any], principals: set[str],
+        source: str,
+    ) -> set[str]:
         plan_documents = set(plan["document_ids"])
         group_documents = set(group["document_ids"])
         result = set()
-        for unit_id, unit in self.session.units_by_id.items():
+        for unit_id, unit in self.sessions[source].units_by_id.items():
             document_id = unit.get("document_id")
             if plan_documents and document_id not in plan_documents:
                 continue
@@ -100,12 +182,12 @@ class EvidenceTaskService:
 
     def _search(
         self, query: str, *, limits: Mapping[str, Any], allowed: set[str],
-        candidate_k: int,
+        candidate_k: int, source: str,
     ) -> list[dict[str, Any]]:
         top_k = limits["top_k"]
         retrieval_k = max(top_k, self.rerank_k) if self.reranker is not None else top_k
         candidate_k = max(candidate_k, retrieval_k)
-        hits = self.session.search(
+        hits = self.sessions[source].search(
             query, top_k=retrieval_k, candidate_k=candidate_k,
             rrf_k=limits["rrf_k"], dense_weight=limits["dense_weight"],
             bm25_weight=limits["bm25_weight"], allowed_unit_ids=allowed,
@@ -116,12 +198,14 @@ class EvidenceTaskService:
             )
         return hits
 
-    def _accept(self, hit: Mapping[str, Any], allowed: set[str]) -> tuple[dict[str, Any] | None, str | None]:
+    def _accept(
+        self, hit: Mapping[str, Any], allowed: set[str], source: str,
+    ) -> tuple[dict[str, Any] | None, str | None]:
         unit_id = hit.get("unit_id")
         if not isinstance(unit_id, str) or unit_id not in allowed:
             # 后端越权返回属于链错误，不能静默过滤后继续声称门禁完整。
             raise ValueError("retrieval_returned_unit_outside_authorized_candidate_scope")
-        catalog_unit = self.session.units_by_id.get(unit_id)
+        catalog_unit = self.sessions[source].units_by_id.get(unit_id)
         if not isinstance(catalog_unit, Mapping):
             raise ValueError("retrieval_hit_missing_from_authorized_local_catalog")
         # pgvector 当前只存部分字段；证据事实以同一本地索引目录为准，命中只提供排序信息。
@@ -169,7 +253,7 @@ class EvidenceTaskService:
             return None, "source_page_missing"
         is_asset = hit.get("record_type") == "asset"
         is_table_row = hit.get("record_type") == "table_row"
-        is_fact = self.evidence_source == "facts"
+        is_fact = source == "facts"
         if is_fact:
             if (
                 hit.get("fact_id") != unit_id
@@ -228,11 +312,12 @@ class EvidenceTaskService:
             if not hit.get("parent_id"):
                 return None, "parent_id_missing"
         evidence = {
-            "evidence_id": _evidence_id(self.index_id, hit, text),
+            "evidence_id": _evidence_id(self.index_ids[source], hit, text),
             "document_id": document_id,
             "unit_id": unit_id,
             "source_unit_id": hit.get("source_unit_id", unit_id),
             "parent_id": hit.get("parent_id"),
+            "evidence_source": source,
             "record_type": (
                 "asset" if is_asset
                 else ("table_row" if is_table_row else ("fact" if is_fact else "text"))
@@ -281,7 +366,7 @@ class EvidenceTaskService:
         rows = list(evidence)
         documents = {row["document_id"] for row in rows}
         return (
-            len(rows) >= group["min_evidence_count"]
+            len(_logical_keys(rows)) >= group["min_evidence_count"]
             and len(documents) >= group["min_document_count"]
         )
 
@@ -302,6 +387,61 @@ class EvidenceTaskService:
             visit(group["group_id"])
         return ordered
 
+    def _decide(
+        self, plan: Mapping[str, Any], group: Mapping[str, Any], resolved: Mapping[str, str],
+    ) -> dict[str, Any]:
+        """决定该组的首选来源与是否允许回退；硬约束不随配置改变。"""
+        task_type = plan["task_type"]
+        requested = group.get("evidence_source", "auto")
+        mode = self.routing_mode
+        if mode == "always_units":
+            primary, reason = "knowledge_units", "routing_mode_always_units"
+        elif mode == "always_facts":
+            primary, reason = "facts", "routing_mode_always_facts"
+        elif mode == "random":
+            digest = hashlib.sha256(
+                f"{self.routing_seed}:{group['group_id']}".encode("utf-8")
+            ).hexdigest()
+            primary = "facts" if int(digest[:8], 16) % 2 else "knowledge_units"
+            reason = "routing_mode_random"
+        elif requested in SESSION_SOURCES:
+            primary, reason = requested, "explicit_group_evidence_source"
+        else:
+            entry = _ROUTE_TABLE.get(task_type, ("knowledge_units", False))
+            if entry[0] is None:
+                dependency = next(
+                    (resolved[item] for item in group["depends_on"] if item in resolved), None,
+                )
+                primary = dependency or "knowledge_units"
+                reason = (
+                    "inherited_from_dependency" if dependency
+                    else "multi_hop_without_resolved_dependency"
+                )
+            else:
+                primary, reason = entry[0], f"task_type_route:{task_type}"
+        if task_type == "table" and primary == "facts":
+            primary = "knowledge_units"
+            reason += ";hard_constraint_table_requires_knowledge_units"
+        if primary not in self.sessions:
+            available = (
+                "knowledge_units" if "knowledge_units" in self.sessions
+                else next(iter(self.sessions))
+            )
+            reason += f";source_unavailable_use:{available}"
+            primary = available
+        fallback = None
+        if (
+            mode == "routed" and self.routing_allow_fallback
+            and primary == "facts" and requested != "facts"
+            and task_type in {"simple_fact", "exact_field"}
+            and "knowledge_units" in self.sessions
+        ):
+            fallback = "knowledge_units"
+        return {
+            "source": primary, "fallback": fallback, "reason": reason,
+            "fallback_used": False, "fallback_reason": None,
+        }
+
     def build_task_context(
         self, plan: Mapping[str, Any], *, principals: Iterable[str],
     ) -> dict[str, Any]:
@@ -313,14 +453,19 @@ class EvidenceTaskService:
         states = {
             group["group_id"]: {
                 "evidence": {}, "attempts": [], "rejected": Counter(),
-                "refill_rounds": 0, "dependency_blocked": False, "eligible_count": 0,
+                "refill_rounds": 0, "dependency_blocked": False,
+                "eligible_counts": {}, "sources_used": [],
             }
             for group in groups
         }
+        decisions: dict[str, dict[str, Any]] = {}
         if not caller:
-            return self._context(plan, groups, states, status="forbidden")
+            return self._context(plan, groups, states, decisions, status="forbidden")
 
-        def execute(group: dict[str, Any], round_no: int, queries: list[str], candidate_k: int) -> None:
+        def execute(
+            group: dict[str, Any], source: str, round_no: int, queries: list[str],
+            candidate_k: int,
+        ) -> None:
             state = states[group["group_id"]]
             if any(not self._covered(
                 next(item for item in groups if item["group_id"] == dependency),
@@ -329,17 +474,18 @@ class EvidenceTaskService:
                 state["dependency_blocked"] = True
                 return
             state["dependency_blocked"] = False
-            allowed = self._eligible_ids(plan, group, caller)
-            state["eligible_count"] = len(allowed)
+            allowed = self._eligible_ids(plan, group, caller, source)
+            state["eligible_counts"][source] = len(allowed)
             if not allowed:
                 return
             for query in queries:
                 hits = self._search(
-                    query, limits=plan["limits"], allowed=allowed, candidate_k=candidate_k,
+                    query, limits=plan["limits"], allowed=allowed,
+                    candidate_k=candidate_k, source=source,
                 )
                 before = len(state["evidence"])
                 for hit in hits:
-                    evidence, rejection = self._accept(hit, allowed)
+                    evidence, rejection = self._accept(hit, allowed, source)
                     if rejection is not None:
                         state["rejected"][rejection] += 1
                         continue
@@ -348,16 +494,18 @@ class EvidenceTaskService:
                     }:
                         state["evidence"][evidence["evidence_id"]] = evidence
                 state["attempts"].append({
-                    "round": round_no, "query": query, "candidate_k": candidate_k,
-                    "hit_count": len(hits), "accepted_new_count": len(state["evidence"]) - before,
+                    "round": round_no, "source": source, "query": query,
+                    "candidate_k": candidate_k, "hit_count": len(hits),
+                    "accepted_new_count": len(state["evidence"]) - before,
                 })
                 state["refill_rounds"] = max(state["refill_rounds"], round_no)
+                if source not in state["sources_used"]:
+                    state["sources_used"].append(source)
                 if self._covered(group, state["evidence"].values()):
                     break
 
-        # 第 0 轮按拓扑顺序执行，多跳组只能消费已经覆盖的前置组。
-        for group in groups:
-            execute(group, 0, [group["query"]], plan["limits"]["candidate_k"])
+        base_k = plan["limits"]["candidate_k"]
+        max_refill = plan["limits"]["max_refill_rounds"]
 
         def required_covered() -> bool:
             return all(
@@ -365,7 +513,14 @@ class EvidenceTaskService:
                 for group in groups if group["required"]
             )
 
-        max_refill = plan["limits"]["max_refill_rounds"]
+        # 拓扑顺序决定路由：多跳组要等前置组的来源确定后才能继承。
+        resolved: dict[str, str] = {}
+        for group in groups:
+            decision = self._decide(plan, group, resolved)
+            decisions[group["group_id"]] = decision
+            resolved[group["group_id"]] = decision["source"]
+            execute(group, decision["source"], 0, [group["query"]], base_k)
+
         for round_no in range(1, max_refill + 1):
             if required_covered():
                 break
@@ -378,13 +533,40 @@ class EvidenceTaskService:
                 queries = [group["query"]] if round_no == 1 else group["refill_queries"]
                 if not queries:
                     continue
-                candidate_k = plan["limits"]["candidate_k"] * (2 ** round_no)
-                execute(group, round_no, queries, candidate_k)
-        return self._context(plan, groups, states)
+                execute(
+                    group, decisions[group["group_id"]]["source"], round_no, queries,
+                    base_k * (2 ** round_no),
+                )
+
+        # 回退：只对"没找到"类缺口换源，权限／质量、依赖与预算缺口不换源。
+        for group in groups:
+            if not group["required"]:
+                continue
+            group_id = group["group_id"]
+            state, decision = states[group_id], decisions[group_id]
+            if self._covered(group, state["evidence"].values()):
+                continue
+            if decision["fallback"] is None or state["dependency_blocked"]:
+                continue
+            if not state["eligible_counts"].get(decision["source"]):
+                continue
+            decision["fallback_used"] = True
+            decision["fallback_reason"] = "primary_source_not_covered"
+            for round_no in range(0, max_refill + 1):
+                if self._covered(group, state["evidence"].values()):
+                    break
+                queries = [group["query"]] if round_no <= 1 else group["refill_queries"]
+                if not queries:
+                    continue
+                execute(
+                    group, decision["fallback"], round_no, queries, base_k * (2 ** round_no),
+                )
+        return self._context(plan, groups, states, decisions)
 
     def _context(
         self, plan: dict[str, Any], groups: list[dict[str, Any]],
-        states: dict[str, dict[str, Any]], *, status: str | None = None,
+        states: dict[str, dict[str, Any]], decisions: Mapping[str, dict[str, Any]],
+        *, status: str | None = None,
     ) -> dict[str, Any]:
         group_order = {group["group_id"]: index for index, group in enumerate(groups)}
         evidence_by_id: dict[str, dict[str, Any]] = {}
@@ -459,19 +641,20 @@ class EvidenceTaskService:
         for group in groups:
             group_id = group["group_id"]
             state = states[group_id]
+            eligible_total = sum(state["eligible_counts"].values())
             if group["required"] and not retrieved_coverage[group_id]:
                 if status == "forbidden":
                     reason = "caller_principals_required"
                 elif state["dependency_blocked"]:
                     reason = "dependency_evidence_group_not_covered"
-                elif not state["eligible_count"]:
+                elif not eligible_total:
                     reason = "no_permission_and_quality_eligible_candidates"
                 else:
                     reason = "required_evidence_group_not_covered"
                 gaps.append({
                     "group_id": group_id, "type": "retrieval_coverage", "reason": reason,
                     "missing_evidence_count": max(
-                        0, group["min_evidence_count"] - len(state["evidence"]),
+                        0, group["min_evidence_count"] - len(_logical_keys(list(state["evidence"].values()))),
                     ),
                     "missing_document_count": max(
                         0, group["min_document_count"] - len({
@@ -484,6 +667,7 @@ class EvidenceTaskService:
                     "group_id": group_id, "type": "context_budget",
                     "reason": "required_evidence_not_retained_within_context_budget",
                 })
+            decision = decisions.get(group_id, {})
             group_results.append({
                 "group_id": group_id,
                 "required": group["required"],
@@ -503,6 +687,14 @@ class EvidenceTaskService:
                 "refill_rounds": state["refill_rounds"],
                 "search_attempts": state["attempts"],
                 "rejected_candidate_reasons": dict(sorted(state["rejected"].items())),
+                "routing": {
+                    "source": decision.get("source"),
+                    "fallback": decision.get("fallback"),
+                    "reason": decision.get("reason"),
+                    "fallback_used": decision.get("fallback_used", False),
+                    "fallback_reason": decision.get("fallback_reason"),
+                    "sources_used": list(state["sources_used"]),
+                },
             })
 
         evidence_rows = []
@@ -514,6 +706,21 @@ class EvidenceTaskService:
                 "group_ids": sorted(group_ids_by_evidence[evidence_id], key=group_order.get),
             })
         evidence_rows.sort(key=lambda row: (row["retrieval"].get("rank", 10**12), row["evidence_id"]))
+        # 跨源标注：同一原文的 unit 视图与 fact 视图互相指向，避免被当成两条独立佐证。
+        unit_rows_by_id: dict[str, list[str]] = {}
+        fact_rows_by_source: dict[str, list[str]] = {}
+        for row in evidence_rows:
+            if row.get("record_type") == "fact":
+                fact_rows_by_source.setdefault(str(row.get("source_unit_id")), []).append(row["evidence_id"])
+            else:
+                unit_rows_by_id.setdefault(row["unit_id"], []).append(row["evidence_id"])
+        for row in evidence_rows:
+            if row.get("record_type") == "fact":
+                row["same_source_unit_as"] = sorted(
+                    unit_rows_by_id.get(str(row.get("source_unit_id")), [])
+                )
+            else:
+                row["same_source_unit_as"] = sorted(fact_rows_by_source.get(row["unit_id"], []))
         # 冲突只在已保留证据上检测：调用方看到什么，就报告什么。
         conflict_result = detect_conflicts(evidence_rows, evidence_source=self.evidence_source)
         conflicts = conflict_result["conflicts"]
@@ -527,7 +734,15 @@ class EvidenceTaskService:
             "schema_version": TASK_CONTEXT_SCHEMA,
             "task_id": "task_" + uuid4().hex,
             "index_id": self.index_id,
+            "index_ids": dict(self.index_ids),
             "evidence_source": self.evidence_source,
+            "evidence_sources": sorted({row["evidence_source"] for row in evidence_rows}),
+            "routing": {
+                "mode": self.routing_mode,
+                "allow_fallback": self.routing_allow_fallback,
+                "random_seed": self.routing_seed,
+                "available_sources": sorted(self.sessions),
+            },
             "status": status,
             "query_plan": deepcopy(plan),
             "evidence": evidence_rows,

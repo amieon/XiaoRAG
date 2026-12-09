@@ -10,10 +10,11 @@ from .query_cleaning import QueryRejectedError, sanitize_query_text
 
 
 QUERY_PLAN_SCHEMA = "query-plan.v1"
+EVIDENCE_SOURCE_CHOICES = {"knowledge_units", "facts", "auto"}
 TASK_TYPES = {"generic", "simple_fact", "semantic", "exact_field", "table", "comparison", "multi_hop"}
 _GROUP_KEYS = {
     "group_id", "query", "required", "document_ids", "depends_on",
-    "min_evidence_count", "min_document_count", "refill_queries",
+    "min_evidence_count", "min_document_count", "refill_queries", "evidence_source",
 }
 _LIMIT_KEYS = {
     "top_k", "candidate_k", "rrf_k", "dense_weight", "bm25_weight",
@@ -100,7 +101,17 @@ def _limits(value: Mapping[str, Any] | None) -> dict[str, Any]:
     return result
 
 
-def _groups(values: Any, task_type: str, query: str, document_ids: list[str]) -> list[dict[str, Any]]:
+def _evidence_source(value: Any, name: str, fallback: str) -> str:
+    if value is None:
+        return fallback
+    if value not in EVIDENCE_SOURCE_CHOICES:
+        raise ValueError(f"{name}_must_be_knowledge_units_facts_or_auto")
+    return value
+
+
+def _groups(
+    values: Any, task_type: str, query: str, document_ids: list[str], plan_source: str,
+) -> list[dict[str, Any]]:
     if values is None:
         if task_type != "semantic":
             raise ValueError(f"{task_type}_requires_explicit_evidence_groups")
@@ -140,10 +151,24 @@ def _groups(values: Any, task_type: str, query: str, document_ids: list[str]) ->
                 raw.get("min_document_count", 1), "evidence_group_min_document_count",
             ),
             "refill_queries": refill_queries,
+            "evidence_source": _evidence_source(
+                raw.get("evidence_source"), "evidence_group_evidence_source", plan_source,
+            ),
         })
     ids = [group["group_id"] for group in groups]
     if len(set(ids)) != len(ids):
         raise ValueError("evidence_group_ids_must_be_unique")
+    # 运行时硬约束：表格任务拿不到行列定位，比较任务必须同源，否则无法对齐。
+    if task_type == "table" and any(
+        group["evidence_source"] == "facts" for group in groups
+    ):
+        raise ValueError("table_group_requires_knowledge_units")
+    if task_type == "comparison":
+        required_sources = {group["evidence_source"] for group in groups if group["required"]}
+        if len(required_sources) > 1 or (
+            "auto" in required_sources and len(required_sources) > 1
+        ):
+            raise ValueError("comparison_groups_require_single_evidence_source")
     if not any(group["required"] for group in groups):
         raise ValueError("query_plan_requires_at_least_one_required_evidence_group")
     if task_type == "comparison" and len([group for group in groups if group["required"]]) < 2:
@@ -179,7 +204,7 @@ def validate_query_plan(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("query_plan_requires_object")
     allowed = {
         "schema_version", "query", "task_type", "document_ids",
-        "evidence_groups", "limits",
+        "evidence_groups", "limits", "evidence_source",
     }
     unknown = sorted(set(value) - allowed)
     if unknown:
@@ -191,12 +216,16 @@ def validate_query_plan(value: Mapping[str, Any]) -> dict[str, Any]:
     if task_type not in TASK_TYPES:
         raise ValueError("unsupported_task_type")
     document_ids = _strings(value.get("document_ids", []), "query_plan_document_ids")
+    plan_source = _evidence_source(value.get("evidence_source"), "query_plan_evidence_source", "auto")
     return {
         "schema_version": QUERY_PLAN_SCHEMA,
         "query": query,
         "task_type": task_type,
         "document_ids": document_ids,
-        "evidence_groups": _groups(value.get("evidence_groups"), task_type, query, document_ids),
+        "evidence_source": plan_source,
+        "evidence_groups": _groups(
+            value.get("evidence_groups"), task_type, query, document_ids, plan_source,
+        ),
         "limits": _limits(value.get("limits")),
     }
 
@@ -205,18 +234,22 @@ def build_query_plan(
     query: str, *, task_type: str = "semantic",
     evidence_groups: list[dict[str, Any]] | None = None,
     document_ids: Iterable[str] = (), limits: Mapping[str, Any] | None = None,
+    evidence_source: str | None = None,
 ) -> dict[str, Any]:
     """单语义问题可零配置；比较／多跳等任务必须显式给出证据组。"""
     if isinstance(document_ids, (str, bytes)):
         raise ValueError("query_plan_document_ids_requires_iterable_not_single_string")
-    return validate_query_plan({
+    payload = {
         "schema_version": QUERY_PLAN_SCHEMA,
         "query": query,
         "task_type": task_type,
         "document_ids": list(document_ids),
         "evidence_groups": deepcopy(evidence_groups),
         "limits": deepcopy(limits),
-    })
+    }
+    if evidence_source is not None:
+        payload["evidence_source"] = evidence_source
+    return validate_query_plan(payload)
 
 
 def canonical_plan_json(plan: Mapping[str, Any]) -> str:

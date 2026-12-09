@@ -89,7 +89,7 @@ def test_semantic_query_builds_one_required_group_and_validates_task_shapes():
     assert plan["evidence_groups"] == [{
         "group_id": "g1", "query": "系统 如何更新？", "required": True,
         "document_ids": [], "depends_on": [], "min_evidence_count": 1,
-        "min_document_count": 1, "refill_queries": [],
+        "min_document_count": 1, "refill_queries": [], "evidence_source": "auto",
     }]
     assert validate_query_plan(plan) == plan
 

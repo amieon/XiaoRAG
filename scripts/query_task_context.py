@@ -50,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--index", type=Path, required=True, help="本地 hybrid-retrieval-index.v1 目录")
     parser.add_argument("--schema", required=True, help="已导入的 pgvector schema")
     parser.add_argument(
-        "--evidence-source", choices=("knowledge_units", "facts"), default="knowledge_units",
+        "--evidence-source", choices=("knowledge_units", "facts", "routed"), default="knowledge_units",
         help="互斥实验证据源；必须与本地索引及 pgvector 清单类型一致",
     )
     parser.add_argument(
@@ -82,6 +82,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--dsn-env", default="PGVECTOR_DSN", help="只指定环境变量名，不在命令行传 DSN")
+    parser.add_argument(
+        "--facts-index", type=Path,
+        help="routed 模式下的事实索引目录；--index 始终是知识单元索引",
+    )
+    parser.add_argument("--facts-schema", help="routed 模式下事实索引的 pgvector schema")
+    parser.add_argument(
+        "--routing-mode", choices=("routed", "always_units", "always_facts", "random"),
+        default="routed", help="routed 模式的路由策略；消融实验用",
+    )
+    parser.add_argument(
+        "--no-fallback", action="store_true", help="routed 模式关闭跨源回退",
+    )
+    parser.add_argument("--routing-seed", type=int, default=0, help="random 路由的固定种子")
     return parser
 
 
@@ -100,6 +113,16 @@ def main() -> int:
             args.index, dsn=dsn, schema=args.schema,
             device=args.device, batch_size=args.batch_size,
         )
+        session_arg = session
+        if args.evidence_source == "routed":
+            if not args.facts_index or not args.facts_schema:
+                parser.error("routed_requires_--facts-index_and_--facts-schema")
+            facts_session = PgvectorHybridSession(
+                args.facts_index, dsn=dsn, schema=args.facts_schema,
+                device=args.device, batch_size=args.batch_size,
+            )
+            session_arg = {"knowledge_units": session, "facts": facts_session}
+            index_id = f"{index_id}+{fingerprint_index(args.facts_index)}"
         reranker = None
         if args.rerank_model:
             reranker = CrossEncoderReranker(
@@ -108,9 +131,13 @@ def main() -> int:
                 allow_download=args.allow_reranker_download,
             )
         service = EvidenceTaskService(
-            session, index_id=index_id, reranker=reranker, rerank_k=args.rerank_k,
+            session_arg, index_id=index_id, reranker=reranker, rerank_k=args.rerank_k,
             accepted_quality_statuses=args.accept_quality or ("pass",),
             evidence_source=args.evidence_source,
+            routing={
+                "mode": args.routing_mode, "allow_fallback": not args.no_fallback,
+                "random_seed": args.routing_seed,
+            },
         )
         result = service.build_task_context(plan, principals=args.principal)
         payload = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
