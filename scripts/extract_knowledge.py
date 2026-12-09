@@ -152,6 +152,7 @@ def _extract_one(source: Path, output: Path, args, extractor) -> dict:
     _write_jsonl(output / "relations.jsonl", relations)
     _write_jsonl(output / "evidence.jsonl", list(evidence_by_id.values()))
     _write_json(output / "rejected.json", {"schema_version": SCHEMA_VERSION, "candidates": rejected})
+    _write_json(output / "snapshot.json", result)
     _write_json(output / "diagnostics.json", {
         "schema_version": SCHEMA_VERSION, "structural": result["structural"]["diagnostics"],
     })
@@ -177,7 +178,7 @@ def _extract_one(source: Path, output: Path, args, extractor) -> dict:
         "files": {
             "facts": "facts.jsonl", "relations": "relations.jsonl", "evidence": "evidence.jsonl",
             "rejected": "rejected.json", "diagnostics": "diagnostics.json",
-            "context_requests": "context-requests.json",
+            "context_requests": "context-requests.json", "snapshot": "snapshot.json",
         },
         "scope": "derived_records_only; original_knowledge_units_unchanged",
         "validation": "model_candidates_require_exact_unit_body_evidence; no_model_accuracy_claim",
