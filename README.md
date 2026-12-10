@@ -1,13 +1,14 @@
 # 企业文档知识构建平台
 
-当前代码覆盖两条连续主链：
+当前代码覆盖两条连续主链和一条回流闭环：
 
 ```text
 文件/压缩包/目录 → 预处理与区域识别 → DocumentIR
 DocumentIR → 知识单元构建（语义树、知识单元、证据定位） → 混合检索 / 版本与增量管理 / 结构化压缩
+任务缺口与冲突 → 问题单 → 审核决策 → 局部重跑 → 回归门禁 → 新 revision
 ```
 
-项目只保留这一条生产路径，不包含旧 API、私有补丁或历史报告脚本。**知识单元构建**已真实实现，可在没有模型、GPU 和网络的环境中独立运行。后续功能统一使用“混合检索、质量评测、版本与增量管理、结构化压缩、检索问答服务”等功能名称，不再使用内部编号代替正式命名。
+项目只保留这一条生产路径，不包含旧 API、私有补丁或历史报告脚本。**知识单元构建**已真实实现，可在没有模型、GPU 和网络的环境中独立运行。后续功能统一使用"混合检索、质量评测、版本与增量管理、结构化压缩、检索问答服务"等功能名称，不再使用内部编号代替正式命名。
 
 ## 代码结构
 
@@ -28,8 +29,10 @@ src/chapter_tree/
 src/doc_chunking/
   cdc.py                  # 有界滚动哈希、内容定义候选点与自然边界吸附
   relations.py            # 保守生成跨页表格 proposed 候选，不自动接受或合并
+  cross_page_paragraphs.py # 跨页段落续接候选：确定性多信号打分与 high／medium／none 分档
   engine.py               # 章节树 groups → parent/child，CDC 映射原块及列表条款约束
   validation.py           # 父子关系、正文切片、来源与字符区间硬校验
+  config.json             # 前处理、格式通道、CDC 尺寸与跨页自动接受策略
 src/knowledge_extraction/
   models.py               # 通用 Fact／Relation／Qualifier／Evidence，不含领域字段
   units.py                # structural-chunk／knowledge-unit 的只读提取输入适配
@@ -39,22 +42,27 @@ src/knowledge_extraction/
   rules.py                # 保守的显式键值行规则提取器
   llm.py                  # DeepSeek、Qwen 在线及其他 OpenAI 兼容服务
   local_qwen.py           # Transformers 直读本地 Qwen，禁止联网加载
-  pipeline.py             # 候选 Evidence 硬门禁、拒绝记录与文档派生快照
+  pipeline.py             # 候选 Evidence 硬门禁、按需上下文申请、queue 推进与文档派生快照
+  reextract.py            # 单元级事实重抽：只重抽受影响单元，其余沿用上一次快照
 src/hybrid_retrieval/
   adapter.py              # 统一检索单元、parent 库、资产视图与显式图题绑定
   assets.py               # 真实资产 SHA-256 固化、安全复制、清单与篡改复核
+  table_rows.py           # 由表格结构确定性派生的行级检索记录 retrieval-table-row.v1
   tokenizer.py            # 中文单字＋相邻二元词，英文／数字／版本号完整保留
   bm25.py                 # 可序列化的纯 Python Okapi BM25 索引与查询
   embedding.py            # sentence-transformers 编码与精确稠密 Top-K
-  index.py                # 两路索引建库、清单校验与命中字段装配
+  index.py                # 两路索引建库、清单校验、行记录一致性校验与命中字段装配
   hybrid.py               # 独立 dense／BM25 会话、加权 RRF 与 pgvector 混合会话
   reranking.py            # RRF 候选的 Cross-Encoder 成对打分与最终重排
   merge.py                # 多文档／双 producer 导出合并与全局父子关系校验
   pgvector_store.py       # 可选 pgvector dense 导入与精确余弦 Top-K
   milvus_store.py         # 可选 Milvus FLAT+COSINE collection 与 dense 查询
 src/online/
-  planning.py             # query-plan.v1、必要证据组、依赖与两轮补检上限
-  service.py              # 检索前门禁、覆盖／缺口、预算分配与 task-context.v1
+  planning.py             # query-plan.v1、必要证据组、依赖、章节范围与两轮补检上限
+  service.py              # 检索前门禁、组级来源路由、章节范围、父块扩展与 task-context.v1
+  conflicts.py            # 证据冲突检测：结构化事实字段与显式键值行，保留全部值不静默选择
+  query_cleaning.py       # 查询规范化、提示注入模式过滤与候选线索提取
+  prompt_guards.py        # 规划／复核／回答三处共享的不可信输入声明
   snapshot.py             # 本地索引及真实资产启动复核、不可变 index_id
   agent_tool.py           # ecall 风格只读工具 ABI；身份和预算由运行时绑定
   model_client.py         # 标准库 OpenAI 兼容客户端、严格 JSON 与实时模型预算
@@ -63,11 +71,21 @@ src/online/
   answering.py            # chat-answer.v1 与正文／数组双重 evidence_id 引用校验
   conversation.py         # 有界最近轮次、滚动摘要和追加式 JSONL 会话
   chat.py                 # 外层有限重规划、无进展停止和单轮对话编排
+src/feedback/
+  records.py              # issues.jsonl／updates.jsonl 追加式记录、分类定位与状态推导
+  executor.py             # 按审核决策执行局部重跑；非局部动作只产出命令不假装执行
+  gate.py                 # 回归门禁：测试全绿＋issue 消除＋指标不劣化，默认失败关闭
+src/versions/
+  objects.py              # 六类版本对象、组件内容指纹与版本集合比较
+  collectors.py           # 从现有产物与配置收集 source／parse／knowledge／index／rule／task
 src/versioning/
   store.py                # 路径定文档、线性完整快照、内容寻址向量与增量复用
   diff.py                 # 最近两个 revision 的只读正文、父块与向量引用差异
 src/doc_parser/
   docx_native_ir.py         # DOCX 原生段落直读、块到段落下标映射与 Heading 样式回写
+  docx_tables.py          # DOCX 原生表格结构：直接读 OOXML gridSpan／vMerge 与显式 tblHeader
+  native_tables.py        # XLSX／PPTX 原生表格结构：openpyxl 合并范围与 python-pptx 跨度
+  table_structure.py      # 表格文本规范化：HTML／OTSL／管道表 → table-structure.v1，不伪造结构
   preparation.py          # 格式识别、原生抽取、Office/PDF/图片页包与原生进程错误
   mupdf_worker.py         # Office 渲染 PDF 的独立 MuPDF 文本框提取与逐页进度
   docx_numbering.py       # OOXML 自动编号列表、层级与序号提取
@@ -78,6 +96,7 @@ src/doc_parser/
   model_backend.py        # 公开 PaddleOCR/PaddleX 模型接口与单页运行时
   runtime_pool.py         # 显存准入、页级并行、顺序回收
   orchestration.py        # 文件/文件夹入口、CPU 并行、失败隔离，只产出 DocumentIR
+  reprocess.py            # 页级重解析：只替换指定页，其余页与文档级字段保持不变
   document_ir.py          # 核心 IR 数据模型与校验
   text_diff.py            # DocumentIR 稳定块文本对齐、字符编辑与抽取正文 unified diff
   docx_text_diff.py       # 固定 DOCX 原件的 OOXML 故事区可见文本独立比较
@@ -105,14 +124,20 @@ scripts/
   query_dense_pgvector.py      # 独立查询 pgvector dense Top-K
   query_pgvector_top10.py      # 交互式输入字符串，复用本地模型查询 pgvector Top-10
   query_pgvector_hybrid.py     # 一个交互入口：dense／BM25／RRF／RRF＋重排
-  query_task_context.py        # 证据组覆盖、有限补检与 TaskContext 直接 Python 入口
-  chat_document.py             # 规划／复核／回答 LLM、多轮 loop、会话恢复与 trace
+  query_task_context.py        # 证据组覆盖、来源路由、有限补检与 TaskContext 直接 Python 入口
+  chat_document.py             # 规划／复核／回答 LLM、多轮 loop、会话恢复、反馈模式与 trace
   store_dense_vector.py        # --backend pgvector|milvus 统一向量入库
   query_dense_vector.py        # --backend pgvector|milvus 统一 dense 查询
   publish_document_version.py  # 发布单文档线性版本并复用不变 child 的向量
+  write_versions.py            # 从现有产物收集六类版本对象，可选与另一版本集合比较
+  inspect_cross_page_paragraphs.py # 列出跨页段落边界判定、信号与分档，不改写输入
+  review_issues.py             # 列出待审核问题单，写入审核决策 updates.jsonl
+  apply_updates.py             # 按已接受决策执行局部重跑并写执行记录
+  regression_gate.py           # 回归门禁 CLI：测试、issue 消除与指标劣化三道检查
 config/
   parser.json             # 路由、识别和并行参数
-  knowledge_extraction.json # 通用提取器选择与非敏感运行参数，默认规则模式
+  knowledge_extraction.json # 通用提取器选择、按需上下文与 queue 预算，默认规则模式
+  security.json           # 导出与检索的密级和授权主体，必须显式提供
 tests/                        # 无模型单元与 CLI 端到端测试
 ```
 
@@ -209,6 +234,37 @@ models/PP-OCRv6_small_rec
 全部 crop 识别完成后，每个 `routes.jsonl` 记录及对应 IR 块的 `metadata.context` 都会保存同页的 `previous`、`next` 上下文。每项包含邻块 `block_id`、区域序号、原始布局标签、识别原文、字符区间、完整长度和截断标志；页首的前文、页尾的后文为 `null`，不跨页拼接。当前块文本仍使用原有 `result/text`，不在上下文里重复保存。
 
 默认每侧最多保留 300 个 Unicode 字符，前一块取末尾、后一块取开头，可通过 `config/parser.json` 的 `crop_context_chars` 调整。截断只影响内嵌上下文窗口，不修改 IR 正文；下游可凭 `block_id` 回查完整邻块。
+
+## 表格结构规范化与原生表格
+
+表格块不再只是"一段 HTML 文本流"。`table_structure.py` 把识别文本确定性地规范化为 `table-structure.v1`，`pipeline.py` 在表格块上挂 `metadata["table_structure"]`；无法解析时标 `table_structure_error=unparsed_table_text`，保留原文、不猜结构。三种来源按顺序尝试：
+
+- HTML `<table>`：识别 `thead/th`、`rowspan`、`colspan`；
+- OTSL 标记流：`<fcel>`／`<ecel>`／`<lcel>`／`<ucel>`／`<xcel>`／`<nl>`；
+- Markdown 管道表。
+
+结构对象保存 `row_count`、`column_count`、`header_row_count`、`header_row_indexes`、`cell_count` 和逐单元格的 `row_index/col_index/row_span/col_span/text/is_header`，以及解析告警（超行数、超列数、合并缺起点、合并起点冲突）。单元格坐标是**表格内逻辑行列**，页面定位仍由块级 `source_refs` 提供；上限为 2000 行、200 列、单格 2000 字符。`validate_table_structure` 对字段缺失或越界一律失败关闭。
+
+原生电子文档的表格结构是精确的，因此直接读库给出的合并信息，不经过 OCR，也不从文本反推：
+
+| 来源 | 横向／纵向合并 | 表头判定 |
+|---|---|---|
+| DOCX | OOXML `w:gridSpan`／`w:vMerge`（`restart` 为起点，缺省或 `continue` 为续接） | 只认显式 `w:tblHeader`，没有则 `header_detection=none` |
+| XLSX | openpyxl `merged_cells` 换算跨度 | 只能给候选，显式标 `first_row_heuristic` |
+| PPTX | python-pptx `is_merge_origin`／`span_width`／`span_height` | 只认 `table.first_row`，否则 `none` |
+
+行列索引会重映射成稠密逻辑索引，Excel 里跳过的空行不会让结构错位。原生通道的表格保持独立块并携带精确结构，不再拼进段落文本；`native/objects.json` 的 `table_structures` 与 `tables` 按下标对齐。
+
+### 行级检索记录
+
+表格本身仍是原子知识单元。`table_rows.py` 在建索引时由表格结构确定性派生 `retrieval-table-row.v1`，与图题代理（`retrieval-asset-search.v1`）同一思路：
+
+- 行文本只由表格自己的单元格按"表头：值"拼出，没有表头时退回"第 N 列"，不生成描述、不做改写；
+- `body_text` 保持为空，`derivation=derived_table_row_not_original_body`，回答器不得把它当逐字原文；
+- 行分组 chunk 只覆盖部分行时按 `table_row_scope` 过滤，并必须能通过结构的 `source_row_numbers` 映射回原始行号；映射不到就整块跳过，宁可少派生，也不让同一逻辑行被多个分组重复声明成独立证据；
+- 表头行本身不派生行记录；`unit_id` 形如 `<unit_id>:table:<block_id>:row<row_index>`，重复即失败。
+
+建库时正文、图题代理与行记录共同编码、共同建立 BM25，`manifest.json` 记录 `table_row_count` 与 `table_row_policy=derived_from_table_structure_rows_only`。事实索引不接受行记录。加载索引时校验三件事，任一不符失败关闭：`table_row_count > 0` 但 `table-rows.jsonl` 缺失、行数与清单不符、文件里混入非 `retrieval-table-row.v1` 的记录。当前 pgvector／Milvus 仍只接受纯正文 dense，含行记录或图题代理的索引会在连接或建库前明确拒绝并提示使用本地 dense。
 
 ## 标题／正文二分类
 
@@ -421,7 +477,37 @@ python scripts/build_chunks_batch.py --input var/full-exp01 --predictions var/fu
 
 输出 `chunks.jsonl`（全部 parent 在前、child 在后）、`chapter-tree.json`、`chapter-groups.json`、`preprocessing.json`、`decision.json`、`self_check.json` 和 `asset-manifest.json`。有真实资产时还会写入 `assets/<SHA-256 前两位>/<完整 SHA-256>.<安全扩展名>`；相同内容去重，原始 `asset_refs[].path` 保留作溯源，新增 `asset_refs[].file` 记录受管路径、SHA-256、字节数和 MIME。绝对路径、路径穿越、逃逸 symlink、缺失文件及哈希不一致均失败关闭，原始 DocumentIR 和源资产不改写。对带 `source_path`／`content_hash` 的正式 DocumentIR，还会输出 `source.json` 和 `source/original.<扩展名>`：原件在切块时固定，清单记录规范化原始路径、SHA-256、快照相对路径和字节数；当前原件与 DocumentIR 哈希不一致时失败，不生成可发布构建包。每个 group 必定有一个 parent 和至少一个 child；短组父子正文相同是正常行为。Qwen 预测先按完整 IR 校验，真正不存在的块 ID 仍然失败；页眉、页脚、目录等已排除块上的合法预测不会送入章节树，数量记录在 `decision.json` 的 `prediction_input_count` 和 `prediction_excluded_count`。空字符串 IR 块不参与 CDC 文本渲染，以免产生仅含分隔符的伪正文；其原始来源通过 `source_only_empty_block_ids` 挂到同组 child，不增加检索文字。每个 chunk 继续携带 `content_kinds`、`asset_refs`、`quality_status`、完整 `block_metadata` 和 `page_contexts`，公式、表格、题注、资产及页面路由信息不在切块时拍平丢弃；未提供质量信息保持 `unknown`。校验器会独立检查正文切片、父子成员、来源定位、字符区间、模态／资产／质量／页面信息和 JSON Pointer；`child_source_coverage` 失败时会报告 parent、缺失块和多余块。PPT／Excel 继续走显式格式通道，但也包装为同一 `chapter-groups.v1`。
 
-共享前处理还会保守生产跨页表格 `proposed` 候选：只检查过滤显式页眉页脚后的相邻物理页首尾正文表格，要求列数已知且一致，并具有明确续表标记或逐单元格完全相同的可信重复表头。候选及证据写入 `preprocessing.json`；M1 仍只消费显式 `accepted` 关系，未人工／上游接受的候选绝不合并。不同表头、列数不明或冲突、中间隔有标题／正文、横向拼表均不生成候选；普通跨页段落仍不做续接猜测。
+共享前处理还会保守生产跨页表格 `proposed` 候选：只检查过滤显式页眉页脚后的相邻物理页首尾正文表格，要求列数已知且一致，并具有明确续表标记或逐单元格完全相同的可信重复表头。候选及证据写入 `preprocessing.json`；不同表头、列数不明或冲突、中间隔有标题／正文、横向拼表均不生成候选。
+
+### 跨页段落续接候选与自动接受策略
+
+`cross_page_paragraphs.py` 对相邻物理页的段落边界做确定性多信号打分，只产出 `proposed`，与表格候选同构：候选带 `accepted=False`／`status=proposed`／`merge_requires=explicit_acceptance`。
+
+强信号包括括号引号跨页未闭合、编号续接（前页出现第 N-1 条／项、后页以第 N 条／项开头）、前页以未完成虚词结尾、后页以承接词开头；中信号包括前页以逗号顿号冒号结尾、页边界几何（前页块贴近页底且后页块贴近页顶）与缩进对齐。句末标点、右侧以新编号开头等结构性证据直接阻断提案。
+
+分档规则：
+
+- `high`：至少两条强信号，建议合并，仍需显式接受；
+- `medium`：一条强信号或至少两条中信号，"可能连续"，必须人工复核；
+- `none`：其余情况保持独立，不产生关系。
+
+单条强信号不给 `high`，是因为"以'的'结尾"这类规则在完整句里也会出现。
+
+是否接受由 `src/doc_chunking/config.json` 的 `preprocess.cross_page_auto_accept` 决定，默认 `{"table": true, "paragraph": "no"}`：
+
+| 键 | 取值 | 含义 |
+|---|---|---|
+| `table` | `true`／`false` | 跨页表格候选是否自动接受，默认接受 |
+| `paragraph` | `no`／`high`／`medium` | 跨页段落候选接受到哪一档，默认不合并；`medium` 同时接受 high 与 medium |
+
+接受只是把关系标成 `accepted`，真正合并仍由 `preprocess_document` 的门禁执行，依赖、页码连续性、类型一致性与端点存在性等检查一条都不会少；未接受的候选一律以 `relation_not_explicitly_accepted` 拒绝合并。逐条决策写入 `preprocessing.json` 的 `cross_page_policy` 与 `cross_page_decisions`，`decision.json` 另记 `proposed_cross_page_table_count`、`proposed_cross_page_paragraph_count`、`cross_page_auto_accepted_count` 和 `cross_page_pending_count`。
+
+独立查看某个 DocumentIR 的段落边界判定（含未提案的 `none` 边界与原因），不改写输入：
+
+```bat
+.venv\Scripts\python.exe scripts\inspect_cross_page_paragraphs.py --input "var\parsed\results\document.json" --json
+.venv\Scripts\python.exe scripts\inspect_cross_page_paragraphs.py --input "var\parsed\results\document.json" --all
+```
 
 ## M2 统一知识单元导出
 
@@ -663,13 +749,58 @@ dense／BM25 各 Top-50
 .venv\Scripts\python.exe scripts\query_task_context.py --index "var\retrieval-index-exp01" --schema retrieval_exp01 --plan "var\compare-plan.json" --principal group:engineering --output "var\compare-context.json" --fail-on-insufficient
 ```
 
-计划支持 `generic`、`simple_fact`、`semantic`、`exact_field`、`table`、`comparison` 和 `multi_hop`。固定的是 JSON 协议和运行时门禁，不是世界问题的固定分类；无法可靠归类但证据需求明确的任务使用 `generic`，并显式给出证据组。比较任务至少要有两个 required 对称组；多跳组通过 `depends_on` 声明前置证据组，未知依赖、自依赖和环均拒绝，前置组未覆盖时不跨跳查询。每组可设置 `document_ids`、`min_evidence_count`、`min_document_count` 和最多四条 `refill_queries`。组级文档范围不得逃出计划级范围。
+计划支持 `generic`、`simple_fact`、`semantic`、`exact_field`、`table`、`comparison` 和 `multi_hop`。固定的是 JSON 协议和运行时门禁，不是世界问题的固定分类；无法可靠归类但证据需求明确的任务使用 `generic`，并显式给出证据组。比较任务至少要有两个 required 对称组；多跳组通过 `depends_on` 声明前置证据组，未知依赖、自依赖和环均拒绝，前置组未覆盖时不跨跳查询。每组可设置 `document_ids`、`min_evidence_count`、`min_document_count`、最多四条 `refill_queries`、组级 `evidence_source`（`knowledge_units`／`facts`／`auto`）和 `title_paths` 章节范围。组级文档范围不得逃出计划级范围，组级章节路径必须是计划级路径的前缀。
 
 第 0 轮执行各组原查询；第 1 轮对未覆盖 required 组扩大同一查询的候选数；第 2 轮只执行计划显式给出的 `refill_queries`。最多两轮，已覆盖组停止补检，optional 组不触发补检。覆盖只统计通过门禁的证据数量和独立文档数量，不把 dense、BM25、RRF 或重排分数当成答案正确概率。
 
 TaskContext 的 `status` 为 `sufficient`、`partial`、`insufficient` 或 `forbidden`。检索覆盖与最终上下文覆盖分别记录：若必要证据因 `context_budget_chars` 被裁掉，会产生 `context_budget` 缺口，状态不会仍是 `sufficient`；`--fail-on-insufficient` 会先完整保存或打印结果，再以退出码 3 结束。每条保留证据带稳定 `evidence_id`、不可变 `index_id` 所在的上下文身份、unit／document／parent、原文、来源块、页码、质量状态和检索轨迹，不返回完整 security 策略。启动时还会复核清单、核心索引字节和真实资产，任何受管资产缺失或哈希不一致均失败关闭。
 
-当前不会根据普通非结构化命中猜测语义冲突，`conflicts` 保持空列表并明确标记 `conflict_detection=not_inferred_from_unstructured_retrieval_hits`。证据充足也只表示满足本计划的覆盖约束，不等于事实已经由模型证明正确。资产图题门禁已进入证据服务契约；但本命令复用 pgvector hybrid，因此仍遵守“pgvector 不接受图题代理索引”的现有限制，并未偷偷增加图片向量能力。
+证据充足也只表示满足本计划的覆盖约束，不等于事实已经由模型证明正确。资产图题门禁已进入证据服务契约；但本命令复用 pgvector hybrid，因此仍遵守"pgvector 不接受图题代理索引"的现有限制，并未偷偷增加图片向量能力。
+
+### 任务类型来源路由
+
+`--evidence-source routed` 在多个单一来源索引之上做**组级来源路由**：每个证据组按任务类型或组内显式 `evidence_source` 选择 `knowledge_units` 或 `facts`，允许在"没找到"类缺口上回退一次。权限、质量、依赖与预算缺口不触发回退；跨源命中同一原文时只计一次独立证据。
+
+| task_type | 首选源 | 允许回退 | 依据 |
+|---|---|---|---|
+| `simple_fact` | facts | → knowledge_units | 事实索引→关键词定位→原文核验 |
+| `exact_field` | facts | → knowledge_units | 字段模式→全文匹配→格式校验→版本过滤 |
+| `semantic` | knowledge_units | 不回退 | 章节定位→语义召回→候选重排 |
+| `table` | knowledge_units | 不回退 | 停止条件要表头、单位和单元格位置确认，facts 给不了行列位置 |
+| `comparison` | knowledge_units | 不回退 | 对象／字段／版本对齐，两个对象走不同源就无法比较 |
+| `multi_hop` | 继承前置组的源 | 继承前置 | 前置证据→中间结果→后续查询，不跨跳猜测 |
+| `generic` | knowledge_units | 不回退 | 无线索时不猜 |
+
+`table` 任务即使显式指定 `facts` 也会被硬约束改回 `knowledge_units`；首选源不可用时退回可用源并把原因记入 `reason`。路由按组的拓扑顺序决定，多跳组要等前置组的来源确定后才能继承。
+
+`--routing-mode` 提供四种策略用于消融：`routed`（默认按上表）、`always_units`、`always_facts`、`random`（按 `routing-seed` 与 `group_id` 的哈希固定取值）。`--no-fallback` 关闭跨源回退。routed 模式下 `--index` 始终是知识单元索引，事实索引用 `--facts-index` 与 `--facts-schema` 指定。
+
+### 章节范围定位与父块扩展
+
+语义类任务可以先按章节定位缩小候选，再在章节内召回：计划级和组级 `title_paths` 是标题层级序列，匹配时按前缀命中（含全部子章节）。定位失败或覆盖不足时回退全局——范围把候选全部排除时退回无范围检索，只在同一来源内重试，并记 `scope_fallback_used` 与 `scope_fallback_reason=chapter_scope_not_covered`；由此产生的缺口原因是 `chapter_scope_excluded_all_candidates`，与"确实没有候选"区分开。
+
+命中的 chunk 明显被切断时按 `parent_expansion` 逐级回退：先退同父相邻 child，再退 parent 全文。`off` 关闭，`fallback`（默认）只在上下文未覆盖时扩展，`always` 无条件扩展；`parent_expansion_neighbors` 控制向两侧各取几个相邻 child。原子单元（表格、列表项、条款、资产、派生视图）本来就不会被切断，不扩展。扩展材料标记 `derivation=expanded_parent_context` 与 `expansion_kind`，没有检索排名，统一排在原始证据之后，同样受权限、质量与 Context 预算约束。
+
+`title_paths` 通过 `--plan` 的 JSON 提供；`chapter_scope`（默认开）、`chapter_scope_fallback`（默认开）、`parent_expansion`（默认 `fallback`）与 `parent_expansion_neighbors`（默认 1）目前只通过 `EvidenceTaskService` 的 `routing` 参数配置，两个 CLI 入口尚未暴露对应开关，因此默认行为是"按计划范围检索、未覆盖时回退全局、上下文未覆盖时扩展父块"。
+
+### 证据冲突检测
+
+`conflicts.py` 只报告可核验的显式冲突，不从自由文本推断语义矛盾，也不替调用方静默选择其中一个值：
+
+- **结构化事实字段**：同一 `subject` + `predicate` 出现两个以上不同值时生成 `fact_value_conflict`，`confidence=deterministic`；
+- **显式键值行**：整行必须是"键：值"形式（键不含标点且长度受限），同一键在不同证据单元出现不同值时生成 `explicit_key_value_conflict`，`confidence=candidate`；同一单元内重复出现的键更可能是枚举列表，不当作冲突。
+
+每条冲突记录 `conflict_id`、主体、谓词、`distinct_value_count` 和逐值的 `normalized`／`occurrence_count`／`evidence_ids`／`document_ids`／`page_numbers`／`quality_status`，`resolution=not_resolved_retain_all_values`，`review=requires_version_or_effective_time_check`。比较前做 NFKC、大小写折叠、空白与句末标点归一。
+
+TaskContext 顶层输出 `conflicts`、`conflict_detection`、`conflict_policy=retain_all_values_no_silent_selection` 和 `conflict_limitations`；存在冲突时回答策略变为 `answer_with_conflict_notice_do_not_silently_choose`。检测范围与局限同时写进结果，避免把"没检出冲突"读成"没有矛盾"。
+
+### 查询清洗与提示注入防护
+
+`query_cleaning.py` 对用户问题做确定性规范化（空白、全角空格、零宽与控制字符、重复标点），并按显式模式过滤针对助手自身的祈使式指令：忽略既有指令、索取系统提示词、角色覆盖、关闭安全规则、提升权限。空问题、超过 4000 字符的问题和命中注入模式的问题一律以 `QueryRejectedError` 拒绝，拒绝码可匹配。问题与 `refill_queries` 在进入计划前都会清洗，`refill_queries` 还要求去重。
+
+提取的对象、时间、版本、范围与字段线索只是候选提示，`note=candidate_hints_only_not_facts_and_not_authorization`，不会被写成事实，也不改变权限范围。
+
+这个模块**不是安全边界**：同音或拼音替换、拆字、繁简、换行拆分、编码转述、多轮分段，以及把指令埋进文档正文的间接注入都不会命中；已知绕过样例在 `tests/test_prompt_injection_defense.py` 中以 xfail 固化，改动模式时必须同步更新。真正的约束在架构层——身份与权限由运行时绑定、计划由运行时门禁裁决、候选在排序前按权限与质量收敛、回答只能引用本轮保留的 `evidence_id`。模型输入侧的统一口径见 `prompt_guards.UNTRUSTED_INPUT_NOTICE`，规划、复核、回答三个提示词共享同一段不可信输入声明。
 
 ### 自适应证据复核与多轮对话
 
@@ -908,6 +1039,76 @@ parent 的 `parent_key` 来自 `producer + title_path + 同路径出现序号`�
 
 清单中的 `reused_from_previous_count` 和 `reused_from_global_count` 按 child 数统计，`newly_copied_vector_count` 按本次实际复制进版本库的去重向量数统计，不再有 `newly_encoded_text_count`。固定原件未变时直接沿用当前版本清单，因此即使新导出使用另一个嵌入模型，也不会为相同原件制造新版本。
 
+### 六类版本对象
+
+`src/versions/` 把"版本"从文档级 revision 扩展为六类可独立比较的对象：`source`、`parse`、`knowledge`、`index`、`rule`、`task`。每个 `version-object.v1` 的 `version_id` 由 `components` 的规范化 JSON 内容指纹决定（`sort_keys`、紧凑分隔符、拒绝非有限数值），同内容必然同 ID，与字段顺序无关。
+
+`collectors.py` 只读取现有产物与配置，不修改任何文件；缺失的产物对应版本缺席：
+
+| 类别 | 组件来源 |
+|---|---|
+| `source` | DocumentIR 的 `source_path`、`content_hash`、`mime_type` |
+| `parse` | `metadata.pipeline`、解析配置、模型名 |
+| `knowledge` | `decision.json` 的结构策略／特征依据／长度策略、`preprocessing.json` 的跨页策略、提取器描述 |
+| `index` | 索引清单的 schema、嵌入模型与维度、`evidence_source`、`table_row_policy` |
+| `rule` | 在线可调规则：注入模式码与数量、主题词、`max_query_chars`、证据源选项、章节路径上限 |
+| `task` | `task_id`、`index_id`、`evidence_source`、`query_plan`、路由配置 |
+
+```bat
+.venv\Scripts\python.exe scripts\write_versions.py --document-ir "var\parsed\results\document.json" --chunks-dir "var\chunks-exp01" --index-dir "var\retrieval-index-exp01" --extraction-manifest "var\extraction-rules\manifest.json" --parser-config "config\parser.json" --output "var\versions-exp01.json"
+.venv\Scripts\python.exe scripts\write_versions.py --index-dir "var\retrieval-index-exp01" --output "var\versions-exp02.json" --compare "var\versions-exp01.json"
+```
+
+`rule` 版本收集的是"规则本身"的指纹，因此调整注入模式或路由表会得到新的 `rule` 版本，即使文档、索引都没有变化。
+
+## 结果回流：问题单、审核决策、局部重跑与回归门禁
+
+任务侧的缺口、冲突与失败原因不再停在日志里，而是回流成可审核、可局部重跑、可门禁的记录：
+
+```text
+对话 --feedback → issues.jsonl（证据上下文＋分类＋定位）
+                     ↓ 批量审核
+                   updates.jsonl（决策：接受／拒绝／延后＋范围＋复核人＋结论）
+                     ↓ 程序按决策局部重跑（页级／单元级）
+                   新 revision（复用未变 child 的向量）
+                     ↓ 回归门禁（测试全绿＋issue 消除＋指标不劣化）
+                   采用 → review_issues.jsonl（谁改的、谁审的、改了什么）
+```
+
+`issues.jsonl` 与 `updates.jsonl` 都是追加式 JSONL：issue 只追加不修改，状态由 `updates.jsonl` 中最新的决策推导（`open`／`accepted`／`rejected`／`deferred`），人工结论不覆盖历史记录，只生成新的决策记录。issue 的 `issue_id` 由内容决定，重复采集同一轮不会产生重复记录。
+
+`ISSUE_CATEGORIES` 把问题定位到层：`page_quality`／`table_structure` → `layer1`，`unit_boundary`／`fact_extraction`／`index` → `layer2`，`retrieval_eval` → `retrieval`，`permission` → `config`。TaskContext 的缺口按 `reason` 自动映射到类别，例如 `required_evidence_group_not_covered`、`dependency_evidence_group_not_covered`、`chapter_scope_excluded_all_candidates`、`required_evidence_not_retained_within_context_budget` 都归入 `retrieval_eval`。issue 的 `scope` 只填本轮真实出现的 `document_ids`／`page_numbers`／`block_ids`／`unit_ids`／`evidence_ids`／`group_ids`／`task_ids`，不凭空补定位。
+
+对话中输入 `--feedback` 进入反馈模式，为上一轮结果填写问题单；它是旁路采集，不影响任何一轮回答。`--collect-issues` 则每轮自动把缺口与冲突写成问题单草稿。
+
+```bat
+.venv\Scripts\python.exe scripts\review_issues.py --issues "var\feedback\issues.jsonl" --updates "var\feedback\updates.jsonl"
+.venv\Scripts\python.exe scripts\review_issues.py --issues "var\feedback\issues.jsonl" --updates "var\feedback\updates.jsonl" --decide issue_xxx --decision accepted --reviewer "复核人" --conclusion "表格结构缺失，需重解析第 3 页" --action reprocess_pages --action-scope "{\"page_numbers\":[3]}"
+```
+
+`apply_updates.py` 按已接受且尚未成功执行过的决策执行局部重跑。只有真正"局部"的两类动作会自动执行，且处理器必须由调用方注入：
+
+| 动作 | 处理方式 |
+|---|---|
+| `reprocess_pages` | 可执行；`reprocess.py` 只替换 DocumentIR 中的指定页，其余页与文档级字段不变，新页必须通过 DocumentIR 校验，引用已消失对象的关系显式丢弃并记录 |
+| `rebuild_facts` | 可执行；`reextract.py` 只重抽受影响单元 |
+| `rebuild_units`／`rebuild_index` | 只产出明确命令并标记 `planned`，不假装执行 |
+| `adjust_rule` | 人工动作，标记 `skipped` |
+
+执行记录写入 `review_issues.jsonl`，状态为 `succeeded`／`failed`／`planned`／`skipped`；`planned`／`skipped`／`failed` 允许重试，`succeeded` 不重复执行。`--dry-run` 只输出计划，不执行也不写记录。
+
+```bat
+.venv\Scripts\python.exe scripts\apply_updates.py --issues "var\feedback\issues.jsonl" --updates "var\feedback\updates.jsonl" --executions "var\feedback\review_issues.jsonl" --executor "执行人" --dry-run
+```
+
+`regression_gate.py` 在采用改动前证明"没有把原来对的东西弄坏"，三道检查：既有测试全绿、目标 issue 确实消除、关键指标劣化不超过阈值。任何"未验证"在策略要求时都按阻断处理——门禁默认失败关闭，不给"没跑所以算过"的路径。
+
+```bat
+.venv\Scripts\python.exe scripts\regression_gate.py --test-command ".venv\Scripts\python.exe -m pytest -q" --issue-checks "var\feedback\issue-checks.json" --baseline-metrics "var\metrics-baseline.json" --candidate-metrics "var\metrics-candidate.json" --candidate-label "r000001" --baseline-label "r000000" --report "var\gate-r000001.json"
+```
+
+策略默认值 `require_tests=true`、`require_issues_resolved=true`、`require_metrics=false`、`max_metric_regression=0.02`。**指标检查默认是关闭的**：不提供 `--baseline-metrics`／`--candidate-metrics` 时，指标一项记为 `not_verified` 且不阻断。要把指标纳入门禁，必须通过 `--policy` 显式打开 `require_metrics`。
+
 ## 统一知识构建与证据定位
 
 解析器只负责生成 DocumentIR；已有 `document.json` 的正式离线构建统一使用 `scripts/build_chunks.py` 或 `scripts/build_chunks_batch.py`。不再存在另一套 `knowledge-units` 正式生产器。`chapter-groups.v1` 保证正文块完整、有序、恰好覆盖一次，`structural-chunk.v1` 保存两层父子块及以下来源信息：
@@ -917,7 +1118,8 @@ parent 的 `parent_key` 来自 `producer + title_path + 同路径出现序号`�
 - `content_kinds` 和 `asset_refs` 保留模态与资产；真实文件按 SHA-256 固化并贯穿 chunks、导出、合并、索引和版本快照。无文字图片仍进入资产视图，但不生成空字符串向量。
 - 有显式图题的图片生成独立文本代理，进入本地 BM25／dense 检索；代理不冒充图片原文，命中保留真实图片引用和题注来源。
 - `quality_status` 只聚合显式块级和页级质量，缺失时为 `unknown`；VisualGate 风险路由不被冒充为识别质量结论。
-- 结构关系只消费显式 `caption_of/target_id/caption_ids` 和已 accepted 的 DocumentIR 关系。原始块 ID 映射到叶子知识单元，避免 parent／child 聚合视图造成歧义；不根据相邻位置猜题注或跨页续段。跨页表格只新增保守 `proposed` 候选，未经 accepted 绝不合并。
+- 结构关系只消费显式 `caption_of/target_id/caption_ids` 和已 accepted 的 DocumentIR 关系。原始块 ID 映射到叶子知识单元，避免 parent／child 聚合视图造成歧义；不根据相邻位置猜题注或跨页续段。跨页表格与跨页段落都只新增保守 `proposed` 候选，按 `cross_page_auto_accept` 策略决定是否接受，未经 accepted 绝不合并。
+- 表格块携带 `table-structure.v1`（行列、跨度、表头与解析告警），原生 DOCX／XLSX／PPTX 表格直接读库给出的精确结构；行级检索记录由该结构在建索引时派生，不冒充原文。
 
 字段、契约和失败边界见 [知识单元构建与证据定位技术方案](docs/知识单元构建与证据定位技术方案.md)。
 
@@ -954,13 +1156,39 @@ extraction-output/
   relations.jsonl      # 语义关系＋确定性结构关系
   evidence.jsonl       # 单元正文区间、逐字 quote 与来源块指针
   rejected.json        # 未发布候选及机器可读拒绝原因
+  snapshot.json        # 文档派生快照：逐单元事实、关系、证据、上下文申请与去重记录
+  context-requests.json # 按需上下文申请：方向、理由、放行单元与跳过原因
   diagnostics.json     # 缺失父指针、歧义编号等结构诊断
   manifest.json        # 单元正文哈希、提取器非敏感描述与计数
 ```
 
+### 按需上下文与 queue 模式
+
+切分本来就会把信息切断，跨页续接只是把"切在哪"换了个位置。因此不再靠合并解决切断，而是让提取器在发现单元被切断时向程序申请相邻上下文。提取器在候选里输出可选字段 `need_context: {"direction": "next"|"prev"|"both", "reason": "..."}`，程序决定放行哪些相邻单元，再调用 `extract_with_context` 重新提取。
+
+- 默认关闭（`max_requests=0`），保持既有单单元行为；命令行优先于配置文件；
+- 每次申请都记录方向、理由、放行单元和跳过原因；超出预算记 `context_request_budget_exhausted`，无可用单元记 `no_eligible_context_unit`；
+- 放行门禁拒绝跨文档、父子/祖先后代单元（共享正文只会让 quote 绑定歧义）、空正文和质量不在 `accepted_quality_statuses` 内的单元；
+- 带上下文时 Evidence 可以在扩展范围内绑定，`evidence_quotes` 必须逐字出现在 `body_text` 或某个放行单元正文中，且只能出现在其中一个单元里。
+
+`--extraction-mode queue` 按阅读顺序推进叶子单元：作为别人 parent 的单元不再单独抽取，避免同文重复；已提取的单元只标记不删除，仍可作为上下文被读取，向后申请只能读已提取单元，向前申请可以读尚未提取的单元。`--max-total-requests` 与 `--max-total-context-chars` 是 queue 模式的全局预算，超出分别记 `queue_request_budget_exhausted` 和 `queue_context_budget_exhausted`。
+
+同一候选加同一证据身份（quote + 源块区间）只保留一次。parent 正文是 children 的拼接，同时抽取两者会把同一句话绑到两个单元；证据 ID 含 `unit_id`，按 ID 去重无效，因此按内容去重并把重复项记入快照的 `duplicates`。
+
+```bat
+.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-ctx" --extractor deepseek --max-context-requests 2 --max-context-units 2
+.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-queue" --extractor deepseek --extraction-mode queue --max-context-requests 2 --max-total-requests 20 --max-total-context-chars 8000
+```
+
+也可以在 `config/knowledge_extraction.json` 的 `context` 段统一配置 `mode`、`max_requests`、`max_context_units`、`max_total_requests` 和 `max_total_context_chars`。
+
+### 单元级事实重抽
+
+`reextract.py` 只重抽受影响的单元，其余沿用上一次 `snapshot.json`。受影响集合 = 请求的单元 ∪ 正文哈希已变的单元 ∪ 旧记录引用了受影响单元的单元；最后一项保证跨单元事实不会留下指向已重抽单元的陈旧来源。未知 `unit_id` 直接失败，不修改 `previous` 与 `units`。该入口由结果回流的 `rebuild_facts` 动作调用。
+
 ## 事实单元／知识单元互斥检索对照
 
-在线证据服务支持 `--evidence-source knowledge_units|facts`，默认 `knowledge_units`，旧命令行为不变。两种模式互斥，不在同一索引或同一次查询中混合；规划、权限前置、质量门禁、dense、BM25、RRF、重排、补检、预算和回答引用逻辑保持共用。
+在线证据服务支持 `--evidence-source knowledge_units|facts|routed`，默认 `knowledge_units`，旧命令行为不变。`knowledge_units` 与 `facts` 两种单一来源模式互斥，不在同一索引中混合；规划、权限前置、质量门禁、dense、BM25、RRF、重排、补检、预算和回答引用逻辑保持共用。`routed` 在两个独立索引之上做组级来源路由，路由规则见"任务类型来源路由"一节。
 
 - `knowledge_units`：消费既有 `retrieval-unit.v1`，回答器接收知识单元原文或显式图题。
 - `facts`：消费独立 `retrieval-fact.v1` 索引，回答器只接收确定性展开的派生事实文本，不把源原文 quote 一并塞进回答视图。证据明确标记 `record_type=fact`、`evidence_origin=derived_fact_text`，同时保留 `source_unit_id` 和 `source_evidence_ids` 供审计。
@@ -1019,7 +1247,7 @@ fact-retrieval-output/
 .venv\Scripts\python.exe scripts\chat_document.py --index "var\full-exp01\fact-index-qwen" --schema retrieval_facts_exp01 --evidence-source facts --base-url "http://127.0.0.1:8000/v1" --model "your-model" --principal "group:engineering" --session-dir "var\chat-sessions-facts" --trace
 ```
 
-完整对话仍允许规划和复核模型动态重规划，因此不是严格的单变量检索实验；应先做同一计划对照，再比较端到端回答。当前没有自动混合、事实命中后回填原文或跨来源融合策略，需在实验后另行决定。`source_verified` 只表示派生事实通过原文绑定校验，不表示事实抽取精度或答案正确率已经验收。
+完整对话仍允许规划和复核模型动态重规划，因此不是严格的单变量检索实验；应先做同一计划对照，再比较端到端回答。单一来源模式仍然互斥；`routed` 只做组级来源选择与一次"没找到"回退，不做事实命中后回填源知识单元原文，也不做跨来源分数融合——命中事实单元后如何回填源单元，仍需在实验后另行决定。`source_verified` 只表示派生事实通过原文绑定校验，不表示事实抽取精度或答案正确率已经验收。
 
 ## 并行参数
 
@@ -1076,16 +1304,19 @@ ZIP/TAR 使用 `archive_security.py` 中的单一公开入口 `iter_archive_docu
 ## 验证状态与当前边界
 
 - 原生文本路由回归使用 SQL 实验的真实坐标覆盖：版面框顶部比 PDF 行框少 3.84 像素时，4 像素容差能保留首行 `MySQL2`，零容差复现漏行，大面积欠覆盖仍拒绝；同时验证配置传递与非法容差拒绝。DocumentIR 正文比较回归覆盖：`MYSQL → MYSQL2` 的稳定块对齐与字符插入区间、原件容器哈希变化但 IR 正文相同时的范围提示、同 ID 块重排、真实增删块、不同逻辑文档拒绝、文本／JSON 报告与输入只读。原始 DOCX 独立比较回归覆盖：主文档修改、页眉修改、嵌套文本框不重复提取、纯格式与元数据变化、相同原件、CLI 文本／JSON 输出、输入只读和报告不覆盖。路径身份回归覆盖：同一路径 `MYSQL → MYSQL2` 后 document/page/block ID 不变而原件 `content_hash` 改变；Qwen 续跑拒绝内容、模型配置变化和不完整检查点，且实验目录不参与输入指纹；批量切块拒绝陈旧 IR；合并与发布拒绝未标记路径身份的旧导出，发布也拒绝接入既存旧版本链；原件 SHA 仍控制 unchanged／新 revision，未变 child 继续复用 `vector_ref`。
-- 当前全量回归为 388 项测试及 40 个子测试通过；新增 facts／knowledge_units 互斥来源参数、事实检索记录确定性展开、源知识单元正文哈希与 quote 区间复核、权限和质量继承、独立索引类型、派生事实回答视图、错误来源拒绝及输入只读导出回归；新增默认关闭且默认仅清理 parent 的逐页 GPU 缓存清理、both／parent／worker 可选作用域、父／子进程开关继承、每页物理显存 before／after、OOM 失败 after 与 error_type、采样失败不改变页面结果、清理异常不掩盖原异常、Paddle ResourceExhausted 识别及四阶段入口参数转发回归；目录批次在原生模型关闭前先写出 `runtime_shutdown=pending` 清单，正常关闭后更新为 `completed`，Python 关闭异常记为 `failed`，并保留单文档结果与全部页级 trace，真实显存恢复及原生关闭安全仍须同输入 A/B 验证；新增自适应对话的规划／复核／回答严格 JSON 契约、generic 任务、运行时计划门禁、最多两次重规划、重复与无进展停止、实际检索及模型预算、ready 空证据拒绝、正文与数组一致引用、会话保存恢复、权限范围隔离、滚动摘要失败保留原文，以及 `/new`、单轮失败继续和 trace 的 CLI 回归；既有在线 QueryPlan、证据组形状与多跳依赖、检索前权限／质量／文档范围、数据库与本地目录混版拒绝、来源门禁、有限补检、Context 预算缺口、显式图题证据、索引指纹与资产复核、Agent 身份绑定及直接 CLI 回归继续通过；新增批量知识抽取直接消费 chunks 根目录、跨平台无 shell 循环、提取器复用及 skipped 审计回归；同时覆盖四种交互模式的路由、单路 Top-K 参数隔离、BM25 无数据库／无嵌入模型运行、dense 无本地索引运行、模式必需参数拒绝和旧命令自动兼容回归；同时覆盖 Cross-Encoder 默认离线、显式下载、query／document 成对批处理、标量分数校验、非有限分数拒绝、重排后保留 RRF 原排名，以及交互流程先取 RRF Top-30 再输出重排 Top-10 的回归；同时覆盖 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双策略共享 groups／CDC、模态与质量完整性、显式题注叶子解析、纯资产导出／合并／版本快照、native_fixed 无预测编排、双策略统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
+- 当前测试套件为 65 个文件、540 个测试函数（另有 11 处 parametrize 子测试），实际通过数需以本机 `pytest -q` 为准；新增 facts／knowledge_units 互斥来源参数、事实检索记录确定性展开、源知识单元正文哈希与 quote 区间复核、权限和质量继承、独立索引类型、派生事实回答视图、错误来源拒绝及输入只读导出回归；新增默认关闭且默认仅清理 parent 的逐页 GPU 缓存清理、both／parent／worker 可选作用域、父／子进程开关继承、每页物理显存 before／after、OOM 失败 after 与 error_type、采样失败不改变页面结果、清理异常不掩盖原异常、Paddle ResourceExhausted 识别及四阶段入口参数转发回归；目录批次在原生模型关闭前先写出 `runtime_shutdown=pending` 清单，正常关闭后更新为 `completed`，Python 关闭异常记为 `failed`，并保留单文档结果与全部页级 trace，真实显存恢复及原生关闭安全仍须同输入 A/B 验证；新增自适应对话的规划／复核／回答严格 JSON 契约、generic 任务、运行时计划门禁、最多两次重规划、重复与无进展停止、实际检索及模型预算、ready 空证据拒绝、正文与数组一致引用、会话保存恢复、权限范围隔离、滚动摘要失败保留原文，以及 `/new`、单轮失败继续和 trace 的 CLI 回归；既有在线 QueryPlan、证据组形状与多跳依赖、检索前权限／质量／文档范围、数据库与本地目录混版拒绝、来源门禁、有限补检、Context 预算缺口、显式图题证据、索引指纹与资产复核、Agent 身份绑定及直接 CLI 回归继续通过；新增批量知识抽取直接消费 chunks 根目录、跨平台无 shell 循环、提取器复用及 skipped 审计回归；同时覆盖四种交互模式的路由、单路 Top-K 参数隔离、BM25 无数据库／无嵌入模型运行、dense 无本地索引运行、模式必需参数拒绝和旧命令自动兼容回归；同时覆盖 Cross-Encoder 默认离线、显式下载、query／document 成对批处理、标量分数校验、非有限分数拒绝、重排后保留 RRF 原排名，以及交互流程先取 RRF Top-30 再输出重排 Top-10 的回归；同时覆盖 dense＋BM25 加权 RRF 数值、双路／单路命中、参数校验、重复 ID、跨版本拒绝、pgvector 与本地索引清单一致性、混合会话模型复用和交互输出回归；覆盖 pgvector 交互式 Top-10 查询、单次模型加载、退出控制与 DSN 不输出、嵌入模型默认离线、本地下载路径与显式下载开关，以及空白 child 过滤审计、全空 parent 同步排除、全空文档批量 skipped 与原始 chunks 不变回归；覆盖批量检索单元导出仅消费完整性通过的非空文档并自动合并、排除块预测作用域与真实未知 ID 拒绝、空 IR／纯排除块无预测合法空结果及非空正文缺预测失败关闭、长输入逐块临时张量释放与 CUDA 缓存清理、层级提示 512 字符预览且不修改原文、逐文档 CUDA 缓存释放且保留模型、原生超长文本无损分段、现有 IR 与预测迁移备份、模型上下文超限生成前失败、原生 JSON／文本 IR 与 OCR 页联合加载且不重复的 Qwen 输入回归、Python 批量切块失败继续／续跑、空标题／空正文来源覆盖与全空 group 回归；覆盖中文 Windows GBK／GB18030 外部日志、OCR UTF-8 JSON 协议与中文响应、同一 Qwen 两阶段标题识别与层级恢复、本地单块分类七候选与 streaming 父节点 token 前缀约束、批量预测的文档隔离、按文档检查点与续跑跳过、四种层级模式、无模型纯原生 baseline、HF 本地量化模型加载与层级复用、本地生成设备与逐次耗时日志、CUDA 请求失败关闭、活动路径与上下文开关、流式当前标题编号隔离、自父节点拒绝、原生／编号锚点优先、模型标签别名与正文冗余层级审计、单块非法 JSON 白名单字段受限恢复及歧义拒绝、重复预测一致折叠与冲突拒绝、虚构额外 ID 丢弃及真实缺块拒绝、无占位输出的分类／层级纠正重试、原始错误响应诊断、不完整批次自动拆分及单块持续非法失败、`none` 下游一致平铺、零样本标题输入输出校验、DOCX 原生段落映射与样式回写、知识单元、章节树、CDC 与自然边界、两层父子块、双策略共享 groups／CDC、模态与质量完整性、显式题注叶子解析、纯资产导出／合并／版本快照、native_fixed 无预测编排、双策略统一适配器、压缩包安全、核心管线与并行边界，以及 BM25 分词／评分／序列化、稠密 Top-K 排序、两路索引查询和版本发布／向量复用。
 - 自包含版本发布回归覆盖：切块与导出携带固定原件和真实资产、上游原件或资产后续变化不影响已构建输入、缺失或篡改原件／资产失败关闭、发布前后 input 全文件哈希不变、store 不能嵌套在 input 内，以及只传新 input＋store 时自动读取旧版本并复用向量。资产链另覆盖内容寻址去重、合并与索引真实文件复制、显式图题 BM25／dense／交互 BM25 命中、无图题空图片不编码、路径穿越拒绝和同路径换图触发批量 stale。
 - 构建期向量化回归覆盖：离线假模型导出、重复正文去重编码、NPY 形状与 dtype、`vector_ref` 绑定、批量合并去重与冲突拒绝；发布回归覆盖纯文本导出拒绝、缺向量、错误引用、非法形状／dtype／非有限数值失败关闭，以及换模型时不复用旧向量。发布 CLI 只接收 input＋store，测试未加载真实嵌入模型，也不代表真实模型精度。
 - 四阶段编排与版本比较回归覆盖：阶段顺序、参数传递、失败即停、新输出目录、可选逐文档发布、独立 OCR 解释器仅作用于 parse、最近两版增删移动、重复正文位置优先匹配、CLI JSON／文本输出及版本库只读。headings 结构化比较另覆盖路径剥离、行顺序、分类与层级分类、块增删、零共同块与 document_id 换血的不可判定报告、无层级时的 heading_level 归类、重复／缺失 block_id 失败关闭、输入只读和报告不覆盖；章节树比较覆盖纯 document_id 换血归零、MYSQL 单字符小改仅保留 title／title_path 差异、真实新增标题节点不被归一化抹掉、JSON Pointer 报告与 CLI 只读／不覆盖。小样本只验证构建编排和差异数据流，真实 OCR、Qwen 与嵌入模型仍需用本机模型和小数据集运行。
-- 跨页关系回归覆盖：相邻页表格＋重复表头／明确续表生成 `proposed`、页眉过滤、输入 IR 不变、候选不被 M1 合并、accepted 关系仍按原逻辑合并、已有 accepted 不重复提案，以及不同表头、列数冲突、中间标题和普通未完段落不生成候选。
+- 跨页关系回归覆盖：相邻页表格＋重复表头／明确续表生成 `proposed`、页眉过滤、输入 IR 不变、候选不被 M1 合并、accepted 关系仍按原逻辑合并、已有 accepted 不重复提案，以及不同表头、列数冲突、中间标题和普通未完段落不生成候选。跨页段落另覆盖强／中信号识别、句末标点与右侧新编号的阻断、high／medium／none 三档划分、`cross_page_auto_accept` 三种段落策略与表格默认接受、接受后仍走完整合并门禁、未接受候选以 `relation_not_explicitly_accepted` 拒绝，以及 `inspect_cross_page_paragraphs.py` 的只读输出。
+- 本轮新增回归覆盖：表格结构规范化的 HTML／OTSL／管道表解析、合并告警、行列上限与校验失败关闭；DOCX `gridSpan`／`vMerge` 与显式 `tblHeader`、XLSX 合并范围与 `first_row_heuristic`、PPTX 跨度与 `first_row`；行级记录的表头拼装、`table_row_scope` 过滤、`source_row_numbers` 映射失败整块跳过、重复 `unit_id` 拒绝；索引启动时的行记录缺失／行数不符／schema 混入三类失败；按需上下文的申请预算、放行门禁、Evidence 扩展绑定、queue 推进与全局预算；同一候选加同一证据身份的去重；单元级重抽的受影响集合推导；任务类型路由表、硬约束、显式组级来源、四种路由模式与回退条件；章节范围前缀匹配与范围兜底；父块扩展的原子单元排除与逐级回退；证据冲突的事实字段与显式键值行两条路径、值保留策略与回答策略切换；查询清洗的规范化、注入模式拒绝、线索提取与已知绕过样例的 xfail 固化；问题单内容 ID、缺口类别映射、状态推导、审核决策、执行记录与回归门禁三道检查；六类版本对象的指纹稳定性与集合比较。
 - CDC 冒烟样例将 80 个短句切成 14 个 child；只在开头编号增加一个字符后，第一个 child 改变，后续 13 个 child 正文完全不变。两版导出分别完成上游编码后，对应版本发布只复制 1 个新 child 的现成向量，其余 13 个 `vector_ref` 完全复用。该样例验证局部稳定性与数据流，不代表所有文档都只会改变一个块。
 - 已用显式小型向量完成索引构建、BM25 独立查询及版本发布 CLI 冒烟，并用真实 Milvus Lite 文件库完成 FLAT+COSINE 建库、加载和 Top-K 查询；这些结果只验证算法和存储数据流。真实 `sentence-transformers` 模型尚未在本次环境中完成加载、检索精度或批量性能验证。
 - 已在 Windows、RTX 4070 Laptop 8GB 上完成单页真实模型冒烟：布局模型、VLM 和轻量 OCR 均成功加载，一页产生 8 条区域路由且全部由轻量 OCR 识别，阅读顺序状态为 `confirmed`。该次 VLM 只加载未参与识别；单页成功不等于多栏精度、整本速度或显存峰值已经验收。
-- 表格若返回未转换的 OTSL，会原样保存在 IR，并在 Markdown 的 `<pre>` 中展示，不伪装成 HTML 表格。
-- 统一知识构建只生产保守的跨页表格 `proposed` 候选，不生产跨页段落候选，不做 LLM 改写或数据库写入；M1 只消费显式 accepted 跨页关系。候选生产不等于恢复精度已验收，跨页段落恢复、表格真实结构识别精度、公式／图片模型精度、页面质量模型、多模态图片向量、CDC 检索调参和 pgvector／Milvus 图题代理支持仍需另行实现或验证。
+- 表格识别文本若既不是 HTML、也不是 OTSL 或管道表，会原样保存在 IR 并标 `table_structure_error=unparsed_table_text`，在 Markdown 的 `<pre>` 中展示，不伪装成结构化表格；能解析时挂 `metadata["table_structure"]`，单元格坐标是表格内逻辑行列，不是页面坐标。
+- 统一知识构建保守生产跨页表格与跨页段落 `proposed` 候选，不做 LLM 改写或数据库写入；是否接受由 `cross_page_auto_accept` 策略决定（表格默认接受、段落默认不合并），真正合并仍由 `preprocess_document` 的门禁执行。候选生产不等于恢复精度已验收，跨页段落与跨页表格的真实召回／误报、表格真实结构识别精度、公式／图片模型精度、页面质量模型、多模态图片向量、CDC 检索调参和 pgvector／Milvus 的图题代理与行记录支持仍需另行实现或验证。
+- 结果回流目前只自动执行页级重解析与单元级事实重抽两类局部动作，且处理器必须由调用方注入；切块与索引重建只产出命令并标 `planned`。回归门禁的指标检查默认关闭（`require_metrics=false`），在提供真实指标对比前不会拦截任何改动。
+- 查询清洗不是安全边界，只做确定性规范化与显式模式匹配；间接注入、同音拆字、多轮分段等绕过不会命中，真正的约束在身份绑定、计划门禁、排序前权限与质量收敛和回答引用校验。
 - 当前交付是 CLI 与 Python 库入口，不包含线上 FastAPI 服务。
 
 运行全部测试：
