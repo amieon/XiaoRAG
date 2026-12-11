@@ -101,39 +101,50 @@ src/doc_parser/
   text_diff.py            # DocumentIR 稳定块文本对齐、字符编辑与抽取正文 unified diff
   docx_text_diff.py       # 固定 DOCX 原件的 OOXML 故事区可见文本独立比较
 scripts/
-  run_parser.py                # 解析生产 CLI，不直接生成知识单元
-  run_document_build.py        # 串行运行前四阶段，可选发布全部单文档版本
-  diff_recent_versions.py      # 输出最近两个 revision 的文本或 JSON 差异
-  diff_heading_predictions.py  # 按 block_id 比较两次标题／层级预测，忽略路径噪声
-  diff_chapter_trees.py        # 归一化 document_id 后比较两版章节树的真实字段差异
-  diff_document_texts.py       # 两版 DocumentIR 抽取正文、稳定块文本和字符级编辑比较
-  diff_docx_texts.py           # 绕开 DocumentIR，直接比较两份固定 DOCX 的 OOXML 可见文本
-  light_ocr_worker.py          # 常驻轻量 OCR 子进程
-  benchmark_parser.py          # 预热、重复计时、源码快照与实验清单
-  train_heading_classifier.py  # 按文档划分数据并微调标题二分类器
-  classify_headings.py         # 离线预测 heading/body，不改写原始 IR
-  build_docx_heading_dataset.py # 无 OCR 的 DOCX 标题补充、章节树和新样式 DOCX 数据集
-  build_chapter_tree.py        # DocumentIR 独立构建章节树和结构 groups
-  build_chunks.py              # 双策略统一生成 groups、CDC 与 structural-chunk.v1
-  extract_knowledge.py         # 通用 Fact／Relation／Evidence 与结构关系独立提取入口
-  export_retrieval_units.py    # 导出全部检索记录（单元、图题代理、表格行）并预计算向量与 BM25
-  merge_retrieval_units.py     # 多文档检索语料合并为一份建库语料
-  build_retrieval_index.py     # 把导出语料装配成稠密矩阵＋BM25＋清单，不编码不加载模型
-  query_retrieval_index.py     # 独立执行 dense 或 BM25 Top-K 查询
-  store_dense_pgvector.py      # 复用 embeddings.npy 导入 pgvector，不重新编码
-  query_dense_pgvector.py      # 独立查询 pgvector dense Top-K
-  query_pgvector_top10.py      # 交互式输入字符串，复用本地模型查询 pgvector Top-10
-  query_pgvector_hybrid.py     # 一个交互入口：dense／BM25／RRF／RRF＋重排
-  query_task_context.py        # 证据组覆盖、来源路由、有限补检与 TaskContext 直接 Python 入口
-  chat_document.py             # 规划／复核／回答 LLM、多轮 loop、会话恢复、反馈模式与 trace
-  store_dense_vector.py        # --backend pgvector|milvus 统一向量入库
-  query_dense_vector.py        # --backend pgvector|milvus 统一 dense 查询
-  publish_document_version.py  # 发布单文档线性版本并复用不变 child 的向量
-  write_versions.py            # 从现有产物收集六类版本对象，可选与另一版本集合比较
-  inspect_cross_page_paragraphs.py # 列出跨页段落边界判定、信号与分档，不改写输入
-  review_issues.py             # 列出待审核问题单，写入审核决策 updates.jsonl
-  apply_updates.py             # 按已接受决策执行局部重跑并写执行记录
-  regression_gate.py           # 回归门禁 CLI：测试、issue 消除与指标劣化三道检查
+  offline/                       # 离线构建通路：解析→标题→切块→导出→建库→入库→抽取
+    run_parser.py                  # 解析生产 CLI，不直接生成知识单元
+    light_ocr_worker.py            # 常驻轻量 OCR 子进程
+    classify_headings.py           # 离线预测 heading/body，不改写原始 IR
+    build_chapter_tree.py          # DocumentIR 独立构建章节树和结构 groups
+    build_chunks.py                # 双策略统一生成 groups、CDC 与 structural-chunk.v1
+    build_chunks_batch.py          # 批量生成章节树与 CDC 父子块，单文档失败不阻断其他文档
+    export_retrieval_units.py      # 导出全部检索记录（单元、图题代理、表格行）并预计算向量与 BM25
+    merge_retrieval_units.py       # 多文档检索语料合并为一份建库语料
+    export_fact_retrieval_units.py # 把抽取结果适配为 facts 对照实验的检索记录，不重跑提取模型
+    build_retrieval_index.py       # 把导出语料装配成稠密矩阵＋BM25＋清单，不编码不加载模型
+    store_dense_vector.py          # --backend pgvector|milvus 统一向量入库
+    store_dense_pgvector.py        # 复用 embeddings.npy 导入 pgvector，不重新编码
+    extract_knowledge.py           # 通用 Fact／Relation／Evidence 与结构关系独立提取入口
+  online/                        # 在线问答与任务上下文
+    query_task_context.py          # 证据组覆盖、来源路由、有限补检与 TaskContext 直接 Python 入口
+    chat_document.py               # 规划／复核／回答 LLM、多轮 loop、会话恢复、反馈模式与 trace
+  headings/                      # 标题模型训练与数据集
+    train_heading_classifier.py    # 按文档划分数据并微调标题二分类器
+    build_docx_heading_dataset.py  # 无 OCR 的 DOCX 标题补充、章节树和新样式 DOCX 数据集
+  versions/                      # 版本发布与版本对象
+    publish_document_version.py    # 发布单文档线性版本并复用不变 child 的向量
+    write_versions.py              # 从现有产物收集六类版本对象，可选与另一版本集合比较
+  feedback/                      # 结果回流与回归门禁
+    review_issues.py               # 列出待审核问题单，写入审核决策 updates.jsonl
+    apply_updates.py               # 按已接受决策执行局部重跑并写执行记录
+    regression_gate.py             # 回归门禁 CLI：测试、issue 消除与指标劣化三道检查
+  orchestration/                 # 多阶段编排
+    run_document_build.py          # 串行运行前四阶段，可选发布全部单文档版本
+  debug/                         # 调试、抽检与基准，不属于正式通路
+    diff_recent_versions.py        # 输出最近两个 revision 的文本或 JSON 差异
+    diff_heading_predictions.py    # 按 block_id 比较两次标题／层级预测，忽略路径噪声
+    diff_chapter_trees.py          # 归一化 document_id 后比较两版章节树的真实字段差异
+    diff_document_texts.py         # 两版 DocumentIR 抽取正文、稳定块文本和字符级编辑比较
+    diff_docx_texts.py             # 绕开 DocumentIR，直接比较两份固定 DOCX 的 OOXML 可见文本
+    inspect_cross_page_paragraphs.py # 列出跨页段落边界判定、信号与分档，不改写输入
+    reflow_native_ir.py            # 备用独立入口：原生文本无损分段与旧 IR 迁移
+    benchmark_parser.py            # 预热、重复计时、源码快照与实验清单
+    query_retrieval_index.py       # 独立执行 dense 或 BM25 Top-K 查询
+    query_dense_vector.py          # --backend pgvector|milvus 统一 dense 查询
+    query_dense_pgvector.py        # 独立查询 pgvector dense Top-K
+    query_pgvector_top10.py        # 交互式输入字符串，复用本地模型查询 pgvector Top-10
+    query_pgvector_hybrid.py       # 一个交互入口：dense／BM25／RRF／RRF＋重排
+  eval/                          # 评测脚本（预留）
 config/
   parser.json             # 路由、识别和并行参数
   knowledge_extraction.json # 通用提取器选择、按需上下文与 queue 预算，默认规则模式
@@ -183,10 +194,10 @@ py -m venv .venv-ocr
 .venv-ocr\Scripts\python.exe -m pip install -r requirements-paddleocr.txt
 ```
 
-Linux 使用 `.venv/bin/python` 和 `.venv-ocr/bin/python`；后续 `scripts/*.py` 及参数不变。无模型预处理使用普通环境即可：
+Linux 使用 `.venv/bin/python` 和 `.venv-ocr/bin/python`；后续 `scripts/<类别>/*.py` 及参数不变。无模型预处理使用普通环境即可：
 
 ```bat
-.venv\Scripts\python.exe scripts\run_parser.py --input "待处理目录" --output "var\prepared" --prepare-only --cpu-workers 4
+.venv\Scripts\python.exe scripts\offline\run_parser.py --input "待处理目录" --output "var\prepared" --prepare-only --cpu-workers 4
 ```
 
 `--prepare-only` 不加载任何模型。它仍会生成页图、原生对象、页包和 DocumentIR。纯文本、JSON、DOCX、PPTX、XLSX 等可保留原生正文；只有视觉页骨架时还没有可构建的正文块。
@@ -205,7 +216,7 @@ Office 转 PDF 后，PDFium 负责页图，MuPDF 只负责文字框；后者在�
 .venv-ocr\Scripts\python.exe -m pip install paddlepaddle-gpu==3.3.0 -i https://www.paddlepaddle.org.cn/packages/stable/cu129/
 .venv-ocr\Scripts\python.exe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 .venv-ocr\Scripts\python.exe -m pip install -r requirements-paddleocr.txt
-.venv-ocr\Scripts\python.exe scripts\run_parser.py --input "待处理目录" --output "var\parsed" --config config\parser.json
+.venv-ocr\Scripts\python.exe scripts\offline\run_parser.py --input "待处理目录" --output "var\parsed" --config config\parser.json
 ```
 
 布局模型与 VLM 默认使用 `paddle_dynamic`，轻量 OCR 使用 `paddle_static`。Torch 仅供图像预处理，不要为了 Transformers 推理改装 CUDA 版 Torch；混合加载 Paddle 与 CUDA Torch 曾在 Windows 上引发 cuDNN DLL 冲突。原生 Paddle/SentencePiece 加载器对中文绝对路径存在兼容性问题，默认模型路径使用项目根目录下的 ASCII 相对路径，因此完整识别命令应从项目根目录执行。**项目根目录本身也应只含 ASCII 字符**：即使配置写 `models\\...`，底层仍可能通过中文当前目录生成绝对路径。项目已在中文目录时，可用 `mklink /J C:\\doc-platform "原项目路径"` 建立目录联接，再从 `C:\\doc-platform` 启动，无需复制模型或修改原文件。
@@ -290,7 +301,7 @@ DOCX 自动编号列表另从 OOXML `numPr/numbering.xml` 提取，保存到 `li
 从解析结果训练，输出必须是新目录：
 
 ```bat
-.venv\Scripts\python.exe scripts\train_heading_classifier.py --input var\parsed --labels datasets\heading-labels.jsonl --output var\heading-model-exp01 --base-model hfl/chinese-roberta-wwm-ext --epochs 3 --batch-size 8
+.venv\Scripts\python.exe scripts\headings\train_heading_classifier.py --input var\parsed --labels datasets\heading-labels.jsonl --output var\heading-model-exp01 --base-model hfl/chinese-roberta-wwm-ext --epochs 3 --batch-size 8
 ```
 
 训练与验证按文档隔离；单文档数据会全部用于训练且没有验证集，不能据此报告泛化精度。训练环境需要 PyTorch、Transformers 和 safetensors，建议与 PaddleOCR 推理环境分开，按本机 CUDA 版本安装 PyTorch。`training_summary.json` 保存超参数、文档划分、类别权重及每轮标题类 F1／混淆矩阵。
@@ -298,13 +309,13 @@ DOCX 自动编号列表另从 OOXML `numPr/numbering.xml` 提取，保存到 `li
 离线预测生成独立 JSONL，不覆盖 IR。无需训练的原生模式：
 
 ```bat
-.venv\Scripts\python.exe scripts\classify_headings.py --input var\parsed --mode native --output var\heading-native.jsonl
+.venv\Scripts\python.exe scripts\offline\classify_headings.py --input var\parsed --mode native --output var\heading-native.jsonl
 ```
 
 需要已微调模型的模式：
 
 ```bat
-.venv\Scripts\python.exe scripts\classify_headings.py --input var\parsed --mode transformer --model var\heading-model-exp01 --output var\heading-predictions-exp01.jsonl
+.venv\Scripts\python.exe scripts\offline\classify_headings.py --input var\parsed --mode transformer --model var\heading-model-exp01 --output var\heading-predictions-exp01.jsonl
 ```
 
 无需微调的通用模型模式（PowerShell；地址按实际部署修改）：
@@ -313,7 +324,7 @@ DOCX 自动编号列表另从 OOXML `numPr/numbering.xml` 提取，保存到 `li
 $env:HEADING_MODEL_BASE_URL = 'http://127.0.0.1:8000/v1'
 $env:HEADING_MODEL_NAME = '你的模型名'
 $env:HEADING_MODEL_API_KEY = '你的密钥'
-.venv\Scripts\python.exe scripts\classify_headings.py --input var\parsed --mode zero-shot --output var\heading-zero-shot-exp01.jsonl
+.venv\Scripts\python.exe scripts\offline\classify_headings.py --input var\parsed --mode zero-shot --output var\heading-zero-shot-exp01.jsonl
 ```
 
 API 密钥只能放当前终端或权限受限的本地 `.env`，不得写入命令行参数、脚本、清单或 Git。零样本结果中的 `confidence/scores` 仍为 `null`，不将模型自报数值当作校准概率。
@@ -349,13 +360,13 @@ AutoAWQ 与 PyTorch／Transformers 存在版本耦合，安装器若试图大幅
 随后直接运行，不需要设置 `HEADING_MODEL_BASE_URL` 或 `HEADING_MODEL_NAME`：
 
 ```powershell
-.venv\Scripts\python.exe scripts\build_docx_heading_dataset.py --input "datasets\raw-docx" --output "datasets\hf-awq-global-exp01" --local-model "models\Qwen2.5-3B-Instruct-AWQ" --hierarchy-mode global --batch-size 8
+.venv\Scripts\python.exe scripts\headings\build_docx_heading_dataset.py --input "datasets\raw-docx" --output "datasets\hf-awq-global-exp01" --local-model "models\Qwen2.5-3B-Instruct-AWQ" --hierarchy-mode global --batch-size 8
 ```
 
 独立标题分类也支持同一目录：
 
 ```powershell
-.venv\Scripts\python.exe scripts\classify_headings.py --input var\parsed --mode zero-shot --local-model "models\Qwen2.5-3B-Instruct-AWQ" --output var\heading-hf-local-exp01.jsonl
+.venv\Scripts\python.exe scripts\offline\classify_headings.py --input var\parsed --mode zero-shot --local-model "models\Qwen2.5-3B-Instruct-AWQ" --output var\heading-hf-local-exp01.jsonl
 ```
 
 本地 Transformers 模式不把 `response_format` 伪装成服务端 JSON grammar 约束，而是对单块分类和 `streaming/streaming-context` 层级恢复使用 token 前缀候选约束：分类只允许一个 `body` 结果或六个 `heading`＋1～6 级结果；层级只允许输出当前 `active_path` 中某个完整 `parent_id` JSON。多块输入在程序侧拆成单块，模型不能创造块 ID、额外字段、非法父节点或畸形 JSON。`global` 因输出是完整变长序列，仍走自由生成＋严格校验。约束只保证结构和引用合法，不保证标题／父子关系的语义判断正确，仍需抽查。
@@ -364,10 +375,10 @@ AutoAWQ 与 PyTorch／Transformers 存在版本耦合，安装器若试图大幅
 
 ### OCR 结果：同一 Qwen 完成标题识别与层级恢复
 
-对已有 `page_result.json` 批次增加 `--hierarchy-mode` 后，第一阶段由 Qwen 补充标题／正文判断，第二阶段仍使用同一模型实例，为缺少原生／明确编号锚点的标题选择 `parent_id`，程序统一计算最终层级。视觉页继续读取 `page_result.json`；TXT／JSON 等没有视觉页的 `native_only` 文档直接读取其 DocumentIR 原生文本块，不伪造 OCR 中间产物，也不会与视觉页重复加载。原生块超过 6000 Unicode 字符时使用 `newline_pack_v2`：优先保留完整换行，将连续行装入一个块，只有单行自身超限才硬切；所有块仍以连续字符区间无损覆盖原文，保留原块 ID、派生块 ID、阅读顺序和 `native_char_start/end`，不把数十万 token 的整份 JSON 一次性送入模型。该分段属于 parser 的原生文本生成阶段，与 OCR 页块生成同属 DocumentIR 构建，不要求额外命令。`classify_headings.py` 每次启动还会在读取续跑检查点前自动迁移旧版超长 IR：备份原 IR，并只移除受影响文档的陈旧预测；`scripts/reflow_native_ir.py` 仅是调用同一共享函数的备用独立入口，正常流程无需运行。PP-DocLayoutV3 的 `raw_label` 和前后文仍作为输入证据保留；该步骤不重新 OCR，也不覆盖原始输入文件。
+对已有 `page_result.json` 批次增加 `--hierarchy-mode` 后，第一阶段由 Qwen 补充标题／正文判断，第二阶段仍使用同一模型实例，为缺少原生／明确编号锚点的标题选择 `parent_id`，程序统一计算最终层级。视觉页继续读取 `page_result.json`；TXT／JSON 等没有视觉页的 `native_only` 文档直接读取其 DocumentIR 原生文本块，不伪造 OCR 中间产物，也不会与视觉页重复加载。原生块超过 6000 Unicode 字符时使用 `newline_pack_v2`：优先保留完整换行，将连续行装入一个块，只有单行自身超限才硬切；所有块仍以连续字符区间无损覆盖原文，保留原块 ID、派生块 ID、阅读顺序和 `native_char_start/end`，不把数十万 token 的整份 JSON 一次性送入模型。该分段属于 parser 的原生文本生成阶段，与 OCR 页块生成同属 DocumentIR 构建，不要求额外命令。`classify_headings.py` 每次启动还会在读取续跑检查点前自动迁移旧版超长 IR：备份原 IR，并只移除受影响文档的陈旧预测；`scripts/debug/reflow_native_ir.py` 仅是调用同一共享函数的备用独立入口，正常流程无需运行。PP-DocLayoutV3 的 `raw_label` 和前后文仍作为输入证据保留；该步骤不重新 OCR，也不覆盖原始输入文件。
 
 ```powershell
-.venv\Scripts\python.exe scripts\classify_headings.py --input "var\parsed-exp05" --mode zero-shot --local-model "models\Qwen3-0.6B" --hierarchy-mode streaming --disable-thinking --batch-size 8 --output "var\heading-qwen-streaming-exp01.jsonl"
+.venv\Scripts\python.exe scripts\offline\classify_headings.py --input "var\parsed-exp05" --mode zero-shot --local-model "models\Qwen3-0.6B" --hierarchy-mode streaming --disable-thinking --batch-size 8 --output "var\heading-qwen-streaming-exp01.jsonl"
 ```
 
 `streaming` 使用根到上一标题的活动路径；也可选择 `streaming-context` 或 `global`。层级请求中的当前标题、活动路径、前后文、最近关闭标题及 global 标题序列均只发送最多 512 Unicode 字符的预览，超长时追加省略号，避免误识别的长文本把几千 token 反复带入每次父节点选择。预览不修改原始 `HeadingExample.text`、DocumentIR、块 ID、预测 JSONL 或最终章节树；标题／正文分类仍读取原文。程序按 `document_id` 逐文档分类和建树，批量输入不会共享标题栈。输出 JSONL 中 `hierarchy_parent_id` 是真实父块 ID，`hierarchy_source` 区分编号锚点、程序根节点和模型决策。
@@ -379,7 +390,7 @@ AutoAWQ 与 PyTorch／Transformers 存在版本耦合，安装器若试图大幅
 批量预测文件可直接传给任一单文档切块命令；下游只读取当前 `document_id` 的预测，旧版缺少 `document_id` 的预测仍执行严格未知块校验：
 
 ```powershell
-.venv\Scripts\python.exe scripts\build_chunks.py --input "var\parsed-exp05\documents\100.png\results\document.json" --predictions "var\heading-qwen-streaming-exp01.jsonl" --mode hybrid --output "var\chunks-100-qwen-exp01"
+.venv\Scripts\python.exe scripts\offline\build_chunks.py --input "var\parsed-exp05\documents\100.png\results\document.json" --predictions "var\heading-qwen-streaming-exp01.jsonl" --mode hybrid --output "var\chunks-100-qwen-exp01"
 ```
 
 ## 无 OCR 的 DOCX 标题数据集生成
@@ -390,7 +401,7 @@ AutoAWQ 与 PyTorch／Transformers 存在版本耦合，安装器若试图大幅
 $env:HEADING_MODEL_BASE_URL = 'http://127.0.0.1:8000/v1'
 $env:HEADING_MODEL_NAME = '你的模型名'
 $env:HEADING_MODEL_API_KEY = '你的密钥'
-.venv\Scripts\python.exe scripts\build_docx_heading_dataset.py --input "datasets\raw-docx" --output "datasets\styled-exp01" --batch-size 8 --hierarchy-mode streaming
+.venv\Scripts\python.exe scripts\headings\build_docx_heading_dataset.py --input "datasets\raw-docx" --output "datasets\styled-exp01" --batch-size 8 --hierarchy-mode streaming
 ```
 
 `--hierarchy-mode` 支持四种可对照实验的模式，模型名、服务地址和规模始终由参数或环境变量决定，代码不绑定 7B 或任何固定模型：
@@ -407,7 +418,7 @@ $env:HEADING_MODEL_API_KEY = '你的密钥'
 另提供完全无模型的纯原生 baseline：
 
 ```bat
-.venv\Scripts\python.exe scripts\build_docx_heading_dataset.py --input "datasets\raw-docx" --output "datasets\native-only-exp01" --native-only
+.venv\Scripts\python.exe scripts\headings\build_docx_heading_dataset.py --input "datasets\raw-docx" --output "datasets\native-only-exp01" --native-only
 ```
 
 `--native-only` 不需要模型地址、模型名或密钥，只把显式原生标题纳入章节树并保留其原生层级；普通段落即使写成“第一章／1.1”也不会被提升为标题。它与 `none` 的区别是：`native-only` 检验“原生结构本身能恢复多少”，`none` 检验“所有标题完全平铺时会怎样”。纯原生结果在 manifest 中记录 `heading_mode=native`、`hierarchy_mode=native`、`model=null`。
@@ -428,14 +439,14 @@ documents/<原文档名>/
 继续生成两层父子块时，必须把同一份预测显式传给切块器：
 
 ```bat
-.venv\Scripts\python.exe scripts\build_chunks.py --input "datasets\styled-exp01\documents\demo\document.json" --predictions "datasets\styled-exp01\documents\demo\heading-predictions.jsonl" --mode hybrid --output "var\chunks-exp01"
+.venv\Scripts\python.exe scripts\offline\build_chunks.py --input "datasets\styled-exp01\documents\demo\document.json" --predictions "datasets\styled-exp01\documents\demo\heading-predictions.jsonl" --mode hybrid --output "var\chunks-exp01"
 ```
 
 重放 `none` 实验时，独立建树和切块都额外传入 `--flat-headings`，保证下游不会从原生样式重新恢复旧层级：
 
 ```bat
-.venv\Scripts\python.exe scripts\build_chapter_tree.py --input "datasets\styled-none-exp01\documents\demo\document.json" --predictions "datasets\styled-none-exp01\documents\demo\heading-predictions.jsonl" --mode hybrid --flat-headings --output "var\tree-none-exp01"
-.venv\Scripts\python.exe scripts\build_chunks.py --input "datasets\styled-none-exp01\documents\demo\document.json" --predictions "datasets\styled-none-exp01\documents\demo\heading-predictions.jsonl" --mode hybrid --flat-headings --output "var\chunks-none-exp01"
+.venv\Scripts\python.exe scripts\offline\build_chapter_tree.py --input "datasets\styled-none-exp01\documents\demo\document.json" --predictions "datasets\styled-none-exp01\documents\demo\heading-predictions.jsonl" --mode hybrid --flat-headings --output "var\tree-none-exp01"
+.venv\Scripts\python.exe scripts\offline\build_chunks.py --input "datasets\styled-none-exp01\documents\demo\document.json" --predictions "datasets\styled-none-exp01\documents\demo\heading-predictions.jsonl" --mode hybrid --flat-headings --output "var\chunks-none-exp01"
 ```
 
 ## 确定性章节树与结构 groups
@@ -443,8 +454,8 @@ documents/<原文档名>/
 章节树按 `page_no/reading_order` 的物理顺序构建，不用坐标二次排序，也不把树遍历顺序当成正文顺序。标题证据优先级为原生 DOCX 结构、可选 Transformer 预测、上游布局标题；普通段落中的显式“第一章／1.1”编号可保守补充层级。列表、表格、公式和带句末标点的编号正文不会被编号规则提升为标题。完全没有标题时保留根节点下平铺，层级跳跃只记录警告，不伪造缺失章节。
 
 ```bat
-.venv\Scripts\python.exe scripts\build_chapter_tree.py --input "var\parsed\results\document.json" --output "var\chapter-tree-exp01" --mode native
-.venv\Scripts\python.exe scripts\build_chapter_tree.py --input "var\parsed\results\document.json" --output "var\chapter-tree-exp02" --mode hybrid --predictions "var\heading-predictions-exp01.jsonl"
+.venv\Scripts\python.exe scripts\offline\build_chapter_tree.py --input "var\parsed\results\document.json" --output "var\chapter-tree-exp01" --mode native
+.venv\Scripts\python.exe scripts\offline\build_chapter_tree.py --input "var\parsed\results\document.json" --output "var\chapter-tree-exp02" --mode hybrid --predictions "var\heading-predictions-exp01.jsonl"
 ```
 
 `--mode native` 只信任原生标题；`upstream` 使用上游标签和显式编号；`hybrid` 合并三类证据。输出目录必须为空，且不修改 `document.json`。每份输出包含：
@@ -463,14 +474,14 @@ documents/<原文档名>/
 DOCX 自动列表项及显式续段、表格、公式和代码保持原子单元；明确的“第一条／第二条”仍是 child 的优先边界和 `clause_path`，不额外伪造章节或 parent。章节标题跟随其下第一个条款，不单独形成标题 child。CDC 区间会映射回一个或多个原 IR 块，保留 `logical_text_span` 和证据字符区间；标点和原始正文均不丢弃。
 
 ```bat
-.venv\Scripts\python.exe scripts\build_chunks.py --input "var\parsed\results\document.json" --output "var\chunks-exp01" --structure-strategy chapter_tree --mode hybrid --predictions "var\heading-predictions.jsonl"
-.venv\Scripts\python.exe scripts\build_chunks.py --input "var\parsed\results\document.json" --output "var\chunks-native-fixed-exp01" --structure-strategy native_fixed
+.venv\Scripts\python.exe scripts\offline\build_chunks.py --input "var\parsed\results\document.json" --output "var\chunks-exp01" --structure-strategy chapter_tree --mode hybrid --predictions "var\heading-predictions.jsonl"
+.venv\Scripts\python.exe scripts\offline\build_chunks.py --input "var\parsed\results\document.json" --output "var\chunks-native-fixed-exp01" --structure-strategy native_fixed
 ```
 
 批量切块直接使用跨平台 Python 入口，不依赖 PowerShell／bash 循环；它复用一份全量预测，递归发现任意目录下的合法 DocumentIR `document.json`，不按目录名称或是否伴随 `page_result.json` 排除来源。仅排除本次输出根目录，避免读取自己正在生成的产物。逐文档保存结果，失败记录后继续，已完整通过的文档可跳过：
 
 ```bat
-python scripts/build_chunks_batch.py --input var/full-exp01 --predictions var/full-exp01/heading-qwen-streaming-gpu04.jsonl --output-root var/full-exp01/chunks-qwen-gpu05 --mode hybrid
+python scripts/offline/build_chunks_batch.py --input var/full-exp01 --predictions var/full-exp01/heading-qwen-streaming-gpu04.jsonl --output-root var/full-exp01/chunks-qwen-gpu05 --mode hybrid
 ```
 
 根目录的 `batch-manifest.json` 保存输入、结构策略、预测 SHA256、每份文档状态和错误。`chapter_tree` 批量模式要求全量预测；`native_fixed` 批量模式不传 `--predictions`，误传会直接拒绝。`self_check.json` 另存 `checkpoint_fingerprint`，绑定当前 DocumentIR、该文档预测、结构策略、切块／层级配置及源资产当前字节哈希；只有完整性通过且指纹一致才跳过，指纹变化会拒绝陈旧产物并要求新输出目录。同一路径图片被替换也会使检查点失效。若文档已有不完整的失败目录，程序不会自动删除或复用；换一个新 `--output-root` 即可。`chapter_tree` 仍有正文块而预测缺失或覆盖不完整时失败关闭，并报告缺失数量和块 ID，不静默退回无 Qwen 的建树。真正的空 IR，或所有块均被明确排除的文档，没有可预测正文，可以合法输出零 parent／child 并通过完整性校验。新增检查文件后，DocumentIR 数量可以大于旧预测覆盖数；先用同一 `classify_headings.py --resume` 补齐新增文档，再续跑批量切块。
@@ -505,8 +516,8 @@ python scripts/build_chunks_batch.py --input var/full-exp01 --predictions var/fu
 独立查看某个 DocumentIR 的段落边界判定（含未提案的 `none` 边界与原因），不改写输入：
 
 ```bat
-.venv\Scripts\python.exe scripts\inspect_cross_page_paragraphs.py --input "var\parsed\results\document.json" --json
-.venv\Scripts\python.exe scripts\inspect_cross_page_paragraphs.py --input "var\parsed\results\document.json" --all
+.venv\Scripts\python.exe scripts\debug\inspect_cross_page_paragraphs.py --input "var\parsed\results\document.json" --json
+.venv\Scripts\python.exe scripts\debug\inspect_cross_page_paragraphs.py --input "var\parsed\results\document.json" --all
 ```
 
 ## M2 统一知识单元导出
@@ -525,7 +536,7 @@ python scripts/build_chunks_batch.py --input var/full-exp01 --predictions var/fu
 执行导出：
 
 ```bat
-.venv\Scripts\python.exe scripts\export_retrieval_units.py --input "var\chunks-exp01\chunks.jsonl" --security "security.json" --producer chapter_tree --output "var\retrieval-units-exp01" --model "models\bge-small-zh-v1.5" --device cpu --batch-size 16
+.venv\Scripts\python.exe scripts\offline\export_retrieval_units.py --input "var\chunks-exp01\chunks.jsonl" --security "security.json" --producer chapter_tree --output "var\retrieval-units-exp01" --model "models\bge-small-zh-v1.5" --device cpu --batch-size 16
 ```
 
 原生固定基线使用同一命令，仅把 `--producer` 改为 `native_fixed`，且输入 chunks 的实际策略必须与其一致。**导出层一次性产出全部可检索记录及其编码**：除 `retrieval-units.jsonl`、`retrieval-parents.jsonl`、`retrieval-assets.jsonl` 外，还写出派生的 `retrieval-asset-search.jsonl`（图题检索代理）、`retrieval-table-rows.jsonl`（表格行级记录）、`bm25-index.json` 和 `vectors/vec_*.npy`。图题代理与表格行都是检索单元的确定性派生，在导出层生成后不再由索引层重算。提供 `--model` 时对**全部**检索记录（正文单元＋图题代理＋表格行）做内容寻址向量化，每条记录的 `vector_ref` 指向对应向量。清单除完整 `chunking` 配置外，还包含 `source_path`、`source_sha256`、`source_snapshot`、资产数量及 `asset_manifest`、模型、维度、`vectorization_performed`、实际编码与复用的去重正文数。导出会再次复核资产真实字节；没有任何可检索文本的纯资产文档即使提供模型也不会调用空文本编码，`vectorization_performed=False` 是合法状态。默认只加载本地或已缓存模型，确需下载时显式添加 `--allow-model-download`。
@@ -537,7 +548,7 @@ python scripts/build_chunks_batch.py --input var/full-exp01 --predictions var/fu
 `--reuse-vectors` 可重复，指向**已有的导出目录或版本库根**。命中的正文直接复制现成 `.npy`，不再进入编码批次：
 
 ```bat
-.venv\Scripts\python.exe scripts\export_retrieval_units.py --input "var\chunks-exp01\chunks.jsonl" --security "security.json" --producer chapter_tree --output "var\retrieval-units-exp01-v2" --model "models\bge-small-zh-v1.5" --reuse-vectors "var\retrieval-units-exp01" --device cpu
+.venv\Scripts\python.exe scripts\offline\export_retrieval_units.py --input "var\chunks-exp01\chunks.jsonl" --security "security.json" --producer chapter_tree --output "var\retrieval-units-exp01-v2" --model "models\bge-small-zh-v1.5" --reuse-vectors "var\retrieval-units-exp01" --device cpu
 ```
 
 `vector_id` 由 `模型 + 正文哈希` 算出，所以只有同模型、同正文的向量才会命中；换模型必然全部重新编码。复用来源里的向量会逐个校验形状、dtype 和有限数值，任一非法即失败关闭，不静默回退到重新编码。复用的向量只做格式校验，**无法证明它确实由该正文算出**——这与版本发布的既有边界一致。清单用 `encoded_unique_text_count` / `reused_unique_text_count` / `reuse_source_count` 记录本次实际编码与复用的数量。批量模式会自动把本批次已导出的文档目录并入复用来源，跨文档相同正文只编码一次。不传该参数时行为完全不变。
@@ -545,7 +556,7 @@ python scripts/build_chunks_batch.py --input var/full-exp01 --predictions var/fu
 `--input` 也可以直接传批量切块根目录，不需要逐文档命令或 PowerShell／bash 循环：
 
 ```bat
-python scripts/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu05" --security "security.json" --producer chapter_tree --output "var/full-exp01/retrieval-qwen-gpu06" --model "models/bge-small-zh-v1.5" --device cpu --batch-size 16
+python scripts/offline/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu05" --security "security.json" --producer chapter_tree --output "var/full-exp01/retrieval-qwen-gpu06" --model "models/bge-small-zh-v1.5" --device cpu --batch-size 16
 ```
 
 批量模式只消费同目录 `self_check.json` 中 `integrity.status=passed` 且非空的 `chunks.jsonl`；失败、未通过校验和空分块文件在 `batch-manifest.json` 中明确记录为 skipped，不混入语料。上游 `batch-manifest.json` 中没有 chunks 的切块失败文档也会记为 `upstream_chunk_failed`；通过完整性校验但既没有非空文本 child 又没有资产的文档记为 `no_nonempty_retrieval_units`，不会送入合并器；纯图片等资产文档则正常导出。整个批次只创建一个嵌入器并复用；单文档导出保存在 `documents/`，自动合并后的建库输入位于 `merged/`。每导出完一篇文档，它的目录就并入本批次的复用来源，因此**跨文档的相同正文只编码一次**。向量化合并会保留各记录的 `vector_ref`，同一 `vector_id` 只复制一份；普通文本输入混合向量化状态、模型或维度，以及同 ID 不同向量字节都会失败，零文本的纯资产输入可与已向量化文本输入合并。其他选中文档若导出失败则整个任务失败关闭，不把静默缺文档的合并结果标记为完整。
@@ -555,7 +566,7 @@ python scripts/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu
 每份文档分别导出后，用合并器生成一份多文档语料，不需要手工拼接 JSONL：
 
 ```bat
-.venv\Scripts\python.exe scripts\merge_retrieval_units.py --inputs "var\retrieval-units-docA" "var\retrieval-units-docB" "var\retrieval-units-docA-senior" --output "var\retrieval-merged-exp01"
+.venv\Scripts\python.exe scripts\offline\merge_retrieval_units.py --inputs "var\retrieval-units-docA" "var\retrieval-units-docB" "var\retrieval-units-docA-senior" --output "var\retrieval-merged-exp01"
 ```
 
 输入顺序就是合并后的记录顺序，所有记录原样保留。每份输入清单必须显式标记 `identity_scheme=source-path-sha256-v1`，旧导出直接拒绝。同一文档可以同时包含 `chapter_tree` 和 `native_fixed` 两套结果；同一 `producer+document_id` 重复输入会被拒绝，避免误把两个版本混入同一索引。合并器还检查输入清单与数量、记录 schema、document/producer 一致性、unit／parent／asset／图题代理／表格行的全局 ID 冲突、悬空 parent、跨文档错误父子引用和无 child 的 parent。全部校验通过后才开始写出，输出目录必须为空。
@@ -563,7 +574,7 @@ python scripts/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu
 输出包含 `retrieval-units.jsonl`、`retrieval-parents.jsonl`、`retrieval-assets.jsonl`、派生记录 `retrieval-asset-search.jsonl` / `retrieval-table-rows.jsonl`、`bm25-index.json`、`vectors/` 和 `manifest.json`，并复制、复核全部受管资产文件；任何输入只有资产路径却缺少真实文件或 `file` 元数据都会失败。**BM25 在合并后的语料上重建**，因为 IDF 是语料级统计，拼接各输入的索引会得到错误的权重。清单记录每个输入的文档、producer、源 chunks 哈希和文本／资产数量，以及总文档数、producer 分布、实际唯一资产文件数和 `merge_complete=True`，可以直接作为下一步建库输入：
 
 ```bat
-.venv\Scripts\python.exe scripts\build_retrieval_index.py --export "var\retrieval-merged-exp01" --output "var\retrieval-index-exp01"
+.venv\Scripts\python.exe scripts\offline\build_retrieval_index.py --export "var\retrieval-merged-exp01" --output "var\retrieval-index-exp01"
 ```
 
 ## 稠密向量与 BM25 建库查询
@@ -572,7 +583,7 @@ python scripts/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu
 
 ```bat
 .venv\Scripts\python.exe -m pip install -r requirements-retrieval.txt
-.venv\Scripts\python.exe scripts\build_retrieval_index.py --export "var\retrieval-units-exp01" --output "var\retrieval-index-exp01"
+.venv\Scripts\python.exe scripts\offline\build_retrieval_index.py --export "var\retrieval-units-exp01" --output "var\retrieval-index-exp01"
 ```
 
 输出目录必须为空。只有既无正文又无有图题资产时才拒绝建库。建库一次生成：
@@ -593,8 +604,8 @@ manifest.json             # 模型、维度、正文／资产／搜索记录数�
 生产编码使用模型归一化向量，点积等价于余弦相似度，再做精确 Top-K；当前不是近似向量数据库。BM25 使用 Okapi 公式，默认 `k1=1.5、b=0.75`，中文生成单字和相邻二元词，英文、数字、连接词与版本号保留完整 token。`v2.1` 这类版本号会作为一个 token，不拆成 `v` 和 `2.1`。`manifest.json` 的 `unit_count` 仍只统计正文，`search_record_count` 统计正文＋图题代理＋表格行；普通 BGE 类文本向量不读取图片像素，多模态图片向量不是本轮能力。
 
 ```bat
-.venv\Scripts\python.exe scripts\query_retrieval_index.py --index "var\retrieval-index-exp01" --query "增量更新如何生效" --mode dense --top-k 5 --device cpu
-.venv\Scripts\python.exe scripts\query_retrieval_index.py --index "var\retrieval-index-exp01" --query "增量更新如何生效" --mode bm25 --top-k 5
+.venv\Scripts\python.exe scripts\debug\query_retrieval_index.py --index "var\retrieval-index-exp01" --query "增量更新如何生效" --mode dense --top-k 5 --device cpu
+.venv\Scripts\python.exe scripts\debug\query_retrieval_index.py --index "var\retrieval-index-exp01" --query "增量更新如何生效" --mode bm25 --top-k 5
 ```
 
 dense 查询从建库清单读取同一个嵌入模型；BM25 查询不加载嵌入模型。返回命中包含 `unit_id/score/rank`、文本、`parent_id`、标题路径、来源和权限字段，parent 正文不自动拼入结果。图题命中的 `record_type=asset`，另返回 `asset_unit_id`、原始 `asset_refs`（含受管文件）、原图空 `body_text`、图题及其来源块、页码和质量状态，可直接定位原图。算法测试使用小型显式假向量验证矩阵、排序和数据流，不代表真实模型效果；真实模型的加载、精度和批量性能仍需使用实际模型与文档另行验证。
@@ -614,13 +625,13 @@ CREATE EXTENSION IF NOT EXISTS vector;
 ```bat
 .venv\Scripts\python.exe -m pip install -r requirements-pgvector.txt
 set PGVECTOR_DSN=postgresql://用户名:密码@主机:5432/数据库名
-.venv\Scripts\python.exe scripts\store_dense_pgvector.py --index "var\retrieval-index-exp01" --schema retrieval_exp01
+.venv\Scripts\python.exe scripts\offline\store_dense_pgvector.py --index "var\retrieval-index-exp01" --schema retrieval_exp01
 ```
 
 导入直接读取已有 `embeddings.npy` 和 `units.jsonl`，不会重新运行嵌入模型。每个实验使用一个新的 schema，已存在则失败，不覆盖旧索引；建 schema、建表和批量写入在同一事务中完成。当前表保存 `unit_id/document_id/parent_id`、向量、child 正文、标题路径、来源、页码和权限字段，不保存 parent 全文或 BM25 postings。
 
 ```bat
-.venv\Scripts\python.exe scripts\query_dense_pgvector.py --schema retrieval_exp01 --query "增量更新如何生效" --top-k 5 --device cpu
+.venv\Scripts\python.exe scripts\debug\query_dense_pgvector.py --schema retrieval_exp01 --query "增量更新如何生效" --top-k 5 --device cpu
 ```
 
 查询使用 pgvector 的 `<=>` 余弦距离排序，返回 `score=1-distance`，当前为精确扫描，没有创建 HNSW／IVFFlat 近似索引。数据库测试使用伪连接验证 SQL 数据流、字段恢复、模型一致性和 DSN 不泄漏；真实 PostgreSQL 服务、扩展安装和端到端性能尚需在本机联调。
@@ -628,7 +639,7 @@ set PGVECTOR_DSN=postgresql://用户名:密码@主机:5432/数据库名
 需要在同一终端连续输入多个查询时，使用交互式入口；当前终端必须先设置 `PGVECTOR_DSN`：
 
 ```bat
-.venv\Scripts\python.exe scripts\query_pgvector_top10.py --schema retrieval_exp01 --device cuda
+.venv\Scripts\python.exe scripts\debug\query_pgvector_top10.py --schema retrieval_exp01 --device cuda
 ```
 
 程序启动时从数据库清单读取建库模型，并只加载一次本地模型。之后每次输入一个字符串即返回默认 Top-10，包含分数、child 正文、parent ID、标题路径、页码与来源；空输入忽略，`q`、`quit`、`exit` 或 EOF 退出。可用 `--top-k` 改数量。连接串只从环境变量读取，不打印到终端；查询模型默认离线，不访问 Hugging Face。
@@ -647,13 +658,13 @@ set PGVECTOR_DSN=postgresql://用户名:密码@主机:5432/数据库名
 只搜向量化：
 
 ```bat
-.venv\Scripts\python.exe scripts\query_pgvector_hybrid.py --mode dense --schema retrieval_exp01 --device cuda
+.venv\Scripts\python.exe scripts\debug\query_pgvector_hybrid.py --mode dense --schema retrieval_exp01 --device cuda
 ```
 
 只搜 BM25；即使当前终端没有 `PGVECTOR_DSN` 也可以运行：
 
 ```bat
-.venv\Scripts\python.exe scripts\query_pgvector_hybrid.py --mode bm25 --index "var\retrieval-index-exp01"
+.venv\Scripts\python.exe scripts\debug\query_pgvector_hybrid.py --mode bm25 --index "var\retrieval-index-exp01"
 ```
 
 BM25 只返回有关键词命中的单元，因此结果可能少于 Top-10；dense 是从全库取最近邻，即使都不相关也通常仍会凑满 Top-K。单路模式只显示本路 `score`，不会伪造另一路排名或 RRF 字段。
@@ -670,7 +681,7 @@ RRF(unit) = dense_weight / (rrf_k + dense_rank)
 排名从 1 开始；某一路未召回时，该路贡献为 0。双路命中会获得两份贡献，RRF 分数只用于当次排序，不是相关概率。结果保留两路原始排名、原始分数、各自贡献和 BM25 命中词，便于审计。
 
 ```bat
-.venv\Scripts\python.exe scripts\query_pgvector_hybrid.py --mode rrf --index "var\retrieval-index-exp01" --schema retrieval_exp01 --device cuda
+.venv\Scripts\python.exe scripts\debug\query_pgvector_hybrid.py --mode rrf --index "var\retrieval-index-exp01" --schema retrieval_exp01 --device cuda
 ```
 
 | 参数 | 默认值 | 含义 |
@@ -698,7 +709,7 @@ dense／BM25 各 Top-50
 ```
 
 ```bat
-.venv\Scripts\python.exe scripts\query_pgvector_hybrid.py --mode rrf-rerank --index "var\retrieval-index-exp01" --schema retrieval_exp01 --rerank-model "models\bge-reranker-base" --rerank-k 30 --rerank-batch-size 8 --rerank-max-length 512 --device cuda
+.venv\Scripts\python.exe scripts\debug\query_pgvector_hybrid.py --mode rrf-rerank --index "var\retrieval-index-exp01" --schema retrieval_exp01 --rerank-model "models\bge-reranker-base" --rerank-k 30 --rerank-batch-size 8 --rerank-max-length 512 --device cuda
 ```
 
 这里的模型目录只是示例，必须换成本机真实存在的 Cross-Encoder 目录。默认 `local_files_only=True`，本地不存在时直接失败，不会擅自联网；只有显式添加 `--allow-reranker-download` 才允许使用模型 ID 下载。为兼容旧命令，省略 `--mode` 时，无重排模型默认使用 `rrf`，提供 `--rerank-model` 则自动使用 `rrf-rerank`；如果显式选择其他模式却传重排模型，会直接报参数错误。
@@ -727,7 +738,7 @@ dense／BM25 各 Top-50
 单个语义问题可直接运行；`--principal` 是可信运行时传入的调用方身份，可重复。省略所有身份时默认拒绝，返回 `forbidden`，不会先做全库检索再隐藏结果：
 
 ```bat
-.venv\Scripts\python.exe scripts\query_task_context.py --index "var\retrieval-index-exp01" --schema retrieval_exp01 --query "增量更新如何生效" --principal group:engineering --output "var\task-context-exp01.json"
+.venv\Scripts\python.exe scripts\online\query_task_context.py --index "var\retrieval-index-exp01" --schema retrieval_exp01 --query "增量更新如何生效" --principal group:engineering --output "var\task-context-exp01.json"
 ```
 
 默认只接受 `quality_status=pass` 的证据。真实索引若显式需要待复核或未知质量内容，必须逐项 opt-in，例如 `--accept-quality pass --accept-quality review --accept-quality unknown`；`fail` 永远不可加入。权限在排序前执行：pgvector 在 SQL Top-K 前用授权 unit ID 集合过滤，BM25 在授权子语料内重新计算 IDF、平均文档长度和 Top-K，本地 dense 也只在授权向量行中排序。后端若仍返回授权范围外 ID，服务直接失败关闭。命中正文、来源、质量等事实以同一本地索引目录为准；数据库与目录的同 ID 内容不一致时同样失败，不用一侧字段覆盖另一侧。
@@ -757,7 +768,7 @@ dense／BM25 各 Top-50
 ```
 
 ```bat
-.venv\Scripts\python.exe scripts\query_task_context.py --index "var\retrieval-index-exp01" --schema retrieval_exp01 --plan "var\compare-plan.json" --principal group:engineering --output "var\compare-context.json" --fail-on-insufficient
+.venv\Scripts\python.exe scripts\online\query_task_context.py --index "var\retrieval-index-exp01" --schema retrieval_exp01 --plan "var\compare-plan.json" --principal group:engineering --output "var\compare-context.json" --fail-on-insufficient
 ```
 
 计划支持 `generic`、`simple_fact`、`semantic`、`exact_field`、`table`、`comparison` 和 `multi_hop`。固定的是 JSON 协议和运行时门禁，不是世界问题的固定分类；无法可靠归类但证据需求明确的任务使用 `generic`，并显式给出证据组。比较任务至少要有两个 required 对称组；多跳组通过 `depends_on` 声明前置证据组，未知依赖、自依赖和环均拒绝，前置组未覆盖时不跨跳查询。每组可设置 `document_ids`、`min_evidence_count`、`min_document_count`、最多四条 `refill_queries`、组级 `evidence_source`（`knowledge_units`／`facts`／`auto`）和 `title_paths` 章节范围。组级文档范围不得逃出计划级范围，组级章节路径必须是计划级路径的前缀。
@@ -840,7 +851,7 @@ TaskContext 顶层输出 `conflicts`、`conflict_detection`、`conflict_policy=r
 ```powershell
 $env:PGVECTOR_DSN = '你的 PostgreSQL DSN'
 $env:XIAORAG_LLM_API_KEY = '你的模型密钥'
-.venv\Scripts\python.exe scripts\chat_document.py --index "var\retrieval-index-exp01" --schema retrieval_exp01 --base-url "http://127.0.0.1:8000/v1" --model "你的模型名" --principal group:engineering --session-dir "var\chat-sessions" --trace
+.venv\Scripts\python.exe scripts\online\chat_document.py --index "var\retrieval-index-exp01" --schema retrieval_exp01 --base-url "http://127.0.0.1:8000/v1" --model "你的模型名" --principal group:engineering --session-dir "var\chat-sessions" --trace
 ```
 
 Linux 改用 `.venv/bin/python`，其他参数相同。`--base-url` 和 `--model` 也可分别由 `XIAORAG_LLM_BASE_URL`、`XIAORAG_LLM_MODEL` 提供；API key 和 DSN 只从环境变量读取，不提供命令行密钥参数。无认证的本地开发服务必须显式添加 `--allow-no-api-key`；服务不支持 JSON mode 时使用 `--without-response-format`，兼容 Qwen 服务可显式使用 `--disable-thinking`。
@@ -884,8 +895,8 @@ pgvector 和 Milvus 可以共存，通过统一的 `--backend` 选择；两者�
 .venv\Scripts\python.exe -m pip install -r requirements-milvus.txt
 set MILVUS_URI=http://localhost:19530
 set MILVUS_TOKEN=你的token
-.venv\Scripts\python.exe scripts\store_dense_vector.py --index "var\retrieval-index-exp01" --backend milvus --name retrieval_exp01
-.venv\Scripts\python.exe scripts\query_dense_vector.py --backend milvus --name retrieval_exp01 --query "增量更新如何生效" --top-k 5
+.venv\Scripts\python.exe scripts\offline\store_dense_vector.py --index "var\retrieval-index-exp01" --backend milvus --name retrieval_exp01
+.venv\Scripts\python.exe scripts\debug\query_dense_vector.py --backend milvus --name retrieval_exp01 --query "增量更新如何生效" --top-k 5
 ```
 
 无认证的本地开发服务可不设置 `MILVUS_TOKEN`。token 只从环境变量读取，URI、token 不写入返回清单。每个实验使用新 collection，已存在则失败；如果本次创建后写入失败，只清理本次新建的半成品 collection，不删除旧数据。
@@ -904,8 +915,8 @@ set MILVUS_URI=var\milvus\retrieval.db
 统一参数也适用于 pgvector：
 
 ```bat
-.venv\Scripts\python.exe scripts\store_dense_vector.py --index "var\retrieval-index-exp01" --backend pgvector --name retrieval_exp01
-.venv\Scripts\python.exe scripts\query_dense_vector.py --backend pgvector --name retrieval_exp01 --query "增量更新如何生效" --top-k 5
+.venv\Scripts\python.exe scripts\offline\store_dense_vector.py --index "var\retrieval-index-exp01" --backend pgvector --name retrieval_exp01
+.venv\Scripts\python.exe scripts\debug\query_dense_vector.py --backend pgvector --name retrieval_exp01 --query "增量更新如何生效" --top-k 5
 ```
 
 ## 一条命令运行前四阶段，并比较最近两个版本
@@ -915,7 +926,7 @@ set MILVUS_URI=var\milvus\retrieval.db
 本地 Qwen＋本地嵌入模型的完整示例：
 
 ```bat
-.venv\Scripts\python.exe scripts\run_document_build.py --input "var\incoming" --output "var\build-exp01" --security "security.json" --heading-mode zero-shot --local-model "models\Qwen3-0.6B" --hierarchy-mode streaming --disable-thinking --embedding-model "models\bge-small-zh-v1.5" --heading-device cuda --embedding-device cuda --batch-size 16 --store "var\knowledge-version-store"
+.venv\Scripts\python.exe scripts\orchestration\run_document_build.py --input "var\incoming" --output "var\build-exp01" --security "security.json" --heading-mode zero-shot --local-model "models\Qwen3-0.6B" --hierarchy-mode streaming --disable-thinking --embedding-model "models\bge-small-zh-v1.5" --heading-device cuda --embedding-device cuda --batch-size 16 --store "var\knowledge-version-store"
 ```
 
 `--store` 可省略；省略时只运行前四阶段。提供时，程序会把 `retrieval/documents/` 下每份单文档导出分别发布，不把多文档 merged 误当成单文档版本；发布阶段仍然不加载模型。修改原件后保持原始路径不变，换用 `var\build-exp02` 再运行一次即可产生下一 revision；原件未变则对应文档返回 `unchanged`。远程 zero-shot 可改用 `--heading-model` 和 `--base-url`，API key 仍只从原环境变量读取，不进入命令或结果清单。
@@ -940,13 +951,13 @@ py -3.12 -m venv .venv-ocr
 已有至少两个 revision 后，直接比较版本库里的最近两个版本：
 
 ```bat
-.venv\Scripts\python.exe scripts\diff_recent_versions.py --store "var\knowledge-version-store"
+.venv\Scripts\python.exe scripts\debug\diff_recent_versions.py --store "var\knowledge-version-store"
 ```
 
 默认输出所有已有至少两个版本的文档；只有一个版本的文档暂时跳过。可用 `--document "原始绝对路径"` 或 document_key 只查一份。文本结果列出原件、模型、child 新增／删除／移动／未变、parent 变化和向量引用变化。完整 JSON 可打印到终端，或另存到版本库之外：
 
 ```bat
-.venv\Scripts\python.exe scripts\diff_recent_versions.py --store "var\knowledge-version-store" --json --output "var\recent-diff.json"
+.venv\Scripts\python.exe scripts\debug\diff_recent_versions.py --store "var\knowledge-version-store" --json --output "var\recent-diff.json"
 ```
 
 跨版比较不使用每版都会重排的 `unit_id`，而按 `content_hash` 匹配；重复正文先匹配完全相同的 `parent_key + unit_key`，再报告移动。换文本会诚实地列为一删一增，不在没有稳定 child 身份时强行猜测为 `modified`。`--output` 必须位于只读版本库之外且不能覆盖已有文件；比较前后版本库不变。
@@ -954,13 +965,13 @@ py -3.12 -m venv .venv-ocr
 若两次完整构建的 `headings.jsonl` 原始 diff 很大，不要直接用整行文本差异推断 Qwen 不稳定：每行的 `source_page_result` 都可能因实验目录不同而变化。使用结构化比较器：
 
 ```bat
-.venv\Scripts\python.exe scripts\diff_heading_predictions.py --old "var\build-exp01\headings.jsonl" --new "var\build-exp02\headings.jsonl"
+.venv\Scripts\python.exe scripts\debug\diff_heading_predictions.py --old "var\build-exp01\headings.jsonl" --new "var\build-exp02\headings.jsonl"
 ```
 
 程序按 `block_id` 对齐，默认只剥离 `source_page_result`，分别统计标题分类、最终层级、上游／身份、模型响应审计和其他字段变化，并列出仅新增／仅旧版块及行顺序变化。文本默认最多展开 30 个变化块，可用 `--limit` 调整；完整报告可输出到终端或另存为新文件：
 
 ```bat
-.venv\Scripts\python.exe scripts\diff_heading_predictions.py --old "var\build-exp01\headings.jsonl" --new "var\build-exp02\headings.jsonl" --json --output "var\heading-diff.json"
+.venv\Scripts\python.exe scripts\debug\diff_heading_predictions.py --old "var\build-exp01\headings.jsonl" --new "var\build-exp02\headings.jsonl" --json --output "var\heading-diff.json"
 ```
 
 `prediction_changed_block_count=0` 且存在共同块时，表示共同块的模型预测字段一致，即使原始文件路径不同；非零时可直接查看 `label`、`heading_level`、`hierarchy_parent_id` 等字段的新旧值。带层级字段时 `heading_level` 归入层级差异，否则归入标题分类。当前解析器和 DOCX 专线都以规范化原始绝对路径生成稳定 `document_id`，因此同一路径的 `MYSQL → MYSQL2` 小改不会再换血文档、页、块及 parent 引用；块数量、页序或重新分块发生真实变化时，仍只会增删对应位置块。若大量块仅新增／仅旧版，说明块身份或上游 IR 没有对齐，不能把无法配对的块算成模型预测变化。零共同块时文本和 JSON 会明确报告 `no_common_blocks／无法判断`，不会声称预测一致，也不会按行号猜测对应关系。`--include-source-paths` 可恢复路径字段的普通比较；`--output` 不覆盖已有文件，两个输入始终只读。要严格隔离 Qwen，仍应让两次 `classify_headings.py` 消费同一个已固定的 `parsed` 目录，而不是重新解析 DOCX。
@@ -968,7 +979,7 @@ py -3.12 -m venv .venv-ocr
 两版 `chapter-tree.json` 的 raw diff 也会被同一文档 ID 换血放大，因为节点、父子引用、块决策和警告会反复引用它。使用章节树比较器：
 
 ```bat
-.venv\Scripts\python.exe scripts\diff_chapter_trees.py --old "var\build-sql-exp01\chunks\documents\sql.docx\chapter-tree.json" --new "var\build-sql-exp02\chunks\documents\sql.docx\chapter-tree.json"
+.venv\Scripts\python.exe scripts\debug\diff_chapter_trees.py --old "var\build-sql-exp01\chunks\documents\sql.docx\chapter-tree.json" --new "var\build-sql-exp02\chunks\documents\sql.docx\chapter-tree.json"
 ```
 
 它只在两份内存副本中把各自的 `document_id` 子串归一为同一个占位符，再递归比较剩余 JSON；不改写章节树，不按标题相似度或行号猜对应关系，也不抹掉 section 序号、标题、层级、title_path、stats 等真实变化。`normalized_equal=true` 表示除该 ID 外完全一致；否则逐条给出 JSON Pointer、旧值和新值。它回答的是“去掉已知 ID 噪声后还有哪些字段不同”，不会把所有非 ID 差异自动判为语义错误。可用 `--limit` 控制文本展开数量，或用 `--json --output "var\chapter-tree-diff.json"` 保存不覆盖的完整报告。
@@ -976,7 +987,7 @@ py -3.12 -m venv .venv-ocr
 标题和章节树不变后，可继续比较两版 **DocumentIR 已抽取的块正文**。不要直接 diff 整份 DocumentIR JSON；`diff_document_texts.py` 只读取 `Block.text`，按稳定 `block_id` 统计改文本、新增、删除和阅读顺序变化，并按页号／`reading_order` 拼接抽取正文生成 unified diff：
 
 ```bat
-.venv\Scripts\python.exe scripts\diff_document_texts.py --old "var\build-sql-exp03\parsed\documents\sql.docx\results\document.json" --new "var\build-sql-exp04\parsed\documents\sql.docx\results\document.json"
+.venv\Scripts\python.exe scripts\debug\diff_document_texts.py --old "var\build-sql-exp03\parsed\documents\sql.docx\results\document.json" --new "var\build-sql-exp04\parsed\documents\sql.docx\results\document.json"
 ```
 
 若某个共同块确实发生 `MYSQL → MYSQL2`，工具会报告改文本块 1，以及该块 `insert 旧[5,5] "" → 新[5,6] "2"`，终端后半部分显示 `-MYSQL`／`+MYSQL2`。`character_edits` 的区间是各块原文的 Unicode 字符区间；拼接时块间加入一个换行，不混入 bbox、模型响应、配置等 JSON 元数据。两版必须是同一稳定 `document_id`，不按行号猜测不同逻辑文档的对应关系。
@@ -986,13 +997,13 @@ py -3.12 -m venv .venv-ocr
 保存人读 `.diff` 报告：
 
 ```bat
-.venv\Scripts\python.exe scripts\diff_document_texts.py --old "var\build-sql-exp03\parsed\documents\sql.docx\results\document.json" --new "var\build-sql-exp04\parsed\documents\sql.docx\results\document.json" --output "var\sql-full-text.diff"
+.venv\Scripts\python.exe scripts\debug\diff_document_texts.py --old "var\build-sql-exp03\parsed\documents\sql.docx\results\document.json" --new "var\build-sql-exp04\parsed\documents\sql.docx\results\document.json" --output "var\sql-full-text.diff"
 ```
 
 保存包含所有变化块、增删块、字符编辑和 unified diff 的 JSON：
 
 ```bat
-.venv\Scripts\python.exe scripts\diff_document_texts.py --old "var\build-sql-exp03\parsed\documents\sql.docx\results\document.json" --new "var\build-sql-exp04\parsed\documents\sql.docx\results\document.json" --json --output "var\sql-full-text.json"
+.venv\Scripts\python.exe scripts\debug\diff_document_texts.py --old "var\build-sql-exp03\parsed\documents\sql.docx\results\document.json" --new "var\build-sql-exp04\parsed\documents\sql.docx\results\document.json" --json --output "var\sql-full-text.json"
 ```
 
 `--context` 控制 unified diff 上下文行数，`--limit` 控制摘要最多展开的变化／增删块数。`--output` 不覆盖已有文件，两个输入始终只读。该工具要求 DocumentIR 显式携带 `identity_scheme=source-path-sha256-v1`，不消费旧身份产物。
@@ -1000,7 +1011,7 @@ py -3.12 -m venv .venv-ocr
 若要直接判断两轮构建所固定的**原始 DOCX 可见文本**是否变化，使用独立的 OOXML 比较器，绕开 DocumentIR：
 
 ```bat
-.venv\Scripts\python.exe scripts\diff_docx_texts.py --old "var\build-sql-exp03\chunks\documents\sql.docx\source\original.docx" --new "var\build-sql-exp04\chunks\documents\sql.docx\source\original.docx"
+.venv\Scripts\python.exe scripts\debug\diff_docx_texts.py --old "var\build-sql-exp03\chunks\documents\sql.docx\source\original.docx" --new "var\build-sql-exp04\chunks\documents\sql.docx\source\original.docx"
 ```
 
 它直接读取 `word/document.xml`、页眉、页脚、脚注、尾注和批注中的 `w:t`、制表符与换行；主文档和辅助故事区内的嵌套文本框段落也会单独提取。变化按 OOXML 故事区显示 unified diff，因此可区分“原件可见文本确实变化，但 IR 漏抽”与“所覆盖可见文本相同，只有其他内容不同”。
@@ -1008,7 +1019,7 @@ py -3.12 -m venv .venv-ocr
 保存完整 JSON 报告：
 
 ```bat
-.venv\Scripts\python.exe scripts\diff_docx_texts.py --old "var\build-sql-exp03\chunks\documents\sql.docx\source\original.docx" --new "var\build-sql-exp04\chunks\documents\sql.docx\source\original.docx" --json --output "var\sql-docx-visible-text.json"
+.venv\Scripts\python.exe scripts\debug\diff_docx_texts.py --old "var\build-sql-exp03\chunks\documents\sql.docx\source\original.docx" --new "var\build-sql-exp04\chunks\documents\sql.docx\source\original.docx" --json --output "var\sql-docx-visible-text.json"
 ```
 
 若该工具报告可见文本相同但原件 SHA-256 不同，只能得出“差异位于本比较器未覆盖的内容、格式或容器元数据”，不能进一步武断归为纯格式变化。图表、嵌入对象和图片内容等不属于这里的可见文本比较范围。两个 DOCX 输入始终只读，`--output` 不覆盖已有文件。
@@ -1020,7 +1031,7 @@ py -3.12 -m venv .venv-ocr
 每次发布只消费一份自包含的单文档 `retrieval-preparation.v1` 导出。普通文本导出必须在构建期完成向量化；纯资产导出没有文本向量也可发布。`--input` 同时提供原始路径、原件哈希、固定原件、全部 units／parents／assets、真实受管资产文件、实际存在的预计算 NPY 向量和清单；发布器逐项复核资产 SHA-256、大小、MIME 和安全路径，再复制到版本快照。发布器不接受 `--source`、`--model` 或设备参数，不加载模型，也不读取外部“当前源文件”。`--input` 只读，`--store` 是唯一写入位置，旧版本由版本库自己的 `current.json` 自动提供，不需要传入旧结果目录：
 
 ```bat
-.venv\Scripts\python.exe scripts\publish_document_version.py --input "var\retrieval-units-exp01" --store "var\knowledge-version-store"
+.venv\Scripts\python.exe scripts\versions\publish_document_version.py --input "var\retrieval-units-exp01" --store "var\knowledge-version-store"
 ```
 
 首次发布前需对文档完整执行所选结构策略的解析、切块和检索导出；`chapter_tree` 包含标题预测，`native_fixed` 明确跳过该阶段。普通文本导出使用 `--model`，后续更新只对新版文档执行同一构建流程，再把新导出目录交给发布器。旧的导出若没有固定原件，或普通文本缺少预计算向量，不能直接用于此入口；可用已有 DocumentIR 和所需预测重新执行切块与导出，不必重跑 OCR。发布前会验证快照与向量路径不能逃逸输入目录、原件大小和 SHA-256、`content_hash`、unit 与 `vector_ref` 绑定、模型／维度／存储格式，以及实际 NPY 的形状、dtype 和有限数值；缺件或非法输入会在提交版本前失败，输入目录不会被修改。无模型的发布器能检查文件与绑定是否完整合法，但不能独立证明向量在语义上确实由该正文算出。
@@ -1066,8 +1077,8 @@ parent 的 `parent_key` 来自 `producer + title_path + 同路径出现序号`�
 | `task` | `task_id`、`index_id`、`evidence_source`、`query_plan`、路由配置 |
 
 ```bat
-.venv\Scripts\python.exe scripts\write_versions.py --document-ir "var\parsed\results\document.json" --chunks-dir "var\chunks-exp01" --index-dir "var\retrieval-index-exp01" --extraction-manifest "var\extraction-rules\manifest.json" --parser-config "config\parser.json" --output "var\versions-exp01.json"
-.venv\Scripts\python.exe scripts\write_versions.py --index-dir "var\retrieval-index-exp01" --output "var\versions-exp02.json" --compare "var\versions-exp01.json"
+.venv\Scripts\python.exe scripts\versions\write_versions.py --document-ir "var\parsed\results\document.json" --chunks-dir "var\chunks-exp01" --index-dir "var\retrieval-index-exp01" --extraction-manifest "var\extraction-rules\manifest.json" --parser-config "config\parser.json" --output "var\versions-exp01.json"
+.venv\Scripts\python.exe scripts\versions\write_versions.py --index-dir "var\retrieval-index-exp01" --output "var\versions-exp02.json" --compare "var\versions-exp01.json"
 ```
 
 `rule` 版本收集的是"规则本身"的指纹，因此调整注入模式或路由表会得到新的 `rule` 版本，即使文档、索引都没有变化。
@@ -1093,8 +1104,8 @@ parent 的 `parent_key` 来自 `producer + title_path + 同路径出现序号`�
 对话中输入 `--feedback` 进入反馈模式，为上一轮结果填写问题单；它是旁路采集，不影响任何一轮回答。`--collect-issues` 则每轮自动把缺口与冲突写成问题单草稿。
 
 ```bat
-.venv\Scripts\python.exe scripts\review_issues.py --issues "var\feedback\issues.jsonl" --updates "var\feedback\updates.jsonl"
-.venv\Scripts\python.exe scripts\review_issues.py --issues "var\feedback\issues.jsonl" --updates "var\feedback\updates.jsonl" --decide issue_xxx --decision accepted --reviewer "复核人" --conclusion "表格结构缺失，需重解析第 3 页" --action reprocess_pages --action-scope "{\"page_numbers\":[3]}"
+.venv\Scripts\python.exe scripts\feedback\review_issues.py --issues "var\feedback\issues.jsonl" --updates "var\feedback\updates.jsonl"
+.venv\Scripts\python.exe scripts\feedback\review_issues.py --issues "var\feedback\issues.jsonl" --updates "var\feedback\updates.jsonl" --decide issue_xxx --decision accepted --reviewer "复核人" --conclusion "表格结构缺失，需重解析第 3 页" --action reprocess_pages --action-scope "{\"page_numbers\":[3]}"
 ```
 
 `apply_updates.py` 按已接受且尚未成功执行过的决策执行局部重跑。只有真正"局部"的两类动作会自动执行，且处理器必须由调用方注入：
@@ -1109,20 +1120,20 @@ parent 的 `parent_key` 来自 `producer + title_path + 同路径出现序号`�
 执行记录写入 `review_issues.jsonl`，状态为 `succeeded`／`failed`／`planned`／`skipped`；`planned`／`skipped`／`failed` 允许重试，`succeeded` 不重复执行。`--dry-run` 只输出计划，不执行也不写记录。
 
 ```bat
-.venv\Scripts\python.exe scripts\apply_updates.py --issues "var\feedback\issues.jsonl" --updates "var\feedback\updates.jsonl" --executions "var\feedback\review_issues.jsonl" --executor "执行人" --dry-run
+.venv\Scripts\python.exe scripts\feedback\apply_updates.py --issues "var\feedback\issues.jsonl" --updates "var\feedback\updates.jsonl" --executions "var\feedback\review_issues.jsonl" --executor "执行人" --dry-run
 ```
 
 `regression_gate.py` 在采用改动前证明"没有把原来对的东西弄坏"，三道检查：既有测试全绿、目标 issue 确实消除、关键指标劣化不超过阈值。任何"未验证"在策略要求时都按阻断处理——门禁默认失败关闭，不给"没跑所以算过"的路径。
 
 ```bat
-.venv\Scripts\python.exe scripts\regression_gate.py --test-command ".venv\Scripts\python.exe -m pytest -q" --issue-checks "var\feedback\issue-checks.json" --baseline-metrics "var\metrics-baseline.json" --candidate-metrics "var\metrics-candidate.json" --candidate-label "r000001" --baseline-label "r000000" --report "var\gate-r000001.json"
+.venv\Scripts\python.exe scripts\feedback\regression_gate.py --test-command ".venv\Scripts\python.exe -m pytest -q" --issue-checks "var\feedback\issue-checks.json" --baseline-metrics "var\metrics-baseline.json" --candidate-metrics "var\metrics-candidate.json" --candidate-label "r000001" --baseline-label "r000000" --report "var\gate-r000001.json"
 ```
 
 策略默认值 `require_tests=true`、`require_issues_resolved=true`、`require_metrics=false`、`max_metric_regression=0.02`。**指标检查默认是关闭的**：不提供 `--baseline-metrics`／`--candidate-metrics` 时，指标一项记为 `not_verified` 且不阻断。要把指标纳入门禁，必须通过 `--policy` 显式打开 `require_metrics`。
 
 ## 统一知识构建与证据定位
 
-解析器只负责生成 DocumentIR；已有 `document.json` 的正式离线构建统一使用 `scripts/build_chunks.py` 或 `scripts/build_chunks_batch.py`。不再存在另一套 `knowledge-units` 正式生产器。`chapter-groups.v1` 保证正文块完整、有序、恰好覆盖一次，`structural-chunk.v1` 保存两层父子块及以下来源信息：
+解析器只负责生成 DocumentIR；已有 `document.json` 的正式离线构建统一使用 `scripts/offline/build_chunks.py` 或 `scripts/offline/build_chunks_batch.py`。不再存在另一套 `knowledge-units` 正式生产器。`chapter-groups.v1` 保证正文块完整、有序、恰好覆盖一次，`structural-chunk.v1` 保存两层父子块及以下来源信息：
 
 - `body_text` 是真实原文，`context_prefix` 是生成的章节上下文，`text` 只由二者组成；CDC 字符区间回指原块，不通过 LLM 改写正文。
 - `source_refs` 保存页、块、bbox、字符区间、原生指针、页面图像和页面元数据；`block_metadata` 保留公式 LaTeX、表格行列、题注显式指针等逐块字段。
@@ -1139,18 +1150,18 @@ parent 的 `parent_key` 来自 `producer + title_path + 同路径出现序号`�
 该模块直接消费现有 `chunks.jsonl`，只增加派生记录，不改写 DocumentIR、章节树和知识单元。`knowledge-units.jsonl` 仅保留历史产物读取兼容，不再是构建入口。核心模型没有合同、会议纪要等领域字段；`profile_id=open-generic-v1` 只约束通用属性、事件、状态、开放关系和限定条件。
 
 ```bat
-.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-structure" --structure-only
-.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-rules" --extractor rules
-.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-deepseek" --extractor deepseek
-.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-qwen" --extractor qwen_online --model "your-qwen-model"
-.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-local" --extractor qwen_local --model-path "models\your-local-qwen"
-.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-other" --extractor openai_compatible --base-url "http://127.0.0.1:8000/v1" --model "your-model"
+.venv\Scripts\python.exe scripts\offline\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-structure" --structure-only
+.venv\Scripts\python.exe scripts\offline\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-rules" --extractor rules
+.venv\Scripts\python.exe scripts\offline\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-deepseek" --extractor deepseek
+.venv\Scripts\python.exe scripts\offline\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-qwen" --extractor qwen_online --model "your-qwen-model"
+.venv\Scripts\python.exe scripts\offline\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-local" --extractor qwen_local --model-path "models\your-local-qwen"
+.venv\Scripts\python.exe scripts\offline\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-other" --extractor openai_compatible --base-url "http://127.0.0.1:8000/v1" --model "your-model"
 ```
 
 `--input` 也可直接传 `run_document_build.py` 生成的整个 `chunks/` 批次根目录，Windows 与 Linux 都不需要 shell 循环：
 
 ```bat
-.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\full-exp01\chunks" --output "var\full-exp01\extraction-rules" --extractor rules
+.venv\Scripts\python.exe scripts\offline\extract_knowledge.py --input "var\full-exp01\chunks" --output "var\full-exp01\extraction-rules" --extractor rules
 ```
 
 程序递归发现 `chunks.jsonl`，只处理同目录 `self_check.json` 中 `integrity.status=passed` 且非空的文档；空文件、完整性未通过和上游切块失败均明确写入批次 `batch-manifest.json` 的 `skipped_documents`，不静默缺文档。所有通过文档复用同一个提取器，避免本地模型逐文档重新加载。单文档输出位于 `documents/<原 chunks 相对路径>/`，其他汇总和拒绝候选计数位于批次清单。`--document-ir` 只接受单文档输入，批量模式不能用它把某一份 IR 错套给所有文档；`--fail-on-rejected` 则按全批次拒绝候选总数返回退出码 2。
@@ -1187,8 +1198,8 @@ extraction-output/
 同一候选加同一证据身份（quote + 源块区间）只保留一次。parent 正文是 children 的拼接，同时抽取两者会把同一句话绑到两个单元；证据 ID 含 `unit_id`，按 ID 去重无效，因此按内容去重并把重复项记入快照的 `duplicates`。
 
 ```bat
-.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-ctx" --extractor deepseek --max-context-requests 2 --max-context-units 2
-.venv\Scripts\python.exe scripts\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-queue" --extractor deepseek --extraction-mode queue --max-context-requests 2 --max-total-requests 20 --max-total-context-chars 8000
+.venv\Scripts\python.exe scripts\offline\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-ctx" --extractor deepseek --max-context-requests 2 --max-context-units 2
+.venv\Scripts\python.exe scripts\offline\extract_knowledge.py --input "var\chunks\chunks.jsonl" --output "var\extraction-queue" --extractor deepseek --extraction-mode queue --max-context-requests 2 --max-total-requests 20 --max-total-context-chars 8000
 ```
 
 也可以在 `config/knowledge_extraction.json` 的 `context` 段统一配置 `mode`、`max_requests`、`max_context_units`、`max_total_requests` 和 `max_total_context_chars`。
@@ -1210,7 +1221,7 @@ extraction-output/
 先按上一节运行 `extract_knowledge.py`，再把单文档或批量抽取目录适配为检索记录。`--units` 必须指向生成这些事实时对应的知识单元快照，批量语料通常位于检索导出目录的 `merged/`：
 
 ```bat
-.venv\Scripts\python.exe scripts\export_fact_retrieval_units.py --extraction "var\full-exp01\extraction-qwen" --units "var\full-exp01\retrieval\merged\retrieval-units.jsonl" --parents "var\full-exp01\retrieval\merged\retrieval-parents.jsonl" --output "var\full-exp01\fact-retrieval-qwen" --model "models\bge-small-zh-v1.5" --device cuda --batch-size 16
+.venv\Scripts\python.exe scripts\offline\export_fact_retrieval_units.py --extraction "var\full-exp01\extraction-qwen" --units "var\full-exp01\retrieval\merged\retrieval-units.jsonl" --parents "var\full-exp01\retrieval\merged\retrieval-parents.jsonl" --output "var\full-exp01\fact-retrieval-qwen" --model "models\bge-small-zh-v1.5" --device cuda --batch-size 16
 ```
 
 该步骤不调用提取 LLM，也不改写输入。适配器逐条复核 Fact、Evidence、源知识单元 ID、文档 ID、源正文哈希和 quote 字符区间，并从源知识单元继承权限、质量和章节上下文。缺源、缺 Evidence、跨文档绑定、旧哈希或 quote 不匹配都会使整个导出失败，不静默跳过。事实索引是独立证据源，派生视图（表格行、图题代理）与资产一律为空。`--model` 可选：提供则同时预计算内容寻址向量与 BM25（也支持 `--reuse-vectors`），不提供则只产出纯文本语料、不能建索引。输出包括：
@@ -1229,8 +1240,8 @@ fact-retrieval-output/
 复用既有索引和 pgvector 导入命令，使用不同输出目录和 schema。建索引只装配导出语料，不编码：
 
 ```bat
-.venv\Scripts\python.exe scripts\build_retrieval_index.py --export "var\full-exp01\fact-retrieval-qwen" --output "var\full-exp01\fact-index-qwen"
-.venv\Scripts\python.exe scripts\store_dense_pgvector.py --index "var\full-exp01\fact-index-qwen" --schema retrieval_facts_exp01
+.venv\Scripts\python.exe scripts\offline\build_retrieval_index.py --export "var\full-exp01\fact-retrieval-qwen" --output "var\full-exp01\fact-index-qwen"
+.venv\Scripts\python.exe scripts\offline\store_dense_pgvector.py --index "var\full-exp01\fact-index-qwen" --schema retrieval_facts_exp01
 ```
 
 知识单元索引仍按原命令构建，并导入另一个 schema，例如 `retrieval_units_exp01`。不要覆盖已有实验 schema。
@@ -1240,8 +1251,8 @@ fact-retrieval-output/
 对同一问题准备一份 `query-plan.v1` JSON，分别执行：
 
 ```bat
-.venv\Scripts\python.exe scripts\query_task_context.py --plan "var\experiments\plan-001.json" --index "var\full-exp01\unit-index" --schema retrieval_units_exp01 --evidence-source knowledge_units --principal "group:engineering" --accept-quality pass --accept-quality unknown --output "var\experiments\plan-001-units.json"
-.venv\Scripts\python.exe scripts\query_task_context.py --plan "var\experiments\plan-001.json" --index "var\full-exp01\fact-index-qwen" --schema retrieval_facts_exp01 --evidence-source facts --principal "group:engineering" --accept-quality pass --accept-quality unknown --output "var\experiments\plan-001-facts.json"
+.venv\Scripts\python.exe scripts\online\query_task_context.py --plan "var\experiments\plan-001.json" --index "var\full-exp01\unit-index" --schema retrieval_units_exp01 --evidence-source knowledge_units --principal "group:engineering" --accept-quality pass --accept-quality unknown --output "var\experiments\plan-001-units.json"
+.venv\Scripts\python.exe scripts\online\query_task_context.py --plan "var\experiments\plan-001.json" --index "var\full-exp01\fact-index-qwen" --schema retrieval_facts_exp01 --evidence-source facts --principal "group:engineering" --accept-quality pass --accept-quality unknown --output "var\experiments\plan-001-facts.json"
 ```
 
 使用同一个计划文件可以避免规划 LLM 在两次运行中生成不同查询。嵌入模型、设备、Top-K、candidate_k、重排配置、身份、质量范围和文档范围也应一致；输出目录不得混用。TaskContext 顶层记录 `evidence_source`，便于聚合实验结果。
@@ -1251,13 +1262,13 @@ fact-retrieval-output/
 知识单元模式可省略参数，这里显式写出便于记录：
 
 ```bat
-.venv\Scripts\python.exe scripts\chat_document.py --index "var\full-exp01\unit-index" --schema retrieval_units_exp01 --evidence-source knowledge_units --base-url "http://127.0.0.1:8000/v1" --model "your-model" --principal "group:engineering" --session-dir "var\chat-sessions-units" --trace
+.venv\Scripts\python.exe scripts\online\chat_document.py --index "var\full-exp01\unit-index" --schema retrieval_units_exp01 --evidence-source knowledge_units --base-url "http://127.0.0.1:8000/v1" --model "your-model" --principal "group:engineering" --session-dir "var\chat-sessions-units" --trace
 ```
 
 事实模式：
 
 ```bat
-.venv\Scripts\python.exe scripts\chat_document.py --index "var\full-exp01\fact-index-qwen" --schema retrieval_facts_exp01 --evidence-source facts --base-url "http://127.0.0.1:8000/v1" --model "your-model" --principal "group:engineering" --session-dir "var\chat-sessions-facts" --trace
+.venv\Scripts\python.exe scripts\online\chat_document.py --index "var\full-exp01\fact-index-qwen" --schema retrieval_facts_exp01 --evidence-source facts --base-url "http://127.0.0.1:8000/v1" --model "your-model" --principal "group:engineering" --session-dir "var\chat-sessions-facts" --trace
 ```
 
 完整对话仍允许规划和复核模型动态重规划，因此不是严格的单变量检索实验；应先做同一计划对照，再比较端到端回答。单一来源模式仍然互斥；`routed` 只做组级来源选择与一次"没找到"回退，不做事实命中后回填源知识单元原文，也不做跨来源分数融合——命中事实单元后如何回填源单元，仍需在实验后另行决定。`source_verified` 只表示派生事实通过原文绑定校验，不表示事实抽取精度或答案正确率已经验收。
@@ -1309,7 +1320,7 @@ ZIP/TAR 使用 `archive_security.py` 中的单一公开入口 `iter_archive_docu
 ## 基准实验
 
 ```bat
-.venv\Scripts\python.exe scripts\benchmark_parser.py --input "待处理目录" --output "var\bench-001" --rounds 3 --warmups 1 --gpu-workers 0
+.venv\Scripts\python.exe scripts\debug\benchmark_parser.py --input "待处理目录" --output "var\bench-001" --rounds 3 --warmups 1 --gpu-workers 0
 ```
 
 实验目录包含逐轮记录、输入哈希、解析配置、源码快照和 warm 轮中位数。基准只测解析，不把后续统一知识构建混入解析耗时。基准输出不能放在输入目录内，防止后续轮次把前轮产物当成输入。

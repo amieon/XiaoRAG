@@ -143,7 +143,7 @@ def test_pgvector_session_rejects_mismatched_index_version(tmp_path):
 
 
 def test_hybrid_interactive_cli_passes_parameters_and_prints_contributions(capsys):
-    namespace = runpy.run_path(str(ROOT / "scripts" / "query_pgvector_hybrid.py"))
+    namespace = runpy.run_path(str(ROOT / "scripts" / "debug" / "query_pgvector_hybrid.py"))
 
     class Session:
         schema = "retrieval_exp01"

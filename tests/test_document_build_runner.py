@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("run_document_build", ROOT / "scripts" / "run_document_build.py")
+SPEC = importlib.util.spec_from_file_location("run_document_build", ROOT / "scripts" / "orchestration" / "run_document_build.py")
 runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
 

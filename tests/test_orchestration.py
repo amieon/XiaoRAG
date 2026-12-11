@@ -223,7 +223,7 @@ class OrchestrationTests(unittest.TestCase):
         manifest = run_path(source, output, prepare_only=True)
 
         self.assertEqual(manifest["native_page_count"], 2)
-        self.assertEqual(manifest["knowledge_build"], "scripts/build_chunks.py")
+        self.assertEqual(manifest["knowledge_build"], "scripts/offline/build_chunks.py")
         prepared = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(prepared["document_count"], 2)
         self.assertNotIn("children", prepared)
@@ -244,7 +244,7 @@ class OrchestrationTests(unittest.TestCase):
         source.write_text("第一段。\n\n第二段。", encoding="utf-8")
         output = self.root / "native-out"
         manifest = run_path(source, output, prepare_only=True)
-        self.assertEqual(manifest["knowledge_build"], "scripts/build_chunks.py")
+        self.assertEqual(manifest["knowledge_build"], "scripts/offline/build_chunks.py")
         self.assertFalse((output / "results/knowledge-units").exists())
         document = json.loads((output / "results/document.json").read_text(encoding="utf-8"))
         self.assertIn("第一段。", document["pages"][0]["blocks"][0]["text"])

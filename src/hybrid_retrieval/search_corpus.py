@@ -1,7 +1,7 @@
 """检索语料：在导出层一次性完成"派生检索视图 + 预计算向量 + 构建 BM25"。
 
 分工：
-- 导出层（`scripts/export_retrieval_units.py`、`scripts/export_fact_retrieval_units.py`）
+- 导出层（`scripts/offline/export_retrieval_units.py`、`scripts/offline/export_fact_retrieval_units.py`）
   调用本模块产出自包含语料目录。
 - 索引层（`hybrid_retrieval.index.build_index`）只把语料装配成稠密矩阵与清单，
   不派生检索视图、不重新编码、不加载模型。

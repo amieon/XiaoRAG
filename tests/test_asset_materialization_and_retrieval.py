@@ -46,7 +46,7 @@ class CaptionEmbedder:
 
 def _load_exporter():
     spec = importlib.util.spec_from_file_location(
-        "asset_chain_export", ROOT / "scripts" / "export_retrieval_units.py",
+        "asset_chain_export", ROOT / "scripts" / "offline" / "export_retrieval_units.py",
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -55,7 +55,7 @@ def _load_exporter():
 
 def _load_index_builder():
     spec = importlib.util.spec_from_file_location(
-        "asset_chain_index_cli", ROOT / "scripts" / "build_retrieval_index.py",
+        "asset_chain_index_cli", ROOT / "scripts" / "offline" / "build_retrieval_index.py",
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -103,7 +103,7 @@ def test_captioned_asset_is_fixed_exported_indexed_and_versioned(tmp_path):
     config_path = tmp_path / "chunk-config.json"
     config_path.write_text(json.dumps(chunk_config), encoding="utf-8")
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts/build_chunks.py"),
+        sys.executable, str(ROOT / "scripts/offline/build_chunks.py"),
         "--input", str(document_path), "--output", str(chunks_dir),
         "--structure-strategy", "native_fixed", "--config", str(config_path),
     ], cwd=ROOT, text=True, capture_output=True)

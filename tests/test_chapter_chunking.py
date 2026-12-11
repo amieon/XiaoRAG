@@ -162,7 +162,7 @@ def test_chunk_cli_emits_structural_chunks_and_tree(tmp_path):
     source.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
     output = tmp_path / "out"
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts" / "build_chunks.py"),
+        sys.executable, str(ROOT / "scripts" / "offline" / "build_chunks.py"),
         "--input", str(source), "--output", str(output), "--mode", "upstream",
     ], cwd=ROOT, text=True, capture_output=True, check=True)
     summary = json.loads(completed.stdout)

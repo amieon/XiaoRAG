@@ -65,7 +65,7 @@ def test_existing_native_ir_and_stale_predictions_are_migrated_with_backups(tmp_
     ]
     predictions.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts" / "reflow_native_ir.py"),
+        sys.executable, str(ROOT / "scripts" / "debug" / "reflow_native_ir.py"),
         "--input", str(tmp_path), "--predictions", str(predictions),
     ], cwd=ROOT, text=True, capture_output=True, check=True)
     summary = json.loads(completed.stdout)

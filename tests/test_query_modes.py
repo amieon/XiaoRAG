@@ -53,7 +53,7 @@ class FakeConnection:
 
 
 def namespace():
-    return runpy.run_path(str(ROOT / "scripts" / "query_pgvector_hybrid.py"))
+    return runpy.run_path(str(ROOT / "scripts" / "debug" / "query_pgvector_hybrid.py"))
 
 
 def test_bm25_session_needs_no_database_or_embedding_model(tmp_path):

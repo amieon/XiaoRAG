@@ -10,7 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "scripts" / "headings"))
 
 from build_docx_heading_dataset import build_docx_heading_dataset
 from chapter_tree.heading_classifier import HeadingExample
@@ -354,7 +354,7 @@ class ZeroShotHeadingTests(unittest.TestCase):
             # 独立切块 CLI 必须消费同一份预测，不能退回只信原生标题。
             chunks = root / "chunks-exp01"
             subprocess.run([
-                sys.executable, str(ROOT / "scripts/build_chunks.py"),
+                sys.executable, str(ROOT / "scripts/offline/build_chunks.py"),
                 "--input", str(output / "documents/demo/document.json"),
                 "--predictions", str(output / "documents/demo/heading-predictions.jsonl"),
                 "--mode", "hybrid", "--output", str(chunks),
@@ -381,7 +381,7 @@ class ZeroShotHeadingTests(unittest.TestCase):
             environment.pop("HEADING_MODEL_NAME", None)
             environment.pop("HEADING_MODEL_API_KEY", None)
             subprocess.run([
-                sys.executable, str(ROOT / "scripts/build_docx_heading_dataset.py"),
+                sys.executable, str(ROOT / "scripts/headings/build_docx_heading_dataset.py"),
                 "--input", str(source), "--output", str(output), "--native-only",
             ], check=True, capture_output=True, text=True, env=environment)
 

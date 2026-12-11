@@ -390,7 +390,7 @@ def run_document(
         "parallelism": runtime_pool.parallelism_report() if runtime_pool is not None else None,
         "prepared_manifest": "manifest.json",
         "document_ir": "results/document.json",
-        "knowledge_build": "scripts/build_chunks.py",
+        "knowledge_build": "scripts/offline/build_chunks.py",
         "pages": page_summaries,
     }
     _write_json(results_root / "manifest.json", manifest)
@@ -524,7 +524,7 @@ def run_folder(
             "file_count": len(files),
             "counts": counts,
             "prepare_only": prepare_only,
-            "knowledge_build": "scripts/build_chunks_batch.py",
+            "knowledge_build": "scripts/offline/build_chunks_batch.py",
             "parallelism": {
                 "cpu_worker_count": cpu_workers,
                 "gpu": shared_pool.parallelism_report() if shared_pool is not None else {

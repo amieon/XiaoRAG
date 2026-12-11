@@ -337,7 +337,7 @@ def test_publish_cli_needs_only_input_and_store(tmp_path):
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(ROOT / "src")
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts" / "publish_document_version.py"),
+        sys.executable, str(ROOT / "scripts" / "versions" / "publish_document_version.py"),
         "--input", str(export), "--store", str(tmp_path / "store"),
     ], cwd=ROOT, env=environment, text=True, capture_output=True, check=True)
     result = json.loads(completed.stdout)

@@ -175,7 +175,7 @@ def test_review_cli_lists_and_records_decisions(tmp_path):
     issues_path.write_text(json.dumps(issue, ensure_ascii=False) + "\n", encoding="utf-8")
 
     listed = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "review_issues.py"),
+        [sys.executable, str(ROOT / "scripts" / "feedback" / "review_issues.py"),
          "--issues", str(issues_path), "--updates", str(updates_path)],
         capture_output=True, text=True,
     )
@@ -183,7 +183,7 @@ def test_review_cli_lists_and_records_decisions(tmp_path):
     assert issue["issue_id"] in listed.stdout and "open" in listed.stdout
 
     decided = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "review_issues.py"),
+        [sys.executable, str(ROOT / "scripts" / "feedback" / "review_issues.py"),
          "--issues", str(issues_path), "--updates", str(updates_path),
          "--decide", issue["issue_id"], "--decision", "accepted", "--reviewer", "bob",
          "--conclusion", "确认缺证据", "--action", "reprocess_pages",
@@ -195,14 +195,14 @@ def test_review_cli_lists_and_records_decisions(tmp_path):
     assert len(read_jsonl(updates_path)) == 1
 
     after = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "review_issues.py"),
+        [sys.executable, str(ROOT / "scripts" / "feedback" / "review_issues.py"),
          "--issues", str(issues_path), "--updates", str(updates_path)],
         capture_output=True, text=True,
     )
     assert issue["issue_id"] not in after.stdout
 
     unknown = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "review_issues.py"),
+        [sys.executable, str(ROOT / "scripts" / "feedback" / "review_issues.py"),
          "--issues", str(issues_path), "--updates", str(updates_path),
          "--decide", "issue_missing", "--decision", "accepted", "--reviewer", "bob",
          "--conclusion", "x"],

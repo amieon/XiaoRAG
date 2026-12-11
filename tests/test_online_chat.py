@@ -726,7 +726,7 @@ def test_run_session_turn_saves_compact_history_and_defers_failed_summary(tmp_pa
 def test_chat_cli_loops_after_turn_failure_new_session_and_trace_without_secrets(
     monkeypatch, capsys, tmp_path,
 ):
-    namespace = runpy.run_path(str(ROOT / "scripts" / "chat_document.py"))
+    namespace = runpy.run_path(str(ROOT / "scripts" / "online" / "chat_document.py"))
     retrieval = FakeSession([text_unit("u1", "正文")])
     engines = []
 
@@ -778,7 +778,7 @@ def test_chat_cli_loops_after_turn_failure_new_session_and_trace_without_secrets
 def test_chat_cli_restores_existing_session_without_creating_another(
     monkeypatch, capsys, tmp_path,
 ):
-    namespace = runpy.run_path(str(ROOT / "scripts" / "chat_document.py"))
+    namespace = runpy.run_path(str(ROOT / "scripts" / "online" / "chat_document.py"))
     retrieval = FakeSession([text_unit("u1", "正文")])
     ConversationSession.create(
         tmp_path / "sessions", index_id="sha256:test", principals={"group:dev"},

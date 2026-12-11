@@ -132,7 +132,7 @@ def test_cli_text_json_output_and_inputs_read_only(tmp_path):
     new = write_docx(tmp_path / "new.docx", story(paragraph("MYSQL2")))
     before = [old.read_bytes(), new.read_bytes()]
     command = [
-        sys.executable, str(ROOT / "scripts" / "diff_docx_texts.py"),
+        sys.executable, str(ROOT / "scripts" / "debug" / "diff_docx_texts.py"),
         "--old", str(old), "--new", str(new),
     ]
 

@@ -119,7 +119,7 @@ def test_merge_cli_then_existing_build_input_contract(tmp_path):
     second = write_export(tmp_path, "two", "doc2", "chapter_tree")
     output = tmp_path / "merged"
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts" / "merge_retrieval_units.py"),
+        sys.executable, str(ROOT / "scripts" / "offline" / "merge_retrieval_units.py"),
         "--inputs", str(first), str(second), "--output", str(output),
     ], cwd=ROOT, text=True, capture_output=True, check=True)
     result = json.loads(completed.stdout)

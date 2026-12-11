@@ -151,7 +151,7 @@ def test_query_bm25_cli_does_not_load_embedding_dependency(tmp_path):
     output = tmp_path / "index"
     build(units(), [], TinyEmbedder(), output)
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts" / "query_retrieval_index.py"),
+        sys.executable, str(ROOT / "scripts" / "debug" / "query_retrieval_index.py"),
         "--index", str(output), "--query", "增量更新", "--mode", "bm25", "--top-k", "1",
     ], cwd=ROOT, text=True, capture_output=True, check=True)
     result = json.loads(completed.stdout)

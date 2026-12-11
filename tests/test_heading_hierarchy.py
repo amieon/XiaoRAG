@@ -9,7 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "scripts" / "headings"))
 
 from build_docx_heading_dataset import build_docx_heading_dataset
 from chapter_tree.heading_classifier import HeadingExample
@@ -367,7 +367,7 @@ class HeadingHierarchyTests(unittest.TestCase):
             ]
             rebuilt = root / "tree-none-exp01"
             subprocess.run([
-                sys.executable, str(ROOT / "scripts/build_chapter_tree.py"),
+                sys.executable, str(ROOT / "scripts/offline/build_chapter_tree.py"),
                 *common, "--output", str(rebuilt),
             ], check=True, capture_output=True, text=True)
             rebuilt_tree = json.loads((rebuilt / "chapter-tree.json").read_text(encoding="utf-8"))
@@ -375,7 +375,7 @@ class HeadingHierarchyTests(unittest.TestCase):
 
             chunks = root / "chunks-none-exp01"
             subprocess.run([
-                sys.executable, str(ROOT / "scripts/build_chunks.py"),
+                sys.executable, str(ROOT / "scripts/offline/build_chunks.py"),
                 *common, "--output", str(chunks),
             ], check=True, capture_output=True, text=True)
             chunk_tree = json.loads((chunks / "chapter-tree.json").read_text(encoding="utf-8"))

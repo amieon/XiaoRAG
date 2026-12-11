@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts" / "extract_knowledge.py"
+SCRIPT = ROOT / "scripts" / "offline" / "extract_knowledge.py"
 
 
 def write_units(path: Path, document_id: str = "doc") -> None:

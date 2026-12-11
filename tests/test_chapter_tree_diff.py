@@ -87,7 +87,7 @@ def test_cli_json_output_is_read_only_and_refuses_overwrite(tmp_path):
     before = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (old, new)}
     output = tmp_path / "report.json"
     command = [
-        sys.executable, str(ROOT / "scripts" / "diff_chapter_trees.py"),
+        sys.executable, str(ROOT / "scripts" / "debug" / "diff_chapter_trees.py"),
         "--old", str(old), "--new", str(new), "--json", "--output", str(output),
     ]
 

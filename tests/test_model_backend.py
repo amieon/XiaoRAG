@@ -19,7 +19,7 @@ from doc_parser.model_backend import PageRuntime, PaddleModelBackend, _cleanup_g
 from doc_parser.pipeline import ParserConfig
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER_SPEC = importlib.util.spec_from_file_location("light_ocr_worker", ROOT / "scripts" / "light_ocr_worker.py")
+WORKER_SPEC = importlib.util.spec_from_file_location("light_ocr_worker", ROOT / "scripts" / "offline" / "light_ocr_worker.py")
 light_ocr_worker = importlib.util.module_from_spec(WORKER_SPEC)
 WORKER_SPEC.loader.exec_module(light_ocr_worker)
 

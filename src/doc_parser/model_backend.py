@@ -125,7 +125,7 @@ class PaddleModelBackend:
                 batch_size=1,
             )
             self.worker = subprocess.Popen(
-                [sys.executable, str(self.root / "scripts" / "light_ocr_worker.py")],
+                [sys.executable, str(self.root / "scripts" / "offline" / "light_ocr_worker.py")],
                 cwd=self.root,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,

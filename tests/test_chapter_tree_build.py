@@ -155,7 +155,7 @@ def test_cli_round_trip_does_not_modify_document_ir(tmp_path):
     before = source.read_bytes()
     output = tmp_path / "tree-output"
     result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "build_chapter_tree.py"),
+        [sys.executable, str(ROOT / "scripts" / "offline" / "build_chapter_tree.py"),
          "--input", str(source), "--output", str(output), "--mode", "native"],
         cwd=ROOT, text=True, capture_output=True, check=True,
     )

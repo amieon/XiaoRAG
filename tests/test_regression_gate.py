@@ -109,7 +109,7 @@ def test_cli_runs_tests_and_blocks_with_exit_code_three(tmp_path):
                       encoding="utf-8")
     report_path = tmp_path / "gate.json"
     blocked = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "regression_gate.py"),
+        [sys.executable, str(ROOT / "scripts" / "feedback" / "regression_gate.py"),
          "--test-command", f"{sys.executable} -c pass",
          "--issue-checks", str(issues), "--report", str(report_path)],
         capture_output=True, text=True,
@@ -119,7 +119,7 @@ def test_cli_runs_tests_and_blocks_with_exit_code_three(tmp_path):
 
     issues.write_text(json.dumps([{"issue_id": "issue_1", "resolved": True}]), encoding="utf-8")
     passed = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "regression_gate.py"),
+        [sys.executable, str(ROOT / "scripts" / "feedback" / "regression_gate.py"),
          "--test-command", f"{sys.executable} -c pass",
          "--issue-checks", str(issues)],
         capture_output=True, text=True,

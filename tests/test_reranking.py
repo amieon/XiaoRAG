@@ -96,7 +96,7 @@ def test_rerank_rejects_duplicate_units_and_nonfinite_scores():
 
 
 def test_interactive_uses_rrf_top30_before_final_reranked_top10(capsys):
-    namespace = runpy.run_path(str(ROOT / "scripts" / "query_pgvector_hybrid.py"))
+    namespace = runpy.run_path(str(ROOT / "scripts" / "debug" / "query_pgvector_hybrid.py"))
 
     class Session:
         schema = "retrieval_exp01"

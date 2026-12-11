@@ -163,7 +163,7 @@ def test_export_cli_round_trip(tmp_path):
     policy.write_text(json.dumps(SECURITY, ensure_ascii=False), encoding="utf-8")
     output = tmp_path / "out"
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts" / "export_retrieval_units.py"),
+        sys.executable, str(ROOT / "scripts" / "offline" / "export_retrieval_units.py"),
         "--input", str(source), "--security", str(policy),
         "--producer", "chapter_tree", "--output", str(output),
     ], cwd=ROOT, text=True, capture_output=True, check=True)
@@ -225,7 +225,7 @@ def test_export_cli_batch_uses_only_passed_nonempty_documents_and_merges(tmp_pat
 
     output = tmp_path / "retrieval-batch"
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts" / "export_retrieval_units.py"),
+        sys.executable, str(ROOT / "scripts" / "offline" / "export_retrieval_units.py"),
         "--input", str(source), "--security", str(policy),
         "--producer", "chapter_tree", "--output", str(output),
     ], cwd=ROOT, text=True, capture_output=True)
@@ -289,7 +289,7 @@ def test_export_cli_precomputes_content_addressed_vectors_offline_and_deduplicat
     environment["FAKE_MODEL_LOG"] = str(model_log)
     output = tmp_path / "vectorized"
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts" / "export_retrieval_units.py"),
+        sys.executable, str(ROOT / "scripts" / "offline" / "export_retrieval_units.py"),
         "--input", str(source), "--security", str(policy),
         "--producer", "chapter_tree", "--output", str(output),
         "--model", "offline-export-test-model", "--device", "cpu", "--batch-size", "8",
@@ -343,7 +343,7 @@ def test_pure_asset_document_exports_merges_and_publishes_without_text_vectors(t
     (tmp_path / "assets/figure-1.png").write_bytes(b"real-image-bytes")
 
     spec = importlib.util.spec_from_file_location(
-        "pure_asset_export", ROOT / "scripts" / "export_retrieval_units.py",
+        "pure_asset_export", ROOT / "scripts" / "offline" / "export_retrieval_units.py",
     )
     exporter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(exporter)

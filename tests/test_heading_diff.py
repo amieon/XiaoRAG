@@ -138,7 +138,7 @@ def test_cli_json_output_and_no_overwrite(tmp_path):
     new = write_rows(tmp_path / "new.jsonl", [row("b1", "new", label="heading", heading_level=1)])
     output = tmp_path / "report.json"
     command = [
-        sys.executable, str(ROOT / "scripts" / "diff_heading_predictions.py"),
+        sys.executable, str(ROOT / "scripts" / "debug" / "diff_heading_predictions.py"),
         "--old", str(old), "--new", str(new), "--json", "--output", str(output),
     ]
     completed = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=True)

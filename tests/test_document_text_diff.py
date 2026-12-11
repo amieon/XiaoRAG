@@ -107,7 +107,7 @@ def test_cli_text_json_output_and_inputs_read_only(tmp_path):
     before = [old.read_bytes(), new.read_bytes()]
     text_output = tmp_path / "全文.diff"
     command = [
-        sys.executable, str(ROOT / "scripts" / "diff_document_texts.py"),
+        sys.executable, str(ROOT / "scripts" / "debug" / "diff_document_texts.py"),
         "--old", str(old), "--new", str(new),
     ]
     completed = subprocess.run(

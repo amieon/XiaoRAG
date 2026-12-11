@@ -87,7 +87,7 @@ def test_recent_diff_cli_json_filter_and_output_file(tmp_path):
     publish_version(write_export(tmp_path, "v1", [(["章节"], ["新正文"])], source), store)
     output = tmp_path / "report.json"
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts" / "diff_recent_versions.py"),
+        sys.executable, str(ROOT / "scripts" / "debug" / "diff_recent_versions.py"),
         "--store", str(store), "--document", str(source), "--json", "--output", str(output),
     ], cwd=ROOT, text=True, capture_output=True, check=True)
     stdout = json.loads(completed.stdout)
@@ -107,7 +107,7 @@ def test_recent_diff_requires_two_versions_and_refuses_writing_into_store(tmp_pa
     with pytest.raises(ValueError, match="no_document_with_two_revisions"):
         diff_recent_versions(store)
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts" / "diff_recent_versions.py"),
+        sys.executable, str(ROOT / "scripts" / "debug" / "diff_recent_versions.py"),
         "--store", str(store), "--output", str(store / "report.json"),
     ], cwd=ROOT, text=True, capture_output=True)
     assert completed.returncode != 0

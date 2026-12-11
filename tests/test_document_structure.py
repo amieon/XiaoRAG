@@ -12,7 +12,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "scripts" / "offline"))
 import classify_headings
 from chapter_tree.heading_classifier import (
     HeadingExample, heading_input_fingerprint, load_heading_examples,

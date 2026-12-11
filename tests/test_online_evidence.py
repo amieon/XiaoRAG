@@ -410,7 +410,7 @@ def test_index_fingerprint_is_stable_content_addressed_and_verifies_assets(tmp_p
 
 
 def test_task_context_cli_uses_env_dsn_and_runtime_principal(monkeypatch, capsys, tmp_path):
-    namespace = runpy.run_path(str(ROOT / "scripts" / "query_task_context.py"))
+    namespace = runpy.run_path(str(ROOT / "scripts" / "online" / "query_task_context.py"))
     session = FakeSession([text_unit("u1", "可访问正文")])
     connections = []
 
@@ -440,7 +440,7 @@ def test_task_context_cli_uses_env_dsn_and_runtime_principal(monkeypatch, capsys
 def test_task_context_cli_can_save_forbidden_result_and_return_exit_code_3(
     monkeypatch, capsys, tmp_path,
 ):
-    namespace = runpy.run_path(str(ROOT / "scripts" / "query_task_context.py"))
+    namespace = runpy.run_path(str(ROOT / "scripts" / "online" / "query_task_context.py"))
     session = FakeSession([text_unit("u1", "正文")])
     output = tmp_path / "result/context.json"
     monkeypatch.setenv("PGVECTOR_DSN", "secret")

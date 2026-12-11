@@ -48,7 +48,7 @@ def test_python_batch_continues_after_failure_and_resumes_completed_documents(tm
     )
     output = tmp_path / "输出"
     command = [
-        sys.executable, str(ROOT / "scripts" / "build_chunks_batch.py"),
+        sys.executable, str(ROOT / "scripts" / "offline" / "build_chunks_batch.py"),
         "--input", str(source), "--predictions", str(predictions),
         "--output-root", str(output), "--mode", "hybrid",
     ]
@@ -104,7 +104,7 @@ def test_python_batch_allows_empty_or_fully_excluded_ir_without_predictions(tmp_
     predictions.write_text("", encoding="utf-8")
     output = tmp_path / "输出"
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts" / "build_chunks_batch.py"),
+        sys.executable, str(ROOT / "scripts" / "offline" / "build_chunks_batch.py"),
         "--input", str(source), "--predictions", str(predictions),
         "--output-root", str(output), "--mode", "hybrid",
     ], cwd=ROOT, text=True, capture_output=True)
@@ -124,7 +124,7 @@ def test_native_fixed_batch_needs_no_predictions_and_reuses_its_own_checkpoint(t
     document_id = write_document(source, "原生文档", "第二章 编号文本不提升为标题")
     output = tmp_path / "native-output"
     command = [
-        sys.executable, str(ROOT / "scripts" / "build_chunks_batch.py"),
+        sys.executable, str(ROOT / "scripts" / "offline" / "build_chunks_batch.py"),
         "--input", str(source), "--output-root", str(output),
         "--structure-strategy", "native_fixed",
     ]
@@ -172,7 +172,7 @@ def test_batch_checkpoint_detects_changed_asset_bytes_at_same_path(tmp_path):
     asset.write_bytes(b"first-image-bytes")
     output = tmp_path / "asset-output"
     command = [
-        sys.executable, str(ROOT / "scripts" / "build_chunks_batch.py"),
+        sys.executable, str(ROOT / "scripts" / "offline" / "build_chunks_batch.py"),
         "--input", str(source), "--output-root", str(output),
         "--structure-strategy", "native_fixed",
     ]

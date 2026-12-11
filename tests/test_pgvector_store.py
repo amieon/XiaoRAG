@@ -164,7 +164,7 @@ def test_schema_identifier_and_model_mismatch_fail_closed():
 
 
 def test_interactive_top10_loads_model_once_and_never_prints_dsn(capsys):
-    namespace = runpy.run_path(str(ROOT / "scripts" / "query_pgvector_top10.py"))
+    namespace = runpy.run_path(str(ROOT / "scripts" / "debug" / "query_pgvector_top10.py"))
     function_globals = namespace["interactive_search"].__globals__
     connection = FakeConnection()
     model_calls, query_calls = [], []

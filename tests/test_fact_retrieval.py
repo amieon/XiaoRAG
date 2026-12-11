@@ -274,7 +274,7 @@ def test_fact_export_cli_preserves_inputs_and_writes_complete_manifest(tmp_path)
     before = {path: path.read_bytes() for path in (units, parents, extraction / "facts.jsonl", extraction / "evidence.jsonl")}
     output = tmp_path / "fact-export"
     completed = subprocess.run([
-        sys.executable, str(ROOT / "scripts" / "export_fact_retrieval_units.py"),
+        sys.executable, str(ROOT / "scripts" / "offline" / "export_fact_retrieval_units.py"),
         "--extraction", str(extraction), "--units", str(units), "--output", str(output),
     ], cwd=ROOT, text=True, capture_output=True, check=True)
     manifest = json.loads(completed.stdout)
@@ -285,7 +285,7 @@ def test_fact_export_cli_preserves_inputs_and_writes_complete_manifest(tmp_path)
 
 
 def test_task_context_cli_passes_fact_source_into_real_service(monkeypatch, capsys, tmp_path):
-    namespace = runpy.run_path(str(ROOT / "scripts" / "query_task_context.py"))
+    namespace = runpy.run_path(str(ROOT / "scripts" / "online" / "query_task_context.py"))
     session = FakeSession(adapted())
     monkeypatch.setenv("PGVECTOR_DSN", "secret")
     monkeypatch.setattr(sys, "argv", [
@@ -307,7 +307,7 @@ def test_task_context_cli_passes_fact_source_into_real_service(monkeypatch, caps
 
 
 def test_online_cli_parsers_default_to_knowledge_units_and_accept_facts():
-    chat = runpy.run_path(str(ROOT / "scripts" / "chat_document.py"))["build_parser"]()
+    chat = runpy.run_path(str(ROOT / "scripts" / "online" / "chat_document.py"))["build_parser"]()
     common = [
         "--index", "index", "--schema", "retrieval", "--principal", "group:dev",
         "--base-url", "http://localhost/v1", "--model", "test",
@@ -315,7 +315,7 @@ def test_online_cli_parsers_default_to_knowledge_units_and_accept_facts():
     assert chat.parse_args(common).evidence_source == "knowledge_units"
     assert chat.parse_args([*common, "--evidence-source", "facts"]).evidence_source == "facts"
 
-    query = runpy.run_path(str(ROOT / "scripts" / "query_task_context.py"))["build_parser"]()
+    query = runpy.run_path(str(ROOT / "scripts" / "online" / "query_task_context.py"))["build_parser"]()
     common = ["--index", "index", "--schema", "retrieval", "--query", "问题"]
     assert query.parse_args(common).evidence_source == "knowledge_units"
     assert query.parse_args([*common, "--evidence-source", "facts"]).evidence_source == "facts"

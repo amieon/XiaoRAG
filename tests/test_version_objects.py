@@ -105,7 +105,7 @@ def test_write_versions_cli_writes_and_compares(tmp_path):
     }, ensure_ascii=False), encoding="utf-8")
     output = tmp_path / "versions.json"
     first = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "write_versions.py"),
+        [sys.executable, str(ROOT / "scripts" / "versions" / "write_versions.py"),
          "--document-ir", str(document_ir), "--output", str(output)],
         capture_output=True, text=True,
     )
@@ -120,7 +120,7 @@ def test_write_versions_cli_writes_and_compares(tmp_path):
         "pages": [],
     }, ensure_ascii=False), encoding="utf-8")
     second = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "write_versions.py"),
+        [sys.executable, str(ROOT / "scripts" / "versions" / "write_versions.py"),
          "--document-ir", str(changed), "--output", str(tmp_path / "versions2.json"),
          "--compare", str(output)],
         capture_output=True, text=True,

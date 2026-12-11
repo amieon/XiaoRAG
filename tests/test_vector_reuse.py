@@ -132,7 +132,7 @@ def test_batch_export_passes_exported_documents_as_reuse_sources(tmp_path, monke
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(
-        "export_retrieval_units", ROOT / "scripts" / "export_retrieval_units.py",
+        "export_retrieval_units", ROOT / "scripts" / "offline" / "export_retrieval_units.py",
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

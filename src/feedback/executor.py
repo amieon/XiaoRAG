@@ -138,14 +138,14 @@ def plan_update(update: Mapping[str, Any]) -> dict[str, Any]:
             }
         if action == "rebuild_units":
             command = (
-                f"python scripts/build_chunks.py --input {scope['document_ir']} "
+                f"python scripts/offline/build_chunks.py --input {scope['document_ir']} "
                 f"--output {scope['chunks_out']}"
             )
         else:
             command = (
-                f"python scripts/export_retrieval_units.py --input {scope['chunks']} "
+                f"python scripts/offline/export_retrieval_units.py --input {scope['chunks']} "
                 f"--output {scope['export_dir']} && "
-                f"python scripts/build_retrieval_index.py --export {scope['export_dir']} "
+                f"python scripts/offline/build_retrieval_index.py --export {scope['export_dir']} "
                 f"--output {scope['index_dir']}"
             )
         return {"action": action, "mode": "planned", "command": command, "reason": None}
