@@ -13,12 +13,20 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from doc_parser.table_structure import parse_table_text
 from hybrid_retrieval.index import build_index, query_index
+from hybrid_retrieval.search_corpus import prepare_search_corpus
 from hybrid_retrieval.table_rows import (
     TABLE_ROW_DERIVATION,
     TABLE_ROW_ORIGIN,
     TABLE_ROW_SCHEMA,
     table_row_records,
 )
+
+
+def build(units, parents, embedder, index_dir, *, assets=None):
+    """测试入口：导出层先准备语料（派生＋向量＋BM25），索引层再装配。"""
+    corpus = index_dir.parent / (index_dir.name + "-corpus")
+    prepare_search_corpus(units, parents, embedder=embedder, output=corpus, assets=assets)
+    return build_index(corpus, index_dir)
 from online import EvidenceTaskService, build_query_plan, detect_conflicts, evidence_prompt_view
 
 
@@ -111,7 +119,7 @@ def test_malformed_table_structure_fails_closed():
 def test_index_builds_and_queries_table_rows(tmp_path):
     units = [table_unit()]
     index_dir = tmp_path / "index"
-    manifest = build_index(units, [], TinyEmbedder(), index_dir)
+    manifest = build(units, [], TinyEmbedder(), index_dir)
     assert manifest["table_row_count"] == 2
     assert manifest["table_row_policy"] == "derived_from_table_structure_rows_only"
     assert (index_dir / "table-rows.jsonl").is_file()

@@ -1,0 +1,282 @@
+"""检索语料：在导出层一次性完成"派生检索视图 + 预计算向量 + 构建 BM25"。
+
+分工：
+- 导出层（`scripts/export_retrieval_units.py`、`scripts/export_fact_retrieval_units.py`）
+  调用本模块产出自包含语料目录。
+- 索引层（`hybrid_retrieval.index.build_index`）只把语料装配成稠密矩阵与清单，
+  不派生检索视图、不重新编码、不加载模型。
+- 派生视图（表格行、图题代理）由检索单元确定性重算，但它们只落在语料目录里，
+  不进入版本库快照；版本发布仍只消费 units／parents／assets 三件套。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Sequence
+
+from .assets import copy_materialized_assets
+from .bm25 import build_bm25, load_bm25, save_bm25
+from .embedding import attach_content_addressed_vectors, text_content_hash
+from .table_rows import table_row_records
+from .tokenizer import TOKENIZER_VERSION
+
+
+ASSET_SEARCH_SCHEMA = "retrieval-asset-search.v1"
+CORPUS_SCHEMA = "search-corpus.v1"
+UNITS_FILE = "retrieval-units.jsonl"
+FACTS_FILE = "retrieval-facts.jsonl"
+PARENTS_FILE = "retrieval-parents.jsonl"
+ASSETS_FILE = "retrieval-assets.jsonl"
+ASSET_SEARCH_FILE = "retrieval-asset-search.jsonl"
+TABLE_ROWS_FILE = "retrieval-table-rows.jsonl"
+BM25_FILE = "bm25-index.json"
+
+SEARCH_RECORD_SCHEMAS = (
+    "retrieval-unit.v1", "retrieval-fact.v1",
+    ASSET_SEARCH_SCHEMA, "retrieval-table-row.v1",
+)
+
+
+def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
+    records = []
+    with Path(path).open("r", encoding="utf-8-sig") as handle:
+        for line_no, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"invalid_jsonl_line:{line_no}") from exc
+            if not isinstance(value, dict):
+                raise ValueError(f"jsonl_record_requires_object:{line_no}")
+            records.append(value)
+    return records
+
+
+def write_json(path: str | Path, value: Any) -> None:
+    Path(path).write_text(
+        json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8",
+    )
+
+
+def write_jsonl(path: str | Path, records: Sequence[dict[str, Any]]) -> None:
+    Path(path).write_text("".join(
+        json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n" for record in records
+    ), encoding="utf-8")
+
+
+def asset_search_records(assets: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """图题是带来源的文本代理，不改写图片空 body_text，也不编码无题注图片。"""
+    result = []
+    for asset in assets:
+        if asset.get("schema_version") != "retrieval-asset.v1":
+            raise ValueError("corpus_requires_retrieval-asset.v1")
+        asset_id = asset.get("asset_unit_id")
+        if not isinstance(asset_id, str) or not asset_id:
+            raise ValueError("corpus_asset_unit_id_required")
+        if not isinstance(asset.get("asset_refs"), list) or not asset["asset_refs"]:
+            raise ValueError("corpus_asset_refs_required")
+        search_text = asset.get("search_text")
+        if search_text is None:
+            if asset.get("search_text_indexed") is True:
+                raise ValueError("corpus_asset_search_text_missing")
+            continue
+        if not isinstance(search_text, str) or not search_text.strip():
+            raise ValueError("corpus_asset_search_text_must_be_nonempty")
+        sources = asset.get("search_text_sources")
+        if asset.get("search_text_origin") != "explicit_caption" or not isinstance(sources, list) or not sources:
+            raise ValueError("corpus_asset_search_text_requires_explicit_caption_provenance")
+        if any(not isinstance(source, dict) or not source.get("caption_block_id") for source in sources):
+            raise ValueError("corpus_asset_caption_source_invalid")
+        context = asset.get("context_prefix", "")
+        if not isinstance(context, str):
+            raise ValueError("corpus_asset_context_prefix_requires_string")
+        embedding_text = context + ("\n\n" if context else "") + search_text.strip()
+        result.append({
+            "schema_version": ASSET_SEARCH_SCHEMA,
+            "unit_id": asset_id + ":caption",
+            "asset_unit_id": asset_id,
+            "source_unit_id": asset.get("unit_id"),
+            "document_id": asset.get("document_id"),
+            "parent_id": asset.get("parent_id"),
+            "source_parent_id": asset.get("source_parent_id"),
+            "embedding_text": embedding_text,
+            "body_text": asset.get("body_text", ""),
+            "search_text": search_text.strip(),
+            "search_text_origin": "explicit_caption",
+            "search_text_sources": sources,
+            "title_path": asset.get("title_path", []),
+            "clause_path": asset.get("clause_path", []),
+            "source_refs": asset.get("source_refs", []),
+            "page_numbers": asset.get("page_numbers", []),
+            "security": asset.get("security"),
+            "asset_refs": asset["asset_refs"],
+            "content_kinds": asset.get("content_kinds", []),
+            "quality_status": asset.get("quality_status", "unknown"),
+            "quality": asset.get("quality"),
+            "page_contexts": asset.get("page_contexts", []),
+            # 与 units／表格行一样按 embedding_text 计算，供内容寻址向量绑定与索引装配复核。
+            "content_hash": text_content_hash(embedding_text),
+        })
+    return result
+
+
+def derive_search_views(
+    units: Sequence[dict[str, Any]], assets: Sequence[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """由检索单元与资产记录派生图题代理与表格行记录；两者都是纯函数派生。"""
+    return asset_search_records(list(assets or [])), table_row_records(units)
+
+
+def search_records(
+    units: Sequence[dict[str, Any]],
+    asset_search: Sequence[dict[str, Any]],
+    table_rows: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """全部可检索记录；顺序即稠密矩阵与 BM25 的行顺序。"""
+    return [*units, *asset_search, *table_rows]
+
+
+def vectorize_records(
+    records: Sequence[dict[str, Any]], embedder, output: str | Path,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """对全部检索记录做内容寻址向量化；同正文只编码一次。"""
+    return attach_content_addressed_vectors(records, embedder, output)
+
+
+def build_corpus_bm25(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    return build_bm25(records)
+
+
+def split_search_records(
+    records: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """向量化后按 schema 拆回三类，保持原顺序。"""
+    units: list[dict[str, Any]] = []
+    asset_search: list[dict[str, Any]] = []
+    table_rows: list[dict[str, Any]] = []
+    for record in records:
+        schema = record.get("schema_version")
+        if schema in ("retrieval-unit.v1", "retrieval-fact.v1"):
+            units.append(record)
+        elif schema == ASSET_SEARCH_SCHEMA:
+            asset_search.append(record)
+        elif schema == "retrieval-table-row.v1":
+            table_rows.append(record)
+        else:
+            raise ValueError(f"corpus_unsupported_search_record_schema:{schema}")
+    return units, asset_search, table_rows
+
+
+def write_search_corpus(
+    output: str | Path, *,
+    units: Sequence[dict[str, Any]],
+    parents: Sequence[dict[str, Any]],
+    assets: Sequence[dict[str, Any]],
+    asset_search: Sequence[dict[str, Any]],
+    table_rows: Sequence[dict[str, Any]],
+    bm25: dict[str, Any] | None,
+    units_file: str = UNITS_FILE,
+) -> None:
+    output = Path(output)
+    write_jsonl(output / units_file, units)
+    write_jsonl(output / PARENTS_FILE, parents)
+    write_jsonl(output / ASSETS_FILE, assets)
+    write_jsonl(output / ASSET_SEARCH_FILE, asset_search)
+    write_jsonl(output / TABLE_ROWS_FILE, table_rows)
+    if bm25 is not None:
+        save_bm25(output / BM25_FILE, bm25)
+
+
+def _read_optional(path: Path) -> list[dict[str, Any]]:
+    return read_jsonl(path) if path.is_file() else []
+
+
+def read_search_corpus(export_dir: str | Path) -> dict[str, Any]:
+    """读取语料目录；不派生、不编码，供索引层装配。"""
+    root = Path(export_dir).resolve()
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError("corpus_manifest_missing")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(manifest, dict):
+        raise ValueError("corpus_manifest_requires_object")
+    units_path, facts_path = root / UNITS_FILE, root / FACTS_FILE
+    if units_path.is_file() == facts_path.is_file():
+        raise ValueError("corpus_requires_exactly_one_unit_file")
+    units_file = UNITS_FILE if units_path.is_file() else FACTS_FILE
+    units = read_jsonl(root / units_file)
+    parents_path = root / PARENTS_FILE
+    if not parents_path.is_file():
+        raise ValueError("corpus_parents_missing")
+    bm25_path = root / BM25_FILE
+    bm25 = load_bm25(bm25_path) if bm25_path.is_file() else None
+    if bm25 is not None and bm25.get("tokenizer") != TOKENIZER_VERSION:
+        raise ValueError("corpus_bm25_tokenizer_mismatch")
+    return {
+        "root": root,
+        "manifest": manifest,
+        "units_file": units_file,
+        "units": units,
+        "parents": read_jsonl(parents_path),
+        "assets": _read_optional(root / ASSETS_FILE),
+        "asset_search": _read_optional(root / ASSET_SEARCH_FILE),
+        "table_rows": _read_optional(root / TABLE_ROWS_FILE),
+        "bm25": bm25,
+    }
+
+
+def verify_bm25_order(bm25: dict[str, Any], records: Sequence[dict[str, Any]]) -> None:
+    """BM25 的行顺序必须与稠密矩阵一致，否则两路融合会错位。"""
+    expected = [record.get("unit_id") for record in records]
+    if bm25.get("unit_ids") != expected:
+        raise ValueError("corpus_bm25_record_order_mismatch")
+
+
+def prepare_search_corpus(
+    units: Sequence[dict[str, Any]],
+    parents: Sequence[dict[str, Any]],
+    *,
+    embedder,
+    output: str | Path,
+    assets: Sequence[dict[str, Any]] | None = None,
+    asset_root: str | Path | None = None,
+    units_file: str = UNITS_FILE,
+) -> dict[str, Any]:
+    """把检索单元加工成可建索引的语料目录；导出脚本与测试共用同一入口。
+
+    一次完成：派生图题代理与表格行记录、对全部检索记录做内容寻址向量化、
+    构建 BM25，并写出自包含语料目录。索引层只装配这里的产物。
+    """
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    assets = list(assets or [])
+    if assets:
+        if asset_root is None:
+            raise ValueError("corpus_asset_root_required_for_materialized_files")
+        copy_materialized_assets(assets, asset_root, output)
+    asset_search, table_rows = derive_search_views(units, assets)
+    records = search_records(units, asset_search, table_rows)
+    vectorization: dict[str, Any] = {}
+    vectorization_performed = embedder is not None and bool(records)
+    if vectorization_performed:
+        records, vectorization = vectorize_records(records, embedder, output)
+        units, asset_search, table_rows = split_search_records(records)
+    bm25 = build_corpus_bm25(records) if records else None
+    write_search_corpus(
+        output, units=units, parents=parents, assets=assets,
+        asset_search=asset_search, table_rows=table_rows, bm25=bm25,
+        units_file=units_file,
+    )
+    manifest = {
+        "schema_version": CORPUS_SCHEMA,
+        "unit_count": len(units), "parent_count": len(parents),
+        "asset_unit_count": len(assets), "asset_search_count": len(asset_search),
+        "table_row_count": len(table_rows), "search_record_count": len(records),
+        "bm25_performed": bm25 is not None,
+        "embedding_field": "embedding_text",
+        "vectorization_performed": vectorization_performed,
+        **vectorization,
+    }
+    write_json(output / "manifest.json", manifest)
+    return manifest

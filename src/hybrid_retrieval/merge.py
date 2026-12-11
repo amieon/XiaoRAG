@@ -9,7 +9,15 @@ from typing import Any, Sequence
 
 from .adapter import PRODUCERS
 from .assets import copy_materialized_assets
-from .index import read_jsonl
+from .search_corpus import (
+    ASSET_SEARCH_FILE,
+    ASSET_SEARCH_SCHEMA,
+    TABLE_ROWS_FILE,
+    build_corpus_bm25,
+    read_jsonl,
+    write_json,
+    write_search_corpus,
+)
 from document_identity import DOCUMENT_IDENTITY_SCHEME
 
 
@@ -17,13 +25,7 @@ MERGE_SCHEMA = "retrieval-merge.v1"
 
 
 def _write_json(path: Path, value: Any) -> None:
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-
-
-def _write_jsonl(path: Path, records: Sequence[dict[str, Any]]) -> None:
-    path.write_text("".join(
-        json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n" for record in records
-    ), encoding="utf-8")
+    write_json(path, value)
 
 
 def _required_string(record: dict, key: str, error: str) -> str:
@@ -49,6 +51,8 @@ def merge_retrieval_exports(
     units: list[dict[str, Any]] = []
     parents: list[dict[str, Any]] = []
     assets: list[dict[str, Any]] = []
+    asset_search: list[dict[str, Any]] = []
+    table_rows: list[dict[str, Any]] = []
     asset_inputs: list[tuple[list[dict[str, Any]], Path]] = []
     input_summaries = []
     document_producers = set()
@@ -79,6 +83,10 @@ def merge_retrieval_exports(
         current_parents = read_jsonl(parents_path)
         assets_path = directory / "retrieval-assets.jsonl"
         current_assets = read_jsonl(assets_path) if assets_path.is_file() else []
+        asset_search_path = directory / ASSET_SEARCH_FILE
+        current_asset_search = read_jsonl(asset_search_path) if asset_search_path.is_file() else []
+        table_rows_path = directory / TABLE_ROWS_FILE
+        current_table_rows = read_jsonl(table_rows_path) if table_rows_path.is_file() else []
         if not current_units and not current_assets:
             raise ValueError(f"merge_empty_units_and_assets:{directory}")
         if (current_units and not current_parents) or any(record.get("parent_id") is not None for record in current_units):
@@ -102,6 +110,24 @@ def merge_retrieval_exports(
             _required_string(record, "parent_id", "merge_parent_id_required")
         if manifest.get("asset_unit_count", 0) != len(current_assets):
             raise ValueError(f"merge_manifest_asset_count_mismatch:{directory}")
+        if manifest.get("asset_search_count", len(current_asset_search)) != len(current_asset_search):
+            raise ValueError(f"merge_manifest_asset_search_count_mismatch:{directory}")
+        if manifest.get("table_row_count", len(current_table_rows)) != len(current_table_rows):
+            raise ValueError(f"merge_manifest_table_row_count_mismatch:{directory}")
+        for record in current_asset_search:
+            if record.get("schema_version") != ASSET_SEARCH_SCHEMA:
+                raise ValueError("merge_requires_retrieval-asset-search.v1")
+            if record.get("document_id") != document_id:
+                raise ValueError("merge_asset_search_document_mismatch")
+            _required_string(record, "unit_id", "merge_asset_search_unit_id_required")
+            _required_string(record, "embedding_text", "merge_asset_search_embedding_text_required")
+        for record in current_table_rows:
+            if record.get("schema_version") != "retrieval-table-row.v1":
+                raise ValueError("merge_requires_retrieval-table-row.v1")
+            if record.get("document_id") != document_id:
+                raise ValueError("merge_table_row_document_mismatch")
+            _required_string(record, "unit_id", "merge_table_row_unit_id_required")
+            _required_string(record, "embedding_text", "merge_table_row_embedding_text_required")
         for record in current_assets:
             if record.get("schema_version") != "retrieval-asset.v1":
                 raise ValueError("merge_requires_retrieval-asset.v1")
@@ -111,12 +137,15 @@ def merge_retrieval_exports(
             if not record.get("asset_refs"):
                 raise ValueError("merge_asset_refs_required")
 
+        current_records = [*current_units, *current_asset_search, *current_table_rows]
         has_vectors = manifest.get("vectorization_performed") is True
-        if has_vectors != (bool(current_units) and all(isinstance(record.get("vector_ref"), dict) for record in current_units)):
+        if has_vectors != (bool(current_records) and all(
+            isinstance(record.get("vector_ref"), dict) for record in current_records
+        )):
             raise ValueError("merge_vectorization_manifest_or_refs_mismatch")
         # 纯资产文档没有文本向量，属于合法的“无向量负载”，不与普通文本
         # 文档的未向量化状态混为一谈；后者仍通过 mixed-state 检查拒绝。
-        if current_units:
+        if current_records:
             vectorization_states.append(has_vectors)
         if has_vectors:
             model = _required_string(manifest, "embedding_model", "merge_embedding_model_required")
@@ -125,7 +154,7 @@ def merge_retrieval_exports(
                 raise ValueError("merge_embedding_dimension_invalid")
             embedding_models.add(model)
             embedding_dimensions.add(dimension)
-            for record in current_units:
+            for record in current_records:
                 ref = record["vector_ref"]
                 vector_id = _required_string(ref, "vector_id", "merge_vector_id_required")
                 relative = _required_string(ref, "path", "merge_vector_path_required")
@@ -146,12 +175,16 @@ def merge_retrieval_exports(
         units.extend(current_units)
         parents.extend(current_parents)
         assets.extend(current_assets)
+        asset_search.extend(current_asset_search)
+        table_rows.extend(current_table_rows)
         asset_inputs.append((current_assets, directory))
         input_summaries.append({
             "path": str(directory), "document_id": document_id, "producer": producer,
             "source_chunks_sha256": manifest.get("source_chunks_sha256"),
             "unit_count": len(current_units), "parent_count": len(current_parents),
             "asset_unit_count": len(current_assets),
+            "asset_search_count": len(current_asset_search),
+            "table_row_count": len(current_table_rows),
         })
 
     if any(vectorization_states) and not all(vectorization_states):
@@ -159,11 +192,13 @@ def merge_retrieval_exports(
     if len(embedding_models) > 1 or len(embedding_dimensions) > 1:
         raise ValueError("merge_mixed_embedding_model_or_dimension")
 
-    # unit 与 parent 共用命中装配命名空间，跨类型 ID 冲突也拒绝。
+    # unit、parent 与派生检索记录共用命中装配命名空间，跨类型 ID 冲突也拒绝。
     seen: dict[str, str] = {}
     for kind, records, key in (
         ("unit", units, "unit_id"), ("parent", parents, "parent_id"),
         ("asset", assets, "asset_unit_id"),
+        ("asset_search", asset_search, "unit_id"),
+        ("table_row", table_rows, "unit_id"),
     ):
         for record in records:
             record_id = record[key]
@@ -196,12 +231,18 @@ def merge_retrieval_exports(
         producer: sum(item["producer"] == producer for item in input_summaries)
         for producer in sorted(PRODUCERS) if any(item["producer"] == producer for item in input_summaries)
     }
+    merged_records = [*units, *asset_search, *table_rows]
+    bm25 = build_corpus_bm25(merged_records) if merged_records else None
     manifest = {
         "schema_version": MERGE_SCHEMA, "merge_complete": True,
         "input_count": len(input_summaries), "document_count": len({item["document_id"] for item in input_summaries}),
         "producer_document_count": len(input_summaries), "producer_counts": producer_counts,
         "unit_count": len(units), "parent_count": len(parents),
         "asset_unit_count": len(assets),
+        "asset_search_count": len(asset_search),
+        "table_row_count": len(table_rows),
+        "search_record_count": len(merged_records),
+        "bm25_performed": bm25 is not None,
         "records_rewritten": False, "embedding_field": "embedding_text",
         "vectorization_performed": bool(vectorization_states and vectorization_states[0]),
         "inputs": input_summaries,
@@ -223,8 +264,9 @@ def merge_retrieval_exports(
         for current_assets, directory in asset_inputs
     ]
     manifest["asset_file_count"] = sum(item["asset_file_count"] for item in asset_manifests)
-    _write_jsonl(output / "retrieval-units.jsonl", units)
-    _write_jsonl(output / "retrieval-parents.jsonl", parents)
-    _write_jsonl(output / "retrieval-assets.jsonl", assets)
+    write_search_corpus(
+        output, units=units, parents=parents, assets=assets,
+        asset_search=asset_search, table_rows=table_rows, bm25=bm25,
+    )
     _write_json(output / "manifest.json", manifest)
     return manifest

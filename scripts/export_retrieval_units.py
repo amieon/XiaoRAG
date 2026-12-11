@@ -15,8 +15,16 @@ sys.path.insert(0, str(ROOT / "src"))
 from doc_chunking.engine import read_source_snapshot
 from hybrid_retrieval.adapter import PRODUCERS, adapt_structural_chunks
 from hybrid_retrieval.assets import copy_materialized_assets, materialize_assets
-from hybrid_retrieval.embedding import SentenceTransformerEmbedder, attach_content_addressed_vectors
+from hybrid_retrieval.embedding import SentenceTransformerEmbedder
 from hybrid_retrieval.merge import merge_retrieval_exports
+from hybrid_retrieval.search_corpus import (
+    build_corpus_bm25,
+    derive_search_views,
+    search_records,
+    split_search_records,
+    vectorize_records,
+    write_search_corpus,
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -29,12 +37,6 @@ def _sha256_file(path: Path) -> str:
 
 def _write_json(path: Path, value) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-
-
-def _write_jsonl(path: Path, records) -> None:
-    path.write_text("".join(
-        json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n" for record in records
-    ), encoding="utf-8")
 
 
 def _read_chunks(path: Path) -> tuple[bytes, list[dict]]:
@@ -81,15 +83,23 @@ def _export_chunks(
     if _sha256_file(snapshot_target) != source_metadata["source_sha256"]:
         raise ValueError("exported_source_snapshot_hash_mismatch")
     units = result["retrieval_units"]
+    assets = result["asset_units"]
+    # 派生检索视图在导出层一次性完成：图题代理与表格行都是检索单元的确定性派生，
+    # 索引层只装配，不再重算。
+    asset_search, table_rows = derive_search_views(units, assets)
+    records = search_records(units, asset_search, table_rows)
     vectorization = {}
-    # 纯资产文档没有可编码文本；即使调用者提供了嵌入模型，也不能对空列表
-    # 编码或伪造一条空字符串向量。普通文本单元仍全部需要预计算向量。
-    vectorization_performed = embedder is not None and bool(units)
+    # 纯资产且无题注的文档没有可编码文本；即使调用者提供了嵌入模型，也不能对空列表
+    # 编码或伪造一条空字符串向量。有可检索记录时全部记录都需要预计算向量。
+    vectorization_performed = embedder is not None and bool(records)
     if vectorization_performed:
-        units, vectorization = attach_content_addressed_vectors(units, embedder, output)
-    _write_jsonl(output / "retrieval-units.jsonl", units)
-    _write_jsonl(output / "retrieval-parents.jsonl", result["parents"])
-    _write_jsonl(output / "retrieval-assets.jsonl", result["asset_units"])
+        records, vectorization = vectorize_records(records, embedder, output)
+        units, asset_search, table_rows = split_search_records(records)
+    bm25 = build_corpus_bm25(records) if records else None
+    write_search_corpus(
+        output, units=units, parents=result["parents"], assets=assets,
+        asset_search=asset_search, table_rows=table_rows, bm25=bm25,
+    )
     manifest = {
         "schema_version": "retrieval-preparation.v1",
         "document_id": result["document_id"], "producer": result["producer"],
@@ -100,6 +110,10 @@ def _export_chunks(
         "source_chunks_sha256": hashlib.sha256(raw).hexdigest(),
         "unit_count": len(result["retrieval_units"]), "parent_count": len(result["parents"]),
         "asset_unit_count": len(result["asset_units"]),
+        "asset_search_count": len(asset_search),
+        "table_row_count": len(table_rows),
+        "search_record_count": len(records),
+        "bm25_performed": bm25 is not None,
         "asset_file_count": asset_manifest["asset_file_count"],
         "asset_manifest": asset_manifest,
         "embedding_field": "embedding_text", "vectorization_performed": vectorization_performed,
@@ -233,10 +247,16 @@ def main() -> None:
                 "document_count": merged["document_count"],
                 "unit_count": merged["unit_count"], "parent_count": merged["parent_count"],
                 "asset_unit_count": merged["asset_unit_count"],
+                "asset_search_count": merged["asset_search_count"],
+                "table_row_count": merged["table_row_count"],
+                "search_record_count": merged["search_record_count"],
                 "skipped_count": len(result["skipped_documents"]),
                 "retrieval_units": str(args.output / "merged" / "retrieval-units.jsonl"),
                 "parents": str(args.output / "merged" / "retrieval-parents.jsonl"),
                 "assets": str(args.output / "merged" / "retrieval-assets.jsonl"),
+                "asset_search": str(args.output / "merged" / "retrieval-asset-search.jsonl"),
+                "table_rows": str(args.output / "merged" / "retrieval-table-rows.jsonl"),
+                "bm25_index": str(args.output / "merged" / "bm25-index.json"),
                 "manifest": str(args.output / "batch-manifest.json"),
             }
         else:
@@ -253,7 +273,13 @@ def main() -> None:
                 "parents": str(args.output / "retrieval-parents.jsonl"),
                 "unit_count": manifest["unit_count"], "parent_count": manifest["parent_count"],
                 "asset_unit_count": manifest["asset_unit_count"],
+                "asset_search_count": manifest["asset_search_count"],
+                "table_row_count": manifest["table_row_count"],
+                "search_record_count": manifest["search_record_count"],
                 "assets": str(args.output / "retrieval-assets.jsonl"),
+                "asset_search": str(args.output / "retrieval-asset-search.jsonl"),
+                "table_rows": str(args.output / "retrieval-table-rows.jsonl"),
+                "bm25_index": str(args.output / "bm25-index.json"),
                 "status": "passed",
             }
     except (ValueError, RuntimeError, UnicodeError, OSError, json.JSONDecodeError) as exc:

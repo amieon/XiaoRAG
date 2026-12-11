@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from hybrid_retrieval.assets import materialize_assets
 from hybrid_retrieval.index import build_index
+from hybrid_retrieval.search_corpus import prepare_search_corpus
 from online import (
     EvidenceTaskService,
     build_query_plan,
@@ -23,6 +24,15 @@ from online import (
     fingerprint_index,
     validate_query_plan,
 )
+
+
+def build(units, parents, embedder, index_dir, *, assets=None, asset_root=None):
+    """测试入口：导出层先准备语料（派生＋向量＋BM25），索引层再装配。"""
+    corpus = index_dir.parent / (index_dir.name + "-corpus")
+    prepare_search_corpus(
+        units, parents, embedder=embedder, output=corpus, assets=assets, asset_root=asset_root,
+    )
+    return build_index(corpus, index_dir)
 
 
 def text_unit(
@@ -381,7 +391,7 @@ def test_index_fingerprint_is_stable_content_addressed_and_verifies_assets(tmp_p
         "security": {"allowed_principals": ["group:dev"]}, "quality_status": "pass",
     }
     index = tmp_path / "index"
-    build_index(
+    build(
         [text_unit("u1", "正文")], [], TinyEmbedder(), index,
         assets=[asset], asset_root=tmp_path / "export",
     )

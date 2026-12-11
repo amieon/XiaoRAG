@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import runpy
@@ -14,6 +15,14 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from hybrid_retrieval.hybrid import LocalBm25Session, PgvectorDenseSession
 from hybrid_retrieval.index import build_index
+from hybrid_retrieval.search_corpus import prepare_search_corpus
+
+
+def build(units, parents, embedder, index_dir, *, assets=None):
+    """测试入口：导出层先准备语料（派生＋向量＋BM25），索引层再装配。"""
+    corpus = index_dir.parent / (index_dir.name + "-corpus")
+    prepare_search_corpus(units, parents, embedder=embedder, output=corpus, assets=assets)
+    return build_index(corpus, index_dir)
 
 
 class TinyEmbedder:
@@ -31,6 +40,7 @@ def unit(uid, text):
         "title_path": ["第一章"], "clause_path": [],
         "source_refs": [{"block_id": "b1", "page_number": 1}],
         "page_numbers": [1], "security": {"classification": "internal"},
+        "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
     }
 
 
@@ -48,7 +58,7 @@ def namespace():
 
 def test_bm25_session_needs_no_database_or_embedding_model(tmp_path):
     index_dir = tmp_path / "index"
-    build_index([unit("a", "增量更新"), unit("b", "无关内容")], [], TinyEmbedder(), index_dir)
+    build([unit("a", "增量更新"), unit("b", "无关内容")], [], TinyEmbedder(), index_dir)
     with patch("hybrid_retrieval.hybrid._connect", side_effect=AssertionError("database used")), \
             patch("hybrid_retrieval.hybrid.SentenceTransformerEmbedder", side_effect=AssertionError("model loaded")):
         session = LocalBm25Session(index_dir)

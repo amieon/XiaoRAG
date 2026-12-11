@@ -145,7 +145,7 @@ def plan_update(update: Mapping[str, Any]) -> dict[str, Any]:
             command = (
                 f"python scripts/export_retrieval_units.py --input {scope['chunks']} "
                 f"--output {scope['export_dir']} && "
-                f"python scripts/build_retrieval_index.py --input {scope['export_dir']} "
+                f"python scripts/build_retrieval_index.py --export {scope['export_dir']} "
                 f"--output {scope['index_dir']}"
             )
         return {"action": action, "mode": "planned", "command": command, "reason": None}

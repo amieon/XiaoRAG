@@ -1,4 +1,8 @@
-"""统一文本与显式图题资产的本地稠密／BM25 索引构建与查询。"""
+"""统一文本与显式图题资产的本地稠密／BM25 索引装配与查询。
+
+索引层只做装配：派生检索视图、预计算向量与 BM25 都由导出层（`search_corpus`）
+一次性完成，这里不派生、不编码、不加载模型。
+"""
 from __future__ import annotations
 
 import json
@@ -7,10 +11,15 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from .bm25 import build_bm25, load_bm25, save_bm25, search_bm25
-from .embedding import search_dense
+from .bm25 import load_bm25, save_bm25, search_bm25
+from .embedding import content_addressed_vector_ref, search_dense, text_content_hash
 from .assets import copy_materialized_assets
-from .table_rows import table_row_records
+from .search_corpus import (
+    read_jsonl,
+    read_search_corpus,
+    search_records,
+    verify_bm25_order,
+)
 
 
 MANIFEST_SCHEMA = "hybrid-retrieval-index.v1"
@@ -26,86 +35,56 @@ def _write_jsonl(path: Path, records: Sequence[dict[str, Any]]) -> None:
     ), encoding="utf-8")
 
 
-def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
-    records = []
-    with Path(path).open("r", encoding="utf-8-sig") as handle:
-        for line_no, line in enumerate(handle, 1):
-            if not line.strip():
-                continue
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"invalid_jsonl_line:{line_no}") from exc
-            if not isinstance(value, dict):
-                raise ValueError(f"jsonl_record_requires_object:{line_no}")
-            records.append(value)
-    return records
+def _assemble_vectors(
+    records: Sequence[dict[str, Any]], root: Path, model_id: str, dimension: int,
+) -> np.ndarray:
+    """按检索记录顺序从内容寻址向量文件装配稠密矩阵；同正文只读一次。"""
+    cache: dict[Path, np.ndarray] = {}
+    rows = []
+    for record in records:
+        content_hash = record.get("content_hash")
+        if content_hash != text_content_hash(record["embedding_text"]):
+            raise ValueError("index_record_content_hash_mismatch")
+        expected = content_addressed_vector_ref(model_id, content_hash)
+        ref = record.get("vector_ref")
+        if not isinstance(ref, dict) or any(ref.get(key) != value for key, value in expected.items()):
+            raise ValueError("index_record_vector_ref_mismatch")
+        relative = Path(expected["path"])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("index_vector_path_escapes_input")
+        source = (root / relative).resolve()
+        try:
+            source.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("index_vector_path_escapes_input") from exc
+        if not source.is_file():
+            raise ValueError("index_vector_file_missing")
+        vector = cache.get(source)
+        if vector is None:
+            loaded = np.load(source, allow_pickle=False)
+            if loaded.ndim != 1 or loaded.shape[0] != dimension:
+                raise ValueError("index_vector_dimension_mismatch")
+            vector = np.asarray(loaded, dtype=np.float32)
+            if not np.isfinite(vector).all():
+                raise ValueError("index_vector_contains_nonfinite_values")
+            cache[source] = vector
+        rows.append(vector)
+    return np.asarray(rows, dtype=np.float32)
 
 
-def _asset_search_records(assets: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """图题是带来源的文本代理，不改写图片空 body_text，也不编码无题注图片。"""
-    result = []
-    for asset in assets:
-        if asset.get("schema_version") != "retrieval-asset.v1":
-            raise ValueError("index_requires_retrieval-asset.v1")
-        asset_id = asset.get("asset_unit_id")
-        if not isinstance(asset_id, str) or not asset_id:
-            raise ValueError("index_asset_unit_id_required")
-        if not isinstance(asset.get("asset_refs"), list) or not asset["asset_refs"]:
-            raise ValueError("index_asset_refs_required")
-        search_text = asset.get("search_text")
-        if search_text is None:
-            if asset.get("search_text_indexed") is True:
-                raise ValueError("index_asset_search_text_missing")
-            continue
-        if not isinstance(search_text, str) or not search_text.strip():
-            raise ValueError("index_asset_search_text_must_be_nonempty")
-        sources = asset.get("search_text_sources")
-        if asset.get("search_text_origin") != "explicit_caption" or not isinstance(sources, list) or not sources:
-            raise ValueError("index_asset_search_text_requires_explicit_caption_provenance")
-        if any(not isinstance(source, dict) or not source.get("caption_block_id") for source in sources):
-            raise ValueError("index_asset_caption_source_invalid")
-        context = asset.get("context_prefix", "")
-        if not isinstance(context, str):
-            raise ValueError("index_asset_context_prefix_requires_string")
-        embedding_text = context + ("\n\n" if context else "") + search_text.strip()
-        result.append({
-            "schema_version": "retrieval-asset-search.v1",
-            "unit_id": asset_id + ":caption",
-            "asset_unit_id": asset_id,
-            "source_unit_id": asset.get("unit_id"),
-            "document_id": asset.get("document_id"),
-            "parent_id": asset.get("parent_id"),
-            "source_parent_id": asset.get("source_parent_id"),
-            "embedding_text": embedding_text,
-            "body_text": asset.get("body_text", ""),
-            "search_text": search_text.strip(),
-            "search_text_origin": "explicit_caption",
-            "search_text_sources": sources,
-            "title_path": asset.get("title_path", []),
-            "clause_path": asset.get("clause_path", []),
-            "source_refs": asset.get("source_refs", []),
-            "page_numbers": asset.get("page_numbers", []),
-            "security": asset.get("security"),
-            "asset_refs": asset["asset_refs"],
-            "content_kinds": asset.get("content_kinds", []),
-            "quality_status": asset.get("quality_status", "unknown"),
-            "quality": asset.get("quality"),
-            "page_contexts": asset.get("page_contexts", []),
-        })
-    return result
+def build_index(export_dir: str | Path, output: str | Path) -> dict[str, Any]:
+    """把导出层准备好的检索语料装配成本地索引。
 
-
-def build_index(
-    units: Sequence[dict[str, Any]], parents: Sequence[dict[str, Any]], embedder,
-    output: str | Path, assets: Sequence[dict[str, Any]] | None = None, *,
-    asset_root: str | Path | None = None,
-) -> dict[str, Any]:
+    输入目录必须已由导出层完成派生检索视图、内容寻址向量与 BM25；
+    本函数只校验、装配矩阵、复制受管资产并写清单。
+    """
     output = Path(output)
     if output.exists() and any(output.iterdir()):
         raise ValueError("index_output_not_empty_choose_new_directory")
-    assets = list(assets or [])
-    asset_search = _asset_search_records(assets)
+    corpus = read_search_corpus(export_dir)
+    root, manifest = corpus["root"], corpus["manifest"]
+    units, parents = corpus["units"], corpus["parents"]
+    assets, asset_search, table_rows = corpus["assets"], corpus["asset_search"], corpus["table_rows"]
     if not units and not asset_search:
         raise ValueError("retrieval_units_or_captioned_assets_required")
     unit_ids = [unit.get("unit_id") for unit in units]
@@ -120,29 +99,33 @@ def build_index(
             raise ValueError("fact_index_does_not_accept_asset_units")
     else:
         raise ValueError("index_requires_one_consistent_unit_schema")
-    table_rows = table_row_records(units)
     if evidence_source == "facts" and table_rows:
         raise ValueError("fact_index_does_not_accept_table_rows")
-    search_records = [*units, *asset_search, *table_rows]
-    search_ids = [record["unit_id"] for record in search_records]
-    if len(set(search_ids)) != len(search_ids):
+    records = search_records(units, asset_search, table_rows)
+    search_ids = [record.get("unit_id") for record in records]
+    if any(not isinstance(value, str) or not value for value in search_ids) or len(set(search_ids)) != len(search_ids):
         raise ValueError("index_search_record_ids_must_be_unique")
-    texts = [record.get("embedding_text") for record in search_records]
-    if any(not isinstance(text, str) or not text for text in texts):
+    if any(not isinstance(record.get("embedding_text"), str) or not record["embedding_text"] for record in records):
         raise ValueError("embedding_text_required")
-    vectors = embedder.encode(texts)
-    if vectors.ndim != 2 or vectors.shape[0] != len(search_records):
-        raise ValueError("embedding_count_mismatch")
-    bm25 = build_bm25(search_records)
-    model_id = getattr(embedder, "model_id", None)
+    if manifest.get("vectorization_performed") is not True:
+        raise ValueError("index_requires_precomputed_vectors_from_export")
+    model_id = manifest.get("embedding_model")
+    dimension = manifest.get("embedding_dimension")
     if not isinstance(model_id, str) or not model_id:
-        raise ValueError("embedder_model_id_required")
+        raise ValueError("index_embedding_model_required")
+    if type(dimension) is not int or dimension < 1:
+        raise ValueError("index_embedding_dimension_invalid")
+    vectors = _assemble_vectors(records, root, model_id, dimension)
+    if vectors.shape[0] != len(records):
+        raise ValueError("embedding_count_mismatch")
+    bm25 = corpus["bm25"]
+    if bm25 is None:
+        raise ValueError("index_requires_precomputed_bm25_from_export")
+    verify_bm25_order(bm25, records)
     output.mkdir(parents=True, exist_ok=True)
     asset_manifest = {"asset_file_count": 0}
     if assets:
-        if asset_root is None:
-            raise ValueError("index_asset_root_required_for_materialized_files")
-        asset_manifest = copy_materialized_assets(assets, asset_root, output)
+        asset_manifest = copy_materialized_assets(assets, root, output)
     np.save(output / "embeddings.npy", vectors, allow_pickle=False)
     _write_json(output / "embedding-unit-ids.json", search_ids)
     _write_jsonl(output / "units.jsonl", units)
@@ -151,7 +134,7 @@ def build_index(
     _write_jsonl(output / "asset-search.jsonl", asset_search)
     _write_jsonl(output / "table-rows.jsonl", table_rows)
     save_bm25(output / "bm25-index.json", bm25)
-    manifest = {
+    index_manifest = {
         "schema_version": MANIFEST_SCHEMA,
         "evidence_source": evidence_source,
         "embedding_model": model_id,
@@ -161,15 +144,15 @@ def build_index(
         "unit_count": len(units), "parent_count": len(parents),
         "asset_unit_count": len(assets), "searchable_asset_count": len(asset_search),
         "asset_file_count": asset_manifest["asset_file_count"],
-        "search_record_count": len(search_records),
+        "search_record_count": len(records),
         "asset_search_text_policy": "explicit_caption_only",
         "table_row_count": len(table_rows),
         "table_row_policy": "derived_from_table_structure_rows_only",
         "sparse_algorithm": "bm25", "tokenizer": bm25["tokenizer"],
         "index_complete": True,
     }
-    _write_json(output / "manifest.json", manifest)
-    return manifest
+    _write_json(output / "manifest.json", index_manifest)
+    return index_manifest
 
 
 def load_manifest(index_dir: str | Path) -> dict[str, Any]:

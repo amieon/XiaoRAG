@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -16,7 +17,15 @@ sys.path.insert(0, str(ROOT / "src"))
 from hybrid_retrieval.bm25 import build_bm25, load_bm25, save_bm25, search_bm25
 from hybrid_retrieval.embedding import SentenceTransformerEmbedder, search_dense
 from hybrid_retrieval.index import build_index, load_manifest, query_index
+from hybrid_retrieval.search_corpus import prepare_search_corpus
 from hybrid_retrieval.tokenizer import tokenize
+
+
+def build(units, parents, embedder, index_dir, *, assets=None):
+    """测试入口：导出层先准备语料（派生＋向量＋BM25），索引层再装配。"""
+    corpus = index_dir.parent / (index_dir.name + "-corpus")
+    prepare_search_corpus(units, parents, embedder=embedder, output=corpus, assets=assets)
+    return build_index(corpus, index_dir)
 
 
 class TinyEmbedder:
@@ -48,6 +57,7 @@ def unit(unit_id, text):
         "source_refs": [{"block_id": "b1", "page_number": 1}],
         "page_numbers": [1],
         "security": {"classification": "internal", "allowed_principals": ["group:dev"]},
+        "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
     }
 
 
@@ -120,7 +130,7 @@ def test_dense_top_k_dimension_validation_and_deterministic_ties():
 
 def test_build_and_query_both_independent_modes(tmp_path):
     output = tmp_path / "index"
-    manifest = build_index(units(), [], TinyEmbedder(), output)
+    manifest = build(units(), [], TinyEmbedder(), output)
     assert manifest["embedding_dimension"] == 2
     assert manifest["unit_count"] == 2
     assert np.load(output / "embeddings.npy", allow_pickle=False).dtype == np.float32
@@ -139,7 +149,7 @@ def test_build_and_query_both_independent_modes(tmp_path):
 
 def test_query_bm25_cli_does_not_load_embedding_dependency(tmp_path):
     output = tmp_path / "index"
-    build_index(units(), [], TinyEmbedder(), output)
+    build(units(), [], TinyEmbedder(), output)
     completed = subprocess.run([
         sys.executable, str(ROOT / "scripts" / "query_retrieval_index.py"),
         "--index", str(output), "--query", "增量更新", "--mode", "bm25", "--top-k", "1",

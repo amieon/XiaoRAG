@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -14,6 +15,14 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from hybrid_retrieval.hybrid import PgvectorHybridSession, fuse_rrf
 from hybrid_retrieval.index import build_index
+from hybrid_retrieval.search_corpus import prepare_search_corpus
+
+
+def build(units, parents, embedder, index_dir, *, assets=None):
+    """测试入口：导出层先准备语料（派生＋向量＋BM25），索引层再装配。"""
+    corpus = index_dir.parent / (index_dir.name + "-corpus")
+    prepare_search_corpus(units, parents, embedder=embedder, output=corpus, assets=assets)
+    return build_index(corpus, index_dir)
 
 
 def unit(uid, text):
@@ -23,6 +32,7 @@ def unit(uid, text):
         "title_path": ["第一章"], "clause_path": [],
         "source_refs": [{"block_id": "b1", "page_number": 1}], "page_numbers": [1],
         "security": {"classification": "internal", "allowed_principals": ["group:dev"]},
+        "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
     }
 
 
@@ -88,7 +98,7 @@ def test_rrf_weights_validation_duplicates_and_version_mismatch():
 def test_pgvector_session_reuses_model_and_hydrates_bm25_units(tmp_path):
     index_dir = tmp_path / "index"
     items = [unit("a", "增量更新"), unit("b", "版本快照")]
-    build_index(items, [], TinyEmbedder(), index_dir)
+    build(items, [], TinyEmbedder(), index_dir)
     local_manifest = json.loads((index_dir / "manifest.json").read_text(encoding="utf-8"))
     stored_manifest = {
         **local_manifest, "storage_backend": "pgvector", "schema": "retrieval_exp01",
@@ -123,7 +133,7 @@ def test_pgvector_session_reuses_model_and_hydrates_bm25_units(tmp_path):
 
 def test_pgvector_session_rejects_mismatched_index_version(tmp_path):
     index_dir = tmp_path / "index"
-    build_index([unit("a", "增量更新")], [], TinyEmbedder(), index_dir)
+    build([unit("a", "增量更新")], [], TinyEmbedder(), index_dir)
     with patch("hybrid_retrieval.hybrid._connect", return_value=FakeConnection()), \
             patch("hybrid_retrieval.hybrid.load_stored_manifest", return_value={
                 "embedding_model": "another-model", "embedding_dimension": 2, "unit_count": 1,

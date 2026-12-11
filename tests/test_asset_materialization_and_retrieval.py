@@ -20,6 +20,7 @@ from hybrid_retrieval.adapter import adapt_structural_chunks
 from hybrid_retrieval.assets import materialize_assets, verify_materialized_assets
 from hybrid_retrieval.hybrid import LocalBm25Session
 from hybrid_retrieval.index import build_index, query_index
+from hybrid_retrieval.search_corpus import prepare_search_corpus
 from versioning import publish_version
 
 
@@ -146,11 +147,7 @@ def test_captioned_asset_is_fixed_exported_indexed_and_versioned(tmp_path):
     # 上游文件之后发生变化也不影响已经固化的导出和版本快照。
     (results / "assets/figure-1.png").write_bytes(b"changed-upstream")
     index = tmp_path / "index"
-    index_manifest = build_index(
-        _read_jsonl(export / "retrieval-units.jsonl"),
-        _read_jsonl(export / "retrieval-parents.jsonl"),
-        CaptionEmbedder(), index, assets=assets, asset_root=export,
-    )
+    index_manifest = build_index(export, index)
     assert index_manifest["asset_unit_count"] == 1
     assert index_manifest["searchable_asset_count"] == 1
     assert (index / file_ref["path"]).read_bytes() == IMAGE_BYTES
@@ -274,11 +271,15 @@ def test_uncaptioned_empty_image_never_produces_empty_text_embedding(tmp_path):
         def encode(self, texts):
             raise AssertionError("无题注图片不能进入文本编码")
 
+    corpus = tmp_path / "corpus"
+    prepare_search_corpus(
+        [], [], embedder=NoEmptyEmbedder(), output=corpus, assets=[asset], asset_root=tmp_path / "fixed",
+    )
     with pytest.raises(ValueError, match="retrieval_units_or_captioned_assets_required"):
-        build_index([], [], NoEmptyEmbedder(), tmp_path / "index", assets=[asset], asset_root=tmp_path / "fixed")
+        build_index(corpus, tmp_path / "index")
 
 
-def test_index_cli_defaults_to_sibling_assets_and_rejects_explicit_missing_file(
+def test_index_cli_assembles_prepared_corpus_and_rejects_incomplete_corpus(
     tmp_path, monkeypatch, capsys,
 ):
     export = tmp_path / "export"
@@ -293,6 +294,7 @@ def test_index_cli_defaults_to_sibling_assets_and_rejects_explicit_missing_file(
     unit = {
         "schema_version": "retrieval-unit.v1", "unit_id": "text", "document_id": "doc",
         "parent_id": None, "embedding_text": "普通正文", "body_text": "普通正文",
+        "content_hash": hashlib.sha256("普通正文".encode("utf-8")).hexdigest(),
     }
     asset = {
         "schema_version": "retrieval-asset.v1", "asset_unit_id": "image:assets",
@@ -302,21 +304,14 @@ def test_index_cli_defaults_to_sibling_assets_and_rejects_explicit_missing_file(
         "search_text_origin": "explicit_caption",
         "search_text_sources": [{"caption_block_id": "caption"}],
     }
-    (export / "retrieval-units.jsonl").write_text(
-        json.dumps(unit, ensure_ascii=False) + "\n", encoding="utf-8",
-    )
-    (export / "retrieval-parents.jsonl").write_text("", encoding="utf-8")
-    (export / "retrieval-assets.jsonl").write_text(
-        json.dumps(asset, ensure_ascii=False) + "\n", encoding="utf-8",
+    corpus = tmp_path / "corpus"
+    prepare_search_corpus(
+        [unit], [], embedder=CaptionEmbedder(), output=corpus, assets=[asset], asset_root=export,
     )
     builder = _load_index_builder()
-    monkeypatch.setattr(
-        builder, "SentenceTransformerEmbedder", lambda *args, **kwargs: CaptionEmbedder(),
-    )
     index = tmp_path / "index"
     monkeypatch.setattr(sys, "argv", [
-        "build_retrieval_index.py", "--units", str(export / "retrieval-units.jsonl"),
-        "--model", "fake-local-model", "--output", str(index),
+        "build_retrieval_index.py", "--export", str(corpus), "--output", str(index),
     ])
 
     builder.main()
@@ -328,12 +323,13 @@ def test_index_cli_defaults_to_sibling_assets_and_rejects_explicit_missing_file(
     file_path = asset["asset_refs"][0]["file"]["path"]
     assert (index / file_path).read_bytes() == IMAGE_BYTES
 
+    # 缺少预计算 BM25 的语料不能被装配成看似可用的索引。
+    (corpus / "bm25-index.json").unlink()
     monkeypatch.setattr(sys, "argv", [
-        "build_retrieval_index.py", "--units", str(export / "retrieval-units.jsonl"),
-        "--assets", str(tmp_path / "missing-assets.jsonl"),
-        "--model", "fake-local-model", "--output", str(tmp_path / "other-index"),
+        "build_retrieval_index.py", "--export", str(corpus),
+        "--output", str(tmp_path / "other-index"),
     ])
     with pytest.raises(SystemExit) as error:
         builder.main()
     assert error.value.code == 2
-    assert "显式指定的 retrieval-assets.jsonl 不存在" in capsys.readouterr().err
+    assert "precomputed_bm25" in capsys.readouterr().err

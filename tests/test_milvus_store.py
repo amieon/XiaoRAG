@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import sys
 from unittest.mock import patch
@@ -12,6 +13,16 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from hybrid_retrieval.index import build_index
 from hybrid_retrieval.milvus_store import query_dense_milvus, store_dense_milvus
+from hybrid_retrieval.search_corpus import prepare_search_corpus
+
+
+def build(units, parents, embedder, index_dir, *, assets=None, asset_root=None):
+    """测试入口：导出层先准备语料（派生＋向量＋BM25），索引层再装配。"""
+    corpus = index_dir.parent / (index_dir.name + "-corpus")
+    prepare_search_corpus(
+        units, parents, embedder=embedder, output=corpus, assets=assets, asset_root=asset_root,
+    )
+    return build_index(corpus, index_dir)
 
 
 class TinyEmbedder:
@@ -94,12 +105,13 @@ def unit(uid, text):
         "title_path": ["第一章"], "clause_path": [],
         "source_refs": [{"block_id": "b1", "page_number": 1}], "page_numbers": [1],
         "security": {"classification": "internal", "allowed_principals": ["group:dev"]},
+        "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
     }
 
 
 def make_index(tmp_path):
     output = tmp_path / "index"
-    build_index([
+    build([
         unit("chapter_tree:doc1:c1", "增量更新"),
         unit("chapter_tree:doc1:c2", "版本快照"),
     ], [], TinyEmbedder(), output)

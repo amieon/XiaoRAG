@@ -17,7 +17,18 @@ sys.path.insert(0, str(ROOT / "src"))
 from hybrid_retrieval.facts import FACT_SCHEMA, adapt_facts, render_fact_text
 from hybrid_retrieval.hybrid import LocalBm25Session
 from hybrid_retrieval.index import build_index, query_index, read_jsonl
+from hybrid_retrieval.search_corpus import FACTS_FILE, prepare_search_corpus
 from online import EvidenceTaskService, build_query_plan, evidence_prompt_view
+
+
+def build(units, parents, embedder, index_dir, *, units_file=None):
+    """测试入口：导出层先准备语料（派生＋向量＋BM25），索引层再装配。"""
+    corpus = index_dir.parent / (index_dir.name + "-corpus")
+    prepare_search_corpus(
+        units, parents, embedder=embedder, output=corpus,
+        units_file=units_file or "retrieval-units.jsonl",
+    )
+    return build_index(corpus, index_dir)
 
 
 BODY = "系统支持 Linux。当前版本为 2。"
@@ -155,7 +166,7 @@ def test_fact_adapter_builds_derived_records_with_exact_source_and_security():
 
 def test_fact_and_knowledge_unit_indexes_are_explicitly_typed_and_searchable(tmp_path):
     fact_index = tmp_path / "facts"
-    fact_manifest = build_index(adapted(), [source_parent()], TinyEmbedder(), fact_index)
+    fact_manifest = build(adapted(), [source_parent()], TinyEmbedder(), fact_index, units_file=FACTS_FILE)
     assert fact_manifest["evidence_source"] == "facts"
     local = LocalBm25Session(fact_index)
     hit = local.search("系统", top_k=1)[0]
@@ -164,7 +175,7 @@ def test_fact_and_knowledge_unit_indexes_are_explicitly_typed_and_searchable(tmp
     assert query_index(fact_index, "系统", mode="bm25", top_k=1)[0]["record_type"] == "fact"
 
     knowledge_index = tmp_path / "knowledge"
-    knowledge_manifest = build_index([source_unit()], [source_parent()], TinyEmbedder(), knowledge_index)
+    knowledge_manifest = build([source_unit()], [source_parent()], TinyEmbedder(), knowledge_index)
     assert knowledge_manifest["evidence_source"] == "knowledge_units"
     assert LocalBm25Session(knowledge_index).search("Linux", top_k=1)[0]["record_type"] == "text"
 
@@ -245,7 +256,7 @@ def test_fact_adapter_fails_closed_for_missing_stale_or_mismatched_sources():
 
 def test_index_rejects_mixed_knowledge_and_fact_schemas(tmp_path):
     with pytest.raises(ValueError, match="consistent_unit_schema"):
-        build_index([source_unit(), *adapted()], [source_parent()], TinyEmbedder(), tmp_path / "mixed")
+        build([source_unit(), *adapted()], [source_parent()], TinyEmbedder(), tmp_path / "mixed")
 
 
 def test_fact_export_cli_preserves_inputs_and_writes_complete_manifest(tmp_path):

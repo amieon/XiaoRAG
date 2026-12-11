@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -15,6 +16,14 @@ from doc_parser.table_structure import parse_table_text
 from hybrid_retrieval.index import build_index, load_manifest
 from hybrid_retrieval.milvus_store import store_dense_milvus
 from hybrid_retrieval.pgvector_store import store_dense_index
+from hybrid_retrieval.search_corpus import prepare_search_corpus
+
+
+def build(units, parents, embedder, index_dir, *, assets=None):
+    """测试入口：导出层先准备语料（派生＋向量＋BM25），索引层再装配。"""
+    corpus = index_dir.parent / (index_dir.name + "-corpus")
+    prepare_search_corpus(units, parents, embedder=embedder, output=corpus, assets=assets)
+    return build_index(corpus, index_dir)
 
 
 HTML = (
@@ -42,6 +51,7 @@ def _unit():
         "page_numbers": [1],
         "security": {"classification": "internal", "allowed_principals": ["group:dev"]},
         "provenance": {"producer": "chapter_tree"},
+        "content_hash": hashlib.sha256(("第一章\n\n" + HTML).encode("utf-8")).hexdigest(),
         "block_metadata": [{
             "block_id": "b1", "kind": "table",
             "metadata": {"table_structure": parse_table_text(HTML)},
@@ -55,7 +65,7 @@ def _index(tmp_path, *, with_table=True):
         plain = _unit()
         plain["block_metadata"] = [{"block_id": "b1", "kind": "table", "metadata": {}}]
         units = [plain]
-    return build_index(units, [], TinyEmbedder(), tmp_path / "index")
+    return build(units, [], TinyEmbedder(), tmp_path / "index")
 
 
 def test_healthy_index_with_table_rows_loads(tmp_path):

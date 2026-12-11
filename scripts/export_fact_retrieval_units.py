@@ -17,7 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from hybrid_retrieval.facts import EVIDENCE_SOURCE, adapt_facts
-from hybrid_retrieval.index import read_jsonl
+from hybrid_retrieval.embedding import SentenceTransformerEmbedder
+from hybrid_retrieval.search_corpus import (
+    FACTS_FILE,
+    build_corpus_bm25,
+    read_jsonl,
+    vectorize_records,
+    write_search_corpus,
+)
 
 
 EXPORT_SCHEMA = "fact-retrieval-export.v1"
@@ -60,7 +67,7 @@ def _extraction_directories(root: Path) -> list[Path]:
 
 def export_fact_units(
     extraction_root: str | Path, units_path: str | Path, parents_path: str | Path,
-    output: str | Path,
+    output: str | Path, *, embedder=None,
 ) -> dict:
     extraction_root = Path(extraction_root).resolve()
     units_path = Path(units_path).resolve()
@@ -97,8 +104,17 @@ def export_fact_units(
     if not retrieval_facts:
         raise ValueError("fact_export_requires_at_least_one_source_verified_fact")
     output.mkdir(parents=True, exist_ok=True)
-    _write_jsonl(output / "retrieval-facts.jsonl", retrieval_facts)
-    _write_jsonl(output / "retrieval-parents.jsonl", deepcopy(source_parents))
+    # 事实索引是独立证据源：派生视图（表格行、图题代理）与资产一律为空，
+    # 索引层会按 schema 再次拒绝混入的派生记录。
+    vectorization = {}
+    vectorization_performed = embedder is not None
+    if vectorization_performed:
+        retrieval_facts, vectorization = vectorize_records(retrieval_facts, embedder, output)
+    bm25 = build_corpus_bm25(retrieval_facts)
+    write_search_corpus(
+        output, units=retrieval_facts, parents=deepcopy(source_parents), assets=[],
+        asset_search=[], table_rows=[], bm25=bm25, units_file=FACTS_FILE,
+    )
     manifest = {
         "schema_version": EXPORT_SCHEMA,
         "evidence_source": EVIDENCE_SOURCE,
@@ -110,6 +126,14 @@ def export_fact_units(
         "source_parents_sha256": _sha256(parents_path),
         "source_binding": "exact_unit_body_range_and_content_hash",
         "text_policy": "deterministic_fact_rendering_not_original_body",
+        "asset_unit_count": 0,
+        "asset_search_count": 0,
+        "table_row_count": 0,
+        "search_record_count": len(retrieval_facts),
+        "bm25_performed": True,
+        "embedding_field": "embedding_text",
+        "vectorization_performed": vectorization_performed,
+        **vectorization,
         "export_complete": True,
     }
     _write_json(output / "manifest.json", manifest)
@@ -122,10 +146,27 @@ def main() -> int:
     parser.add_argument("--units", type=Path, required=True, help="生成这些事实时对应的知识单元 retrieval-units.jsonl")
     parser.add_argument("--parents", type=Path, help="默认同目录 retrieval-parents.jsonl")
     parser.add_argument("--output", type=Path, required=True, help="新的空导出目录")
+    parser.add_argument(
+        "--model", help="提供则预计算内容寻址向量；建索引必须使用该模式",
+    )
+    parser.add_argument(
+        "--allow-model-download", action="store_true",
+        help="显式允许从模型站下载；默认 local_files_only=True，不联网",
+    )
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--batch-size", type=int, default=16)
     args = parser.parse_args()
+    if args.allow_model_download and not args.model:
+        parser.error("--allow-model-download 需要同时提供 --model")
     parents = args.parents or args.units.with_name("retrieval-parents.jsonl")
     try:
-        result = export_fact_units(args.extraction, args.units, parents, args.output)
+        embedder = None
+        if args.model:
+            embedder = SentenceTransformerEmbedder(
+                args.model, device=args.device, batch_size=args.batch_size,
+                allow_download=args.allow_model_download,
+            )
+        result = export_fact_units(args.extraction, args.units, parents, args.output, embedder=embedder)
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
         parser.error(str(exc))
         return 2
