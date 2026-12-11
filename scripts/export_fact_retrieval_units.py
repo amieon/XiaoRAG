@@ -67,7 +67,7 @@ def _extraction_directories(root: Path) -> list[Path]:
 
 def export_fact_units(
     extraction_root: str | Path, units_path: str | Path, parents_path: str | Path,
-    output: str | Path, *, embedder=None,
+    output: str | Path, *, embedder=None, reuse_dirs: tuple[Path, ...] = (),
 ) -> dict:
     extraction_root = Path(extraction_root).resolve()
     units_path = Path(units_path).resolve()
@@ -109,7 +109,9 @@ def export_fact_units(
     vectorization = {}
     vectorization_performed = embedder is not None
     if vectorization_performed:
-        retrieval_facts, vectorization = vectorize_records(retrieval_facts, embedder, output)
+        retrieval_facts, vectorization = vectorize_records(
+            retrieval_facts, embedder, output, reuse_dirs=reuse_dirs,
+        )
     bm25 = build_corpus_bm25(retrieval_facts)
     write_search_corpus(
         output, units=retrieval_facts, parents=deepcopy(source_parents), assets=[],
@@ -153,11 +155,22 @@ def main() -> int:
         "--allow-model-download", action="store_true",
         help="显式允许从模型站下载；默认 local_files_only=True，不联网",
     )
+    parser.add_argument(
+        "--reuse-vectors", action="append", default=[], type=Path, metavar="DIR",
+        help="可重复；已有的导出目录或版本库根，命中内容寻址向量则复用而不重新编码",
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--batch-size", type=int, default=16)
     args = parser.parse_args()
     if args.allow_model_download and not args.model:
         parser.error("--allow-model-download 需要同时提供 --model")
+    if args.reuse_vectors and not args.model:
+        parser.error("--reuse-vectors 需要同时提供 --model")
+    for directory in args.reuse_vectors:
+        if not directory.is_dir():
+            parser.error(f"--reuse-vectors 目录不存在：{directory}")
+        if directory.resolve() == args.output.resolve():
+            parser.error("--reuse-vectors 不能指向本次输出目录")
     parents = args.parents or args.units.with_name("retrieval-parents.jsonl")
     try:
         embedder = None
@@ -166,7 +179,10 @@ def main() -> int:
                 args.model, device=args.device, batch_size=args.batch_size,
                 allow_download=args.allow_model_download,
             )
-        result = export_fact_units(args.extraction, args.units, parents, args.output, embedder=embedder)
+        result = export_fact_units(
+            args.extraction, args.units, parents, args.output, embedder=embedder,
+            reuse_dirs=tuple(item.resolve() for item in args.reuse_vectors),
+        )
     except (ValueError, RuntimeError, OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
         parser.error(str(exc))
         return 2

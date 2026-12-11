@@ -139,9 +139,13 @@ def search_records(
 
 def vectorize_records(
     records: Sequence[dict[str, Any]], embedder, output: str | Path,
+    *, reuse_dirs: Sequence[str | Path] = (),
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """对全部检索记录做内容寻址向量化；同正文只编码一次。"""
-    return attach_content_addressed_vectors(records, embedder, output)
+    """对全部检索记录做内容寻址向量化；同正文只编码一次。
+
+    `reuse_dirs` 里的现成向量按内容寻址路径命中即复用，不再重新编码。
+    """
+    return attach_content_addressed_vectors(records, embedder, output, reuse_dirs=reuse_dirs)
 
 
 def build_corpus_bm25(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
@@ -242,6 +246,7 @@ def prepare_search_corpus(
     assets: Sequence[dict[str, Any]] | None = None,
     asset_root: str | Path | None = None,
     units_file: str = UNITS_FILE,
+    reuse_dirs: Sequence[str | Path] = (),
 ) -> dict[str, Any]:
     """把检索单元加工成可建索引的语料目录；导出脚本与测试共用同一入口。
 
@@ -260,7 +265,7 @@ def prepare_search_corpus(
     vectorization: dict[str, Any] = {}
     vectorization_performed = embedder is not None and bool(records)
     if vectorization_performed:
-        records, vectorization = vectorize_records(records, embedder, output)
+        records, vectorization = vectorize_records(records, embedder, output, reuse_dirs=reuse_dirs)
         units, asset_search, table_rows = split_search_records(records)
     bm25 = build_corpus_bm25(records) if records else None
     write_search_corpus(

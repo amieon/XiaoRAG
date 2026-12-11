@@ -53,7 +53,7 @@ def _read_chunks(path: Path) -> tuple[bytes, list[dict]]:
 
 def _export_chunks(
     raw: bytes, chunks: list[dict], *, security: dict, producer: str, output: Path,
-    source_dir: Path, embedder=None,
+    source_dir: Path, embedder=None, reuse_dirs: tuple[Path, ...] = (),
 ) -> dict:
     result = adapt_structural_chunks(chunks, security=security, producer=producer)
     if not result["retrieval_units"] and not result["asset_units"]:
@@ -93,7 +93,7 @@ def _export_chunks(
     # 编码或伪造一条空字符串向量。有可检索记录时全部记录都需要预计算向量。
     vectorization_performed = embedder is not None and bool(records)
     if vectorization_performed:
-        records, vectorization = vectorize_records(records, embedder, output)
+        records, vectorization = vectorize_records(records, embedder, output, reuse_dirs=reuse_dirs)
         units, asset_search, table_rows = split_search_records(records)
     bm25 = build_corpus_bm25(records) if records else None
     write_search_corpus(
@@ -134,7 +134,10 @@ def _passed_integrity(chunks_path: Path) -> bool:
         return False
 
 
-def _export_batch(input_root: Path, security: dict, producer: str, output: Path, *, embedder=None) -> dict:
+def _export_batch(
+    input_root: Path, security: dict, producer: str, output: Path, *,
+    embedder=None, reuse_dirs: tuple[Path, ...] = (),
+) -> dict:
     input_root = input_root.resolve()
     output = output.resolve()
     chunks_paths = sorted(
@@ -170,6 +173,8 @@ def _export_batch(input_root: Path, security: dict, producer: str, output: Path,
             manifest = _export_chunks(
                 raw, chunks, security=security, producer=producer, output=export_dir,
                 source_dir=chunks_path.parent, embedder=embedder,
+                # 本批次已导出的文档目录一并作为复用来源，跨文档相同正文只编码一次。
+                reuse_dirs=(*reuse_dirs, *exports),
             )
         except ValueError as exc:
             if str(exc) != "no_nonempty_retrieval_units":
@@ -220,6 +225,10 @@ def main() -> None:
         "--allow-model-download", action="store_true",
         help="显式允许从模型站下载；默认 local_files_only=True，不联网",
     )
+    parser.add_argument(
+        "--reuse-vectors", action="append", default=[], type=Path, metavar="DIR",
+        help="可重复；已有的导出目录或版本库根，命中内容寻址向量则复用而不重新编码",
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--batch-size", type=int, default=16)
     args = parser.parse_args()
@@ -231,6 +240,13 @@ def main() -> None:
         parser.error("输出目录必须为空，避免混合两次实验产物")
     if args.allow_model_download and not args.model:
         parser.error("--allow-model-download 需要同时提供 --model")
+    if args.reuse_vectors and not args.model:
+        parser.error("--reuse-vectors 需要同时提供 --model")
+    for directory in args.reuse_vectors:
+        if not directory.is_dir():
+            parser.error(f"--reuse-vectors 目录不存在：{directory}")
+        if directory.resolve() == args.output.resolve():
+            parser.error("--reuse-vectors 不能指向本次输出目录")
     try:
         security = json.loads(args.security.read_text(encoding="utf-8-sig"))
         embedder = None
@@ -239,8 +255,12 @@ def main() -> None:
                 args.model, device=args.device, batch_size=args.batch_size,
                 allow_download=args.allow_model_download,
             )
+        reuse_dirs = tuple(item.resolve() for item in args.reuse_vectors)
         if args.input.is_dir():
-            result = _export_batch(args.input, security, args.producer, args.output, embedder=embedder)
+            result = _export_batch(
+                args.input, security, args.producer, args.output,
+                embedder=embedder, reuse_dirs=reuse_dirs,
+            )
             merged = result["merge"]
             summary = {
                 "status": "passed", "mode": "batch",
@@ -265,7 +285,7 @@ def main() -> None:
             raw, chunks = _read_chunks(args.input)
             manifest = _export_chunks(
                 raw, chunks, security=security, producer=args.producer, output=args.output,
-                source_dir=args.input.parent, embedder=embedder,
+                source_dir=args.input.parent, embedder=embedder, reuse_dirs=reuse_dirs,
             )
             summary = {
                 "document_id": manifest["document_id"], "producer": manifest["producer"],
