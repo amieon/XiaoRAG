@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>离线产物查看器</title>
+<style>
+  :root { color-scheme: light; }
+  body { margin: 0; font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; color: #1c1c1c; background: #f4f5f7; }
+  header { position: sticky; top: 0; z-index: 10; background: #fff; border-bottom: 1px solid #dcdfe4; padding: 10px 16px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; }
+  .layers label { margin-right: 12px; white-space: nowrap; }
+  .layers .off { color: #9aa0a6; }
+  .layout { display: grid; grid-template-columns: 110px minmax(0, 1fr) 460px; gap: 16px; padding: 16px; align-items: start; }
+  nav a { display: block; padding: 2px 0; color: #1a56db; text-decoration: none; }
+  nav a:hover { text-decoration: underline; }
+  .page { position: relative; width: 860px; max-width: 100%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.2); margin-bottom: 20px; }
+  .page img { display: block; width: 100%; height: auto; }
+  .page .missing { padding: 60px 20px; text-align: center; color: #9aa0a6; }
+  .box { position: absolute; border: 2px solid #e03131; background: rgba(224,49,49,.04); box-sizing: border-box; cursor: crosshair; }
+  .box:hover, .box.active { background: rgba(224,49,49,.18); }
+  .box.asset { border-style: dashed; }
+  .page-title { margin: 0 0 6px; font-size: 13px; color: #5f6368; }
+  aside { position: sticky; top: 64px; max-height: calc(100vh - 80px); overflow: auto; background: #fff; border: 1px solid #dcdfe4; border-radius: 6px; padding: 12px 14px; }
+  aside h2 { font-size: 15px; margin: 0 0 8px; }
+  aside h3 { font-size: 13px; margin: 14px 0 6px; padding-top: 10px; border-top: 1px solid #eceef1; }
+  aside .muted { color: #9aa0a6; }
+  aside .warn { color: #b3541e; background: #fff4e5; padding: 6px 8px; border-radius: 4px; }
+  pre { white-space: pre-wrap; word-break: break-all; background: #f7f8fa; padding: 8px; border-radius: 4px; margin: 6px 0; font-size: 12px; }
+  .kv { display: grid; grid-template-columns: 120px minmax(0,1fr); gap: 2px 8px; font-size: 13px; }
+  .kv dt { color: #5f6368; }
+  .kv dd { margin: 0; word-break: break-all; }
+  .card { border: 1px solid #eceef1; border-radius: 4px; padding: 8px; margin-bottom: 8px; }
+  .card .id { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: #1a56db; word-break: break-all; }
+  .tag { display: inline-block; background: #eef2ff; color: #3730a3; border-radius: 3px; padding: 0 6px; font-size: 12px; margin-right: 4px; }
+  details summary { cursor: pointer; color: #5f6368; }
+</style>
+</head>
+<body>
+<header>
+  <h1>离线产物查看器</h1>
+  <select id="doc"></select>
+  <div class="layers" id="layers"></div>
+  <span id="status" class="muted"></span>
+</header>
+<div class="layout">
+  <nav id="nav"></nav>
+  <main id="main"></main>
+  <aside id="panel"><p class="muted">把鼠标移到红框上查看该块在各层的产物；点击可固定。</p></aside>
+</div>
+<script>
+const LAYER_LABELS = {parse: "解析", headings: "标题", chunks: "切块", export: "检索单元", index: "索引", extraction: "事实抽取"};
+let docs = [], view = null, enabled = {}, pinned = null, docIndex = 0;
+
+const esc = (v) => String(v ?? "").replace(/[&<>]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c]));
+const json = (v) => `<pre>${esc(JSON.stringify(v, null, 2))}</pre>`;
+const clipText = (t) => (t ? `<pre>${esc(t.text)}${t.truncated ? "\n…（共 " + t.length + " 字，已截断）" : ""}</pre>` : "<span class=muted>（无）</span>");
+const kv = (pairs) => `<dl class="kv">${pairs.filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(typeof v === "object" ? JSON.stringify(v) : v)}</dd>`).join("")}</dl>`;
+
+async function boot() {
+  const data = await (await fetch("/api/documents")).json();
+  docs = data.documents || [];
+  const select = document.getElementById("doc");
+  select.innerHTML = docs.map((d, i) => `<option value="${i}">${esc(d.document_id)}（${d.page_count} 页 / ${d.block_count} 块）</option>`).join("");
+  select.onchange = () => load(Number(select.value));
+  if (docs.length) await load(0); else document.getElementById("status").textContent = "没有找到文档";
+}
+
+async function load(index) {
+  docIndex = index;
+  pinned = null;
+  view = await (await fetch(`/api/document?index=${index}`)).json();
+  enabled = {};
+  for (const key of Object.keys(LAYER_LABELS)) enabled[key] = Boolean(view.layers[key] && view.layers[key].available);
+  renderLayers();
+  renderPages();
+  document.getElementById("panel").innerHTML = `<p class="muted">把鼠标移到红框上查看该块在各层的产物；点击可固定。</p>`;
+  document.getElementById("status").textContent = `关系类型：${(view.relation_types || []).join("、") || "无"}`;
+}
+
+function renderLayers() {
+  const box = document.getElementById("layers");
+  box.innerHTML = Object.entries(LAYER_LABELS).map(([key, label]) => {
+    const layer = view.layers[key] || {available: false};
+    const count = layer.records ?? layer.units ?? layer.facts ?? layer.rows ?? layer.block_count ?? "";
+    const suffix = layer.available ? (count !== "" ? `（${count}）` : "") : "（缺失）";
+    return `<label class="${layer.available ? "" : "off"}"><input type="checkbox" data-layer="${key}" ${layer.available ? "checked" : "disabled"}> ${label}${suffix}</label>`;
+  }).join("");
+  box.querySelectorAll("input").forEach((input) => input.onchange = () => { enabled[input.dataset.layer] = input.checked; if (pinned) show(pinned); });
+}
+
+function renderPages() {
+  const main = document.getElementById("main");
+  const nav = document.getElementById("nav");
+  main.innerHTML = ""; nav.innerHTML = "";
+  view.pages.forEach((page, pageIdx) => {
+    const anchor = `page-${pageIdx}`;
+    nav.insertAdjacentHTML("beforeend", `<a href="#${anchor}">第 ${page.page_no} 页</a>`);
+    const section = document.createElement("section");
+    section.id = anchor;
+    section.innerHTML = `<p class="page-title">第 ${page.page_no} 页 · ${page.blocks.length} 块 · ${page.width}×${page.height}</p>`;
+    const holder = document.createElement("div");
+    holder.className = "page";
+    if (page.image_available) {
+      const img = document.createElement("img");
+      img.src = `/page?index=${docIndex}&page=${encodeURIComponent(page.page_id)}`;
+      holder.appendChild(img);
+    } else {
+      holder.innerHTML = `<div class="missing">找不到页图：${esc(page.image_ref || "（无 image_ref）")}</div>`;
+    }
+    page.blocks.forEach((block) => {
+      const bbox = block.bbox;
+      if (!Array.isArray(bbox) || bbox.length !== 4 || !page.width || !page.height) return;
+      const box = document.createElement("div");
+      box.className = "box" + (block.cross_modal && block.cross_modal.is_asset_block ? " asset" : "");
+      box.style.left = (bbox[0] / page.width * 100) + "%";
+      box.style.top = (bbox[1] / page.height * 100) + "%";
+      box.style.width = ((bbox[2] - bbox[0]) / page.width * 100) + "%";
+      box.style.height = ((bbox[3] - bbox[1]) / page.height * 100) + "%";
+      box.onmouseenter = () => { if (!pinned) show(block); };
+      box.onclick = () => { pinned = pinned === block ? null : block; show(block); };
+      box.dataset.blockId = block.block_id;
+      holder.appendChild(box);
+    });
+    section.appendChild(holder);
+    main.appendChild(section);
+  });
+}
+
+function section(title, body) { return `<h3>${title}</h3>${body}`; }
+
+function show(block) {
+  document.querySelectorAll(".box.active").forEach((el) => el.classList.remove("active"));
+  const active = document.querySelector(`.box[data-block-id="${CSS.escape(block.block_id)}"]`);
+  if (active) active.classList.add("active");
+  const parts = [`<h2>${esc(block.block_type || "块")} <span class="tag">${esc(block.block_id)}</span>${pinned === block ? '<span class="tag">已固定</span>' : ""}</h2>`];
+  const layer = (key) => (view.layers[key] || {}).available;
+
+  if (enabled.parse) {
+    parts.push(section("解析层", kv([
+      ["类型", block.block_type], ["阅读顺序", block.reading_order], ["置信度", block.confidence],
+      ["bbox", block.bbox], ["父块", block.parent_id],
+      ["来源引擎", block.source && block.source.engine], ["原始块", block.source && block.source.raw_block_id],
+    ]) + `<div><b>文本</b>${clipText(block.text)}</div><details><summary>metadata 原文</summary>${json(block.metadata)}</details>`));
+  }
+  if (enabled.headings) {
+    const body = (block.heading || []).map((h) => `<div class="card">${kv([["label", h.label], ["置信度", h.confidence], ["level", h.level], ["parent_id", h.parent_id], ["heading_id", h.heading_id], ["来源", h.source || h.hierarchy_source]])}</div>`).join("")
+      + (block.tree || []).map((n) => `<div class="card"><div class="id">章节树节点</div>${kv([["level", n.level], ["title", n.title], ["title_path", n.title_path], ["kind", n.kind], ["source", n.source]])}</div>`).join("");
+    parts.push(section("标题层", body || '<p class="muted">该块没有标题预测记录。</p>'));
+  }
+  if (enabled.chunks) {
+    const body = (block.chunks || []).map((c) => `<div class="card"><div class="id">${esc(c.chunk_id)}</div>${kv([["层级", c.level], ["父块", c.parent_id], ["kind", c.kind], ["策略", c.strategy], ["title_path", c.title_path], ["页范围", c.page_start + "–" + c.page_end], ["长度", c.length && c.length.characters], ["质量", c.quality_status], ["切分原因", c.split_reasons]])}<details><summary>正文</summary>${clipText(c.body_text)}</details></div>`).join("");
+    parts.push(section("切块层", body || '<p class="muted">该块不属于任何 chunk。</p>'));
+  }
+  if (enabled.export) {
+    const body = (block.units || []).map((u) => `<div class="card"><div class="id">${esc(u.unit_id)}</div>${kv([["schema", u.schema_version], ["源 chunk", u.source_chunk_id], ["父单元", u.parent_id], ["kind", u.kind], ["title_path", u.title_path], ["页", u.page_numbers], ["源块", u.source_block_ids], ["content_hash", u.content_hash], ["质量", u.quality_status], ["密级", u.security]])}
+      <details><summary>embedding_text</summary>${clipText(u.embedding_text)}</details>
+      <details><summary>body_text</summary>${clipText(u.body_text)}</details>
+      ${(u.table_rows || []).length ? `<div><b>派生表格行记录</b>${u.table_rows.map((r) => `<div class="card"><div class="id">${esc(r.unit_id)}</div>${kv([["源行号", r.source_row_numbers], ["derivation", r.derivation]])}${clipText(r.embedding_text)}</div>`).join("")}</div>` : ""}
+      ${(u.asset_search || []).length ? `<div><b>图题代理记录</b>${u.asset_search.map((a) => `<div class="card">${clipText(a.search_text)}</div>`).join("")}</div>` : ""}
+      ${u.index ? `<div><b>索引</b>${kv([["向量行号", u.index.row], ["向量文件", u.index.vector_file], ["向量目录", u.index.vector_dir], ["模型", u.index.embedding_model], ["维度", u.index.embedding_dimension], ["dtype", u.index.vector_dtype], ["vector_ref", u.index.vector_ref], ["BM25 文件", u.index.bm25_file], ["分词器", u.index.bm25_tokenizer]])}</div>` : ""}
+      </div>`).join("");
+    const parents = (block.parents || []).map((p) => `<div class="card"><div class="id">${esc(p.parent_id)}</div>${kv([["源父块", p.source_parent_id], ["title_path", p.title_path], ["子块数", (p.child_ids || []).length]])}</div>`).join("");
+    parts.push(section("检索单元层", (body || '<p class="muted">该块没有对应检索单元。</p>') + (parents ? `<div><b>父单元</b>${parents}</div>` : "")));
+  }
+  if (enabled.extraction) {
+    const body = (block.facts || []).map((f) => `<div class="card"><div class="id">${esc(f.fact_id)}</div>${kv([["类型", f.fact_type], ["subject", f.subject], ["predicate", f.predicate], ["object", f.object], ["value_raw", f.value_raw], ["value_normalized", f.value_normalized], ["限定", f.qualifiers], ["状态", f.status], ["抽取器", f.extractor_id]])}${(f.evidence || []).map((e) => `<div><b>证据 ${esc(e.evidence_id)}</b>${kv([["单元", e.unit_id], ["区间", e.body_start + "–" + e.body_end], ["校验", e.verification], ["映射", e.mapping]])}${clipText(e.quote)}</div>`).join("")}</div>`).join("");
+    const rels = (block.relations || []).map((r) => `<div class="card">${json(r)}</div>`).join("");
+    parts.push(section("事实抽取层", (body || '<p class="muted">该块没有关联事实。</p>') + (rels ? `<div><b>语义关系</b>${rels}</div>` : "")));
+  }
+  const cm = block.cross_modal || {};
+  const assets = (block.assets || []).map((a) => `<div class="card"><div class="id">${esc(a.asset_unit_id)}</div>${kv([["search_text_origin", a.search_text_origin], ["已入索引", a.search_text_indexed], ["asset_refs", a.asset_refs]])}${clipText(a.search_text)}</div>`).join("");
+  const cmBody = (assets ? `<div><b>资产记录</b>${assets}</div>` : "")
+    + ((cm.captions || []).length ? `<div><b>题注配对</b>${json(cm.captions)}</div>` : "")
+    + (cm.is_asset_block ? `<p class="warn">正文↔图片引用关系：<b>缺失</b>。${esc(cm.body_reference && cm.body_reference.note)}</p>` : "")
+    + ((block.ir_relations || []).length ? `<div><b>结构关系</b>${json(block.ir_relations)}</div>` : "");
+  parts.push(section("跨模态与关系", cmBody || '<p class="muted">无。</p>'));
+
+  document.getElementById("panel").innerHTML = parts.join("");
+}
+
+boot().catch((error) => { document.getElementById("status").textContent = "加载失败：" + error; });
+</script>
+</body>
+</html>

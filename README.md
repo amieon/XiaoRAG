@@ -131,6 +131,7 @@ scripts/
   orchestration/                 # 多阶段编排
     run_document_build.py          # 串行运行前四阶段，可选发布全部单文档版本
   debug/                         # 调试、抽检与基准，不属于正式通路
+    inspect_document.py            # 逐页红框查看各层产物，缺层只标缺失不报错
     diff_recent_versions.py        # 输出最近两个 revision 的文本或 JSON 差异
     diff_heading_predictions.py    # 按 block_id 比较两次标题／层级预测，忽略路径噪声
     diff_chapter_trees.py          # 归一化 document_id 后比较两版章节树的真实字段差异
@@ -1324,6 +1325,21 @@ ZIP/TAR 使用 `archive_security.py` 中的单一公开入口 `iter_archive_docu
 ```
 
 实验目录包含逐轮记录、输入哈希、解析配置、源码快照和 warm 轮中位数。基准只测解析，不把后续统一知识构建混入解析耗时。基准输出不能放在输入目录内，防止后续轮次把前轮产物当成输入。
+
+## 逐块查看离线产物
+
+每一层都完全信任上一层，所以要能停在任意一层单独验。查看器只读，把各层产物按 `block_id` 串起来，逐页显示红框，鼠标移到框上看该块在该层的产物；点击可固定。
+
+```bat
+.venv\Scripts\python.exe scripts\debug\inspect_document.py --root "var\build-exp01" --list
+.venv\Scripts\python.exe scripts\debug\inspect_document.py --root "var\build-exp01" --document sql --open
+.venv\Scripts\python.exe scripts\debug\inspect_document.py --parsed "var\parsed" --headings "var\headings.jsonl" --chunks "var\chunks"
+```
+
+- `--root` 自动探测解析、标题预测、切块、检索单元导出、索引与知识抽取各层；也可用 `--parsed/--headings/--chunks/--export/--index/--extraction` 单独指定某一层。
+- 只读：不修改、不推断、不补写任何产物；找不到页图或某一层时只在界面标为缺失，不报错。
+- 红框信息按层展开：解析层给类型、阅读顺序、置信度、来源引擎与原文；标题层给 label、层级与父标题、章节树节点；切块层给 chunk、层级、title_path 与切分原因；检索单元层给 unit、content_hash、密级、派生表格行记录、图题代理记录，以及向量所在文件与行号、BM25 文件与分词器；事实层给事实与逐字证据区间。
+- 正文↔图片的引用关系目前代码里尚未实现，界面会如实标为缺失，并列出文档里实际存在的关系类型。
 
 ## 验证状态与当前边界
 
