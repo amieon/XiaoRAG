@@ -10,6 +10,8 @@ from uuid import uuid4
 
 import numpy as np
 
+from local_model_env import configure_local_hf_offline
+
 
 VECTOR_STORE_VERSION = "local-content-addressed-npy-v1"
 
@@ -42,6 +44,9 @@ class SentenceTransformerEmbedder:
         self.device = device
         self.batch_size = batch_size
         self.allow_download = bool(allow_download)
+        if not self.allow_download:
+            # 只读本地缓存时一并关闭 hub 联网；必须在导入 sentence_transformers 之前写入。
+            configure_local_hf_offline()
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:

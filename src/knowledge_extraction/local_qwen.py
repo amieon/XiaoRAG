@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 from typing import Any, Callable
+
+from local_model_env import configure_local_hf_offline, hf_offline_env_applied_too_late
 
 from .llm import ChatAssertionExtractor
 
@@ -21,6 +24,16 @@ class QwenLocalAssertionExtractor(ChatAssertionExtractor):
         torch_module: Any = None,
         **kwargs: Any,
     ) -> None:
+        # 必须在导入 torch/transformers 之前写入，否则 hub 常量已解析、离线开关不生效。
+        offline_env = configure_local_hf_offline()
+        if hf_offline_env_applied_too_late():
+            print(
+                "[qwen-local] WARNING: transformers/huggingface_hub 已在进程内提前导入，"
+                "离线环境变量可能不生效；若仍出现联网超时，请在启动前手动设置",
+                file=sys.stderr, flush=True,
+            )
+        print(f"[qwen-local] offline env: {offline_env}", file=sys.stderr, flush=True)
+
         path = Path(model_path).resolve()
         if not path.is_dir() or not (path / "config.json").is_file():
             raise ValueError(f"local_qwen_model_requires_directory_with_config_json:{path}")

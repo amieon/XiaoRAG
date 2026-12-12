@@ -5,6 +5,8 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from local_model_env import configure_local_hf_offline
+
 
 class CrossEncoderReranker:
     """生产重排器；默认离线，模型或依赖缺失时失败，不用随机分数兜底。"""
@@ -24,6 +26,9 @@ class CrossEncoderReranker:
         self.batch_size = batch_size
         self.max_length = max_length
         self.allow_download = bool(allow_download)
+        if not self.allow_download:
+            # 只读本地缓存时一并关闭 hub 联网；必须在导入 sentence_transformers 之前写入。
+            configure_local_hf_offline()
         try:
             from sentence_transformers import CrossEncoder
         except ImportError as exc:

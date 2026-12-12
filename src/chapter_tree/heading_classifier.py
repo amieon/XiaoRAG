@@ -15,6 +15,8 @@ import random
 import re
 from typing import Any, Sequence
 
+from local_model_env import configure_local_hf_offline
+
 
 BODY_LABEL = "body"
 HEADING_LABEL = "heading"
@@ -472,6 +474,8 @@ class TransformerHeadingClassifier:
         self.model_dir = Path(model_dir)
         if not self.model_dir.is_dir():
             raise ValueError(f"Trained model directory does not exist: {self.model_dir}")
+        # 推理只读本地微调目录；离线开关必须在导入 torch/transformers 之前写入。
+        configure_local_hf_offline()
         torch, AutoTokenizer, AutoModelForSequenceClassification = _ml_dependencies()
         self._torch = torch
         self.device = _resolve_device(torch, device)

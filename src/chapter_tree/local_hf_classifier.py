@@ -11,6 +11,8 @@ import sys
 import time
 from typing import Any, Callable
 
+from local_model_env import configure_local_hf_offline, hf_offline_env_applied_too_late
+
 from .zero_shot_classifier import OpenAICompatibleHeadingClassifier
 
 
@@ -86,6 +88,16 @@ class LocalHFHeadingClassifier(OpenAICompatibleHeadingClassifier):
         tokenizer_loader: Callable[..., Any] | None = None,
         torch_module: Any = None,
     ) -> None:
+        # 必须在导入 torch/transformers 之前写入，否则 hub 常量已解析、离线开关不生效。
+        offline_env = configure_local_hf_offline()
+        if hf_offline_env_applied_too_late():
+            print(
+                "[local-hf] WARNING: transformers/huggingface_hub 已在进程内提前导入，"
+                "离线环境变量可能不生效；若仍出现联网超时，请在启动前手动设置",
+                file=sys.stderr, flush=True,
+            )
+        print(f"[local-hf] offline env: {offline_env}", file=sys.stderr, flush=True)
+
         path = Path(model_path).resolve()
         if not path.is_dir() or not (path / "config.json").is_file():
             raise ValueError(f"Local HF model must be a directory containing config.json: {path}")
