@@ -119,7 +119,8 @@ scripts/
     query_task_context.py          # 证据组覆盖、来源路由、有限补检与 TaskContext 直接 Python 入口
     chat_document.py               # 规划／复核／回答 LLM、多轮 loop、会话恢复、反馈模式与 trace
   headings/                      # 标题模型训练与数据集
-    train_heading_classifier.py    # 按文档划分数据并微调标题二分类器
+    train_heading_encoder.py       # 推荐入口：标注／consensus 标签微调小编码器，含正文指纹校验
+    train_heading_classifier.py    # 旧入口：只认 {block_id,label} 简化标签，与标注工具不通用
     build_docx_heading_dataset.py  # 无 OCR 的 DOCX 标题补充、章节树和新样式 DOCX 数据集
   versions/                      # 版本发布与版本对象
     publish_document_version.py    # 发布单文档线性版本并复用不变 child 的向量
@@ -145,7 +146,11 @@ scripts/
     query_dense_pgvector.py        # 独立查询 pgvector dense Top-K
     query_pgvector_top10.py        # 交互式输入字符串，复用本地模型查询 pgvector Top-10
     query_pgvector_hybrid.py       # 一个交互入口：dense／BM25／RRF／RRF＋重排
-  eval/                          # 评测脚本（预留）
+    ocr_vs_model.py                # OCR raw_label 与各标题来源逐块对比，输出 recall／prec 与分歧样例
+    annotate_disagreements.py      # 人工复核分歧块，append-only 落盘并记录正文指纹
+    heading_source_stats.py        # 统计章节树里各标题来源的块数与空 section 分布
+    block_coverage_check.py        # 核对标题预测对解析块的覆盖率与缺失块
+  eval/                          # 评测脚本（当前为空，只有 .gitkeep）
 config/
   parser.json             # 路由、识别和并行参数
   knowledge_extraction.json # 通用提取器选择、按需上下文与 queue 预算，默认规则模式
@@ -292,20 +297,20 @@ PDF 原生文本块与版面 crop 的匹配仍要求 `native_min_coverage=0.9`�
 
 DOCX 自动编号列表另从 OOXML `numPr/numbering.xml` 提取，保存到 `lists` 和 crop 的 `metadata.list_structures`，包括文档内 `num_id`、层级、序号、编号格式和渲染前缀。自动编号段落不会被编号标题规则提升为章节；`num_id` 只用于当前文档，不作为跨版本稳定身份。标题样式与列表编号同时存在时，标题角色优先。
 
-人工标签独立保存为 JSONL，每行一个块。`label` 可直接写 `heading/body`，也兼容 `section_heading/document_title/paragraph/text` 等等价名称：
+训练用的标签有两套格式，互不通用：
 
-```jsonl
-{"block_id":"doc_xxx_p0001_b0000","label":"heading"}
-{"block_id":"doc_xxx_p0001_b0001","label":"body"}
-```
+- 人工标注（`scripts/debug/annotate_disagreements.py` 产出，append-only）：`{document_id, block_id, decision: heading|body|uncertain, text_sha256, reviewer, confirmed_at, evidence{...}}`，同一块取最后一条。训练前按 `text_sha256` 复核正文，对不上或旧记录没有指纹的块整块排除并打印条数，不退回 consensus——重新解析后 `block_id` 稳定但正文已变，旧结论不能静默套上去。
+- 简化手工标签（仅 `train_heading_classifier.py` 使用）：每行 `{block_id, label}`，`label` 可写 `heading/body`，也兼容 `section_heading/document_title/paragraph/text` 等等价名称。
 
-从解析结果训练，输出必须是新目录：
+两套格式不通用：`train_heading_classifier.py --labels` **不能**直接消费 `annotate_disagreements.py` 的标注文件。仓库当前推荐的训练入口是下面这条（`--dry-run` 只构造数据集并打印统计）：
 
 ```bat
-.venv\Scripts\python.exe scripts\headings\train_heading_classifier.py --input var\parsed --labels datasets\heading-labels.jsonl --output var\heading-model-exp01 --base-model hfl/chinese-roberta-wwm-ext --epochs 3 --batch-size 8
+.venv\Scripts\python.exe scripts\headings\train_heading_encoder.py --parsed "var\parsed2" --predictions "DeepSeek=var\probe-deepseek.jsonl" --annotations "var\heading-annotations.jsonl" --features text+raw_label --split document --base-model "models\rbt3" --output "var\heading-model-exp01" --epochs 1 --batch-size 16 --max-length 128 --device cpu
 ```
 
-训练与验证按文档隔离；单文档数据会全部用于训练且没有验证集，不能据此报告泛化精度。训练环境需要 PyTorch、Transformers 和 safetensors，建议与 PaddleOCR 推理环境分开，按本机 CUDA 版本安装 PyTorch。`training_summary.json` 保存超参数、文档划分、类别权重及每轮标题类 F1／混淆矩阵。
+标签优先级 = 人工标注 > consensus；`--consensus-voters models+ocr`（默认）会把 OCR 和 0.6B 都算进投票，正样本会被压到 100 出头，真要训先决定投票方（`--consensus-voters models` 或 `--label-policy source:DeepSeek`）。评估泛化必须用 `--split document`；`--features` 不是 `text` 时推理端必须复用训练脚本的 `build_input_text`，`TransformerHeadingClassifier` 不能直接加载产物。
+
+训练与验证怎么隔离由 `--split` 决定：`document` 按文档切，`random`（默认）会把同篇相邻块同时放进训练和验证，指标偏乐观；单文档数据无论哪种切法都没有验证集，不能据此报告泛化精度。训练环境需要 PyTorch、Transformers 和 safetensors，建议与 PaddleOCR 推理环境分开，按本机 CUDA 版本安装 PyTorch。`training_summary.json` 保存超参数、文档划分、类别权重及每轮标题类 F1／混淆矩阵。
 
 离线预测生成独立 JSONL，不覆盖 IR。无需训练的原生模式：
 
@@ -537,7 +542,7 @@ python scripts/offline/build_chunks_batch.py --input var/full-exp01 --prediction
 执行导出：
 
 ```bat
-.venv\Scripts\python.exe scripts\offline\export_retrieval_units.py --input "var\chunks-exp01\chunks.jsonl" --security "security.json" --producer chapter_tree --output "var\retrieval-units-exp01" --model "models\bge-small-zh-v1.5" --device cpu --batch-size 16
+.venv\Scripts\python.exe scripts\offline\export_retrieval_units.py --input "var\chunks-exp01\chunks.jsonl" --security "config\security.json" --producer chapter_tree --output "var\retrieval-units-exp01" --model "models\bge-small-zh-v1.5" --device cpu --batch-size 16
 ```
 
 原生固定基线使用同一命令，仅把 `--producer` 改为 `native_fixed`，且输入 chunks 的实际策略必须与其一致。**导出层一次性产出全部可检索记录及其编码**：除 `retrieval-units.jsonl`、`retrieval-parents.jsonl`、`retrieval-assets.jsonl` 外，还写出派生的 `retrieval-asset-search.jsonl`（图题检索代理）、`retrieval-table-rows.jsonl`（表格行级记录）、`bm25-index.json` 和 `vectors/vec_*.npy`。图题代理与表格行都是检索单元的确定性派生，在导出层生成后不再由索引层重算。提供 `--model` 时对**全部**检索记录（正文单元＋图题代理＋表格行）做内容寻址向量化，每条记录的 `vector_ref` 指向对应向量。清单除完整 `chunking` 配置外，还包含 `source_path`、`source_sha256`、`source_snapshot`、资产数量及 `asset_manifest`、模型、维度、`vectorization_performed`、实际编码与复用的去重正文数。导出会再次复核资产真实字节；没有任何可检索文本的纯资产文档即使提供模型也不会调用空文本编码，`vectorization_performed=False` 是合法状态。默认只加载本地或已缓存模型，确需下载时显式添加 `--allow-model-download`。
@@ -549,7 +554,7 @@ python scripts/offline/build_chunks_batch.py --input var/full-exp01 --prediction
 `--reuse-vectors` 可重复，指向**已有的导出目录或版本库根**。命中的正文直接复制现成 `.npy`，不再进入编码批次：
 
 ```bat
-.venv\Scripts\python.exe scripts\offline\export_retrieval_units.py --input "var\chunks-exp01\chunks.jsonl" --security "security.json" --producer chapter_tree --output "var\retrieval-units-exp01-v2" --model "models\bge-small-zh-v1.5" --reuse-vectors "var\retrieval-units-exp01" --device cpu
+.venv\Scripts\python.exe scripts\offline\export_retrieval_units.py --input "var\chunks-exp01\chunks.jsonl" --security "config\security.json" --producer chapter_tree --output "var\retrieval-units-exp01-v2" --model "models\bge-small-zh-v1.5" --reuse-vectors "var\retrieval-units-exp01" --device cpu
 ```
 
 `vector_id` 由 `模型 + 正文哈希` 算出，所以只有同模型、同正文的向量才会命中；换模型必然全部重新编码。复用来源里的向量会逐个校验形状、dtype 和有限数值，任一非法即失败关闭，不静默回退到重新编码。复用的向量只做格式校验，**无法证明它确实由该正文算出**——这与版本发布的既有边界一致。清单用 `encoded_unique_text_count` / `reused_unique_text_count` / `reuse_source_count` 记录本次实际编码与复用的数量。批量模式会自动把本批次已导出的文档目录并入复用来源，跨文档相同正文只编码一次。不传该参数时行为完全不变。
@@ -557,7 +562,7 @@ python scripts/offline/build_chunks_batch.py --input var/full-exp01 --prediction
 `--input` 也可以直接传批量切块根目录，不需要逐文档命令或 PowerShell／bash 循环：
 
 ```bat
-python scripts/offline/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu05" --security "security.json" --producer chapter_tree --output "var/full-exp01/retrieval-qwen-gpu06" --model "models/bge-small-zh-v1.5" --device cpu --batch-size 16
+python scripts/offline/export_retrieval_units.py --input "var/full-exp01/chunks-qwen-gpu05" --security "config\security.json" --producer chapter_tree --output "var/full-exp01/retrieval-qwen-gpu06" --model "models/bge-small-zh-v1.5" --device cpu --batch-size 16
 ```
 
 批量模式只消费同目录 `self_check.json` 中 `integrity.status=passed` 且非空的 `chunks.jsonl`；失败、未通过校验和空分块文件在 `batch-manifest.json` 中明确记录为 skipped，不混入语料。上游 `batch-manifest.json` 中没有 chunks 的切块失败文档也会记为 `upstream_chunk_failed`；通过完整性校验但既没有非空文本 child 又没有资产的文档记为 `no_nonempty_retrieval_units`，不会送入合并器；纯图片等资产文档则正常导出。整个批次只创建一个嵌入器并复用；单文档导出保存在 `documents/`，自动合并后的建库输入位于 `merged/`。每导出完一篇文档，它的目录就并入本批次的复用来源，因此**跨文档的相同正文只编码一次**。向量化合并会保留各记录的 `vector_ref`，同一 `vector_id` 只复制一份；普通文本输入混合向量化状态、模型或维度，以及同 ID 不同向量字节都会失败，零文本的纯资产输入可与已向量化文本输入合并。其他选中文档若导出失败则整个任务失败关闭，不把静默缺文档的合并结果标记为完整。
@@ -710,7 +715,7 @@ dense／BM25 各 Top-50
 ```
 
 ```bat
-.venv\Scripts\python.exe scripts\debug\query_pgvector_hybrid.py --mode rrf-rerank --index "var\retrieval-index-exp01" --schema retrieval_exp01 --rerank-model "models\bge-reranker-base" --rerank-k 30 --rerank-batch-size 8 --rerank-max-length 512 --device cuda
+.venv\Scripts\python.exe scripts\debug\query_pgvector_hybrid.py --mode rrf-rerank --index "var\retrieval-index-exp01" --schema retrieval_exp01 --rerank-model "models\bge-reranker-v2-m3" --rerank-k 30 --rerank-batch-size 8 --rerank-max-length 512 --device cuda
 ```
 
 这里的模型目录只是示例，必须换成本机真实存在的 Cross-Encoder 目录。默认 `local_files_only=True`，本地不存在时直接失败，不会擅自联网；只有显式添加 `--allow-reranker-download` 才允许使用模型 ID 下载。为兼容旧命令，省略 `--mode` 时，无重排模型默认使用 `rrf`，提供 `--rerank-model` 则自动使用 `rrf-rerank`；如果显式选择其他模式却传重排模型，会直接报参数错误。
@@ -927,7 +932,7 @@ set MILVUS_URI=var\milvus\retrieval.db
 本地 Qwen＋本地嵌入模型的完整示例：
 
 ```bat
-.venv\Scripts\python.exe scripts\orchestration\run_document_build.py --input "var\incoming" --output "var\build-exp01" --security "security.json" --heading-mode zero-shot --local-model "models\Qwen3-0.6B" --hierarchy-mode streaming --disable-thinking --embedding-model "models\bge-small-zh-v1.5" --heading-device cuda --embedding-device cuda --batch-size 16 --store "var\knowledge-version-store"
+.venv\Scripts\python.exe scripts\orchestration\run_document_build.py --input "var\incoming" --output "var\build-exp01" --security "config\security.json" --heading-mode zero-shot --local-model "models\Qwen3-0.6B" --hierarchy-mode streaming --disable-thinking --embedding-model "models\bge-small-zh-v1.5" --heading-device cuda --embedding-device cuda --batch-size 16 --store "var\knowledge-version-store"
 ```
 
 `--store` 可省略；省略时只运行前四阶段。提供时，程序会把 `retrieval/documents/` 下每份单文档导出分别发布，不把多文档 merged 误当成单文档版本；发布阶段仍然不加载模型。修改原件后保持原始路径不变，换用 `var\build-exp02` 再运行一次即可产生下一 revision；原件未变则对应文档返回 `unchanged`。远程 zero-shot 可改用 `--heading-model` 和 `--base-url`，API key 仍只从原环境变量读取，不进入命令或结果清单。
