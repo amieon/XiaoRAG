@@ -494,6 +494,7 @@ def main() -> int:
         encoded = {name: value.to(device) for name, value in encoded.items()}
         encoded["labels"] = torch.tensor(
             [LABEL_TO_ID[item["label"]] for item in batch], dtype=torch.long,
+            device=device,
         )
         return encoded
 
@@ -556,7 +557,7 @@ def main() -> int:
             )
             optimizer.step()
             scheduler.step()
-            loss_sum += float(loss) * len(labels)
+            loss_sum += float(loss.detach()) * len(labels)
             seen += len(labels)
         train_predictions = predict(train, args.batch_size)
         epoch_result = {
