@@ -71,6 +71,11 @@ def load_trees(source: str | Path) -> list[tuple[Path, dict]]:
     return trees
 
 
+def _is_native_passthrough(row: dict) -> bool:
+    """NativeHeadingClassifier 的直通行不是模型预测，不能算进模型召回／误判统计。"""
+    return row.get("mode") == "native" or row.get("decision_source") == "docx_native_trust"
+
+
 def load_predictions(path: str | Path) -> dict[tuple[str, str], dict]:
     """读取标题预测 JSONL；键为 (document_id, block_id)，重复或非法行直接失败。"""
     rows: dict[tuple[str, str], dict] = {}
@@ -219,7 +224,7 @@ def summarize(trees, predictions=None, blocks=None, top: int = 5) -> dict:
                 block_id for node in nodes for block_id in (node.get("block_ids") or [])
             }
             for (row_document, block_id), row in predictions.items():
-                if row_document != document_id:
+                if row_document != document_id or _is_native_passthrough(row):
                     continue
                 if row["label"] == "body" and block_id in source_by_block:
                     overridden[source_by_block[block_id]] += 1
@@ -245,21 +250,33 @@ def summarize(trees, predictions=None, blocks=None, top: int = 5) -> dict:
             "model_heading_but_body": document_vetoed,
         })
 
+    prediction_modes: Counter[str] = Counter()
+    if predictions:
+        for (row_document, _), row in predictions.items():
+            if row_document in document_ids:
+                prediction_modes[row.get("mode") or "unknown"] += 1
+
     native = None
     if blocks:
         scoped = {key: item for key, item in blocks.items() if key[0] in document_ids}
         native_blocks = {key: item for key, item in scoped.items() if item["native_heading_count"]}
+        model_rows = {
+            key: row for key, row in (predictions or {}).items()
+            if not _is_native_passthrough(row)
+        }
         native = {
             "block_count": len(scoped),
             "native_heading_block_count": len(native_blocks),
-            "with_prediction": sum(1 for key in native_blocks if predictions and key in predictions),
-            "model_heading": sum(
+            "native_passthrough": sum(
                 1 for key in native_blocks
-                if predictions and predictions.get(key, {}).get("label") == "heading"
+                if predictions and _is_native_passthrough(predictions.get(key, {}))
+            ),
+            "model_predicted": sum(1 for key in native_blocks if key in model_rows),
+            "model_heading": sum(
+                1 for key in native_blocks if model_rows.get(key, {}).get("label") == "heading"
             ),
             "model_body": sum(
-                1 for key in native_blocks
-                if predictions and predictions.get(key, {}).get("label") == "body"
+                1 for key in native_blocks if model_rows.get(key, {}).get("label") == "body"
             ),
         }
 
@@ -274,6 +291,7 @@ def summarize(trees, predictions=None, blocks=None, top: int = 5) -> dict:
         "model_body_but_heading_total": sum(overridden.values()),
         "model_heading_but_body_total": vetoed,
         "documents": documents,
+        "prediction_modes": dict(prediction_modes),
         "empty_sections": empty_sections,
         "native": native,
         "samples": {name: rows[:top] for name, rows in samples.items()},
@@ -319,15 +337,24 @@ def render(summary: dict) -> str:
             lines.append(f"  模型判 body 仍成标题 · {source:<24} {count:>6}")
         lines.append(f"  模型判 body 仍成标题 · 合计 {summary['model_body_but_heading_total']}")
         lines.append(f"  模型判 heading 但树里不是标题 {summary['model_heading_but_body_total']}")
+    if summary["prediction_modes"]:
+        modes = " ".join(
+            f"{name}={count}"
+            for name, count in sorted(summary["prediction_modes"].items())
+        )
+        lines.append("")
+        lines.append(f"预测文件行的来源（mode）：{modes}")
+        lines.append("  mode=native 是 NativeHeadingClassifier 的直通行，不是模型预测，已从模型统计中排除")
     if summary["native"]:
         native = summary["native"]
         lines.append("")
         lines.append(
             f"可信原生标题证据（需要 --parsed）：{native['native_heading_block_count']} / "
-            f"{native['block_count']} 块；其中模型给了预测 {native['with_prediction']} "
+            f"{native['block_count']} 块；其中原生直通 {native['native_passthrough']}、"
+            f"模型预测 {native['model_predicted']}"
             f"（heading {native['model_heading']} / body {native['model_body']}）"
         )
-        lines.append("  原生证据只标正例，只能看召回；零样本管线默认不问这些块，给预测数为 0 属正常")
+        lines.append("  原生证据只标正例，只能看召回；零样本管线默认不问这些块，模型预测数为 0 属正常")
     lines.append("")
     lines.append("按文档：")
     for row in summary["documents"]:

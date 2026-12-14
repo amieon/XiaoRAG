@@ -83,6 +83,7 @@ class LocalHFHeadingClassifier(OpenAICompatibleHeadingClassifier):
         max_tokens: int = 4096,
         disable_thinking: bool = False,
         use_response_format: bool = True,
+        response_format_mode: str = "json_object",
         max_retries: int = 2,
         model_loader: Callable[..., Any] | None = None,
         tokenizer_loader: Callable[..., Any] | None = None,
@@ -107,6 +108,11 @@ class LocalHFHeadingClassifier(OpenAICompatibleHeadingClassifier):
             raise ValueError("max_retries must be non-negative")
         if device != "auto" and not device.strip():
             raise ValueError("device must be auto or a non-empty device specification")
+        if response_format_mode != "json_object":
+            raise ValueError(
+                "local HF path uses token-level constrained decoding and does not accept "
+                f"response_format_mode={response_format_mode!r}"
+            )
 
         if model_loader is None or tokenizer_loader is None or torch_module is None:
             try:
@@ -137,6 +143,7 @@ class LocalHFHeadingClassifier(OpenAICompatibleHeadingClassifier):
         self.generation_count = 0
         # 仅保留统一请求结构；本地 Transformers 不声称具有服务端 JSON grammar 约束。
         self.use_response_format = use_response_format
+        self.response_format_mode = response_format_mode
         self.torch = torch_module
         print(f"[local-hf] loading tokenizer: {path}", file=sys.stderr, flush=True)
         self.tokenizer = tokenizer_loader(str(path), local_files_only=True)

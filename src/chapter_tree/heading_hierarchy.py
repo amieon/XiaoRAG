@@ -12,7 +12,9 @@ from typing import Any, Sequence
 
 from .heading_classifier import HEADING_LABEL, HeadingExample
 from .tree import numbering_level
-from .zero_shot_classifier import _content, _json_content
+from .zero_shot_classifier import (
+    _build_response_format, _content, _json_content, _parents_schema, _single_parent_schema,
+)
 
 
 HIERARCHY_MODES = ("none", "streaming", "streaming-context", "global")
@@ -65,7 +67,10 @@ class HeadingHierarchyResolver:
         closed = stack[len(retained):]
         return (retained[-1] if retained else None), closed
 
-    def _payload(self, system: str, user: Any) -> dict[str, Any]:
+    def _payload(
+        self, system: str, user: Any,
+        schema_name: str | None = None, schema: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         payload = {
             "model": self.client.model,
             "temperature": 0,
@@ -76,7 +81,10 @@ class HeadingHierarchyResolver:
             ],
         }
         if self.client.use_response_format:
-            payload["response_format"] = {"type": "json_object"}
+            # 鸭子类型的测试替身可能没有该属性；缺省值与 CLI 默认保持一致。
+            payload["response_format"] = _build_response_format(
+                getattr(self.client, "response_format_mode", "json_object"), schema_name, schema,
+            )
         if self.client.disable_thinking:
             payload["enable_thinking"] = False
             payload["chat_template_kwargs"] = {"enable_thinking": False}
@@ -104,9 +112,11 @@ class HeadingHierarchyResolver:
 parent_id只能是当前标题之前的heading_id，顶级标题为null。不得修改、增加或遗漏ID。
 同级章节选择同一个父节点；子章节选择最近的语义父标题。
 只输出JSON：{"predictions":[{"heading_id":"h001","parent_id":"h000"}]}。"""
-        response = self.client._post(self._payload(system, {
-            "headings": headings, "query_heading_ids": query_ids,
-        }))
+        response = self.client._post(self._payload(
+            system,
+            {"headings": headings, "query_heading_ids": query_ids},
+            "heading_parents", _parents_schema(query_ids, local_ids),
+        ))
         decoded = _json_content(_content(response))
         rows = decoded.get("predictions") if isinstance(decoded, dict) else None
         if not isinstance(rows, list):
@@ -162,7 +172,7 @@ parent_id必须逐字复制active_path中某项的heading_id，不得创造节�
 只输出JSON，例如{"parent_id":"root"}。不要照抄示例或其他标题的ID。"""
         valid = {node.local_id for node in stack}
         allowed = ["root"] + [node.local_id for node in stack]
-        payload = self._payload(system, user)
+        payload = self._payload(system, user, "heading_parent", _single_parent_schema(allowed))
         messages = payload["messages"]
         for attempt in range(self.max_retries + 1):
             content = ""

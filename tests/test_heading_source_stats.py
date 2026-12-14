@@ -95,14 +95,18 @@ class HeadingSourceStatsTests(unittest.TestCase):
 
     def _predictions(self, path: Path):
         rows = [
-            {"document_id": "doc-a", "block_id": "a_b1", "label": "heading"},
-            {"document_id": "doc-a", "block_id": "a_b2", "label": "body"},
+            # 原生直通行：不是模型预测，不能计入模型召回或误判统计。
+            {"document_id": "doc-a", "block_id": "a_b1", "label": "heading",
+             "mode": "native", "decision_source": "docx_native_trust"},
+            {"document_id": "doc-a", "block_id": "a_b2", "label": "body",
+             "mode": "zero_shot_llm"},
             # 模型说 body，但版面标签／编号规则仍把它抬成标题。
             {"document_id": "doc-a", "block_id": "a_b3", "label": "body"},
             {"document_id": "doc-a", "block_id": "a_b5", "label": "body"},
             # 模型说 heading，但树里不是标题。
             {"document_id": "doc-a", "block_id": "a_b4", "label": "heading"},
-            {"document_id": "doc-b", "block_id": "b_b1", "label": "heading"},
+            {"document_id": "doc-b", "block_id": "b_b1", "label": "heading",
+             "mode": "zero_shot_llm"},
         ]
         path.write_text(
             "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
@@ -194,9 +198,11 @@ class HeadingSourceStatsTests(unittest.TestCase):
             self.assertEqual(row["next_text"], "正文段落。")
             self.assertEqual(summary["native"]["block_count"], 6)
             self.assertEqual(summary["native"]["native_heading_block_count"], 1)
-            # 原生证据只标正例；这里模型对该块判 heading，召回侧可对照。
-            self.assertEqual(summary["native"]["with_prediction"], 1)
-            self.assertEqual(summary["native"]["model_heading"], 1)
+            # 该块的预测行是 mode=native 的直通行，不能算成模型预测。
+            self.assertEqual(summary["native"]["native_passthrough"], 1)
+            self.assertEqual(summary["native"]["model_predicted"], 0)
+            self.assertEqual(summary["native"]["model_heading"], 0)
+            self.assertEqual(summary["prediction_modes"]["native"], 1)
             text = SCRIPT.render(summary)
             self.assertIn("前一块:", text)
             self.assertIn("可信原生标题证据", text)

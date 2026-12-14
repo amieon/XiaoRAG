@@ -23,9 +23,9 @@ SYSTEM_PROMPT = """你是文档结构标注器。判断每个当前块是章节�
 3. 无编号标题需结合前后文判断层级；无法确定更深关系时选择1级，不要编造编号。
 4. label只能是heading或body；heading_level仅heading需要，为1到6的整数，body必须为null。
 5. raw_label只是上游证据，不得抄入label；例如raw_label=text时，输出label应为body。
-6. 输入的每个块必须恰好输出一次，保持block_id不变。
+6. predictions必须恰好以输入的每个block_id为键，不得增加、遗漏或重复。
 7. 不得输出text、body或其他额外字段，不得复述原文。
-只输出JSON对象：{"predictions":[{"block_id":"...","label":"heading","heading_level":1}]}。
+只输出JSON对象：{"predictions":{"<block_id>":{"label":"heading","heading_level":1}}}。
 """
 
 
@@ -72,6 +72,16 @@ def _content(payload: dict[str, Any]) -> str:
     return content.strip()
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """键控对象下重复键会让 json.loads 静默保留最后一个，必须显式失败关闭。"""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Model JSON contains a duplicate key: {key!r}")
+        result[key] = value
+    return result
+
+
 def _json_content(content: str) -> Any:
     stripped = content.strip()
     if stripped.startswith("```"):
@@ -82,7 +92,7 @@ def _json_content(content: str) -> Any:
             lines = lines[:-1]
         stripped = "\n".join(lines).strip()
     try:
-        return json.loads(stripped)
+        return json.loads(stripped, object_pairs_hook=_reject_duplicate_keys)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Model did not return valid JSON: {exc.msg}") from exc
 
@@ -148,6 +158,127 @@ def _validated_prediction(value: Any, expected_ids: set[str]) -> dict[str, Any]:
     return result
 
 
+RESPONSE_FORMAT_MODES = ("json_object", "json_schema")
+
+
+def _predictions_schema(block_ids: Sequence[str]) -> dict[str, Any]:
+    """本批二分类输出的严格 schema：predictions 以本批代号为键，重复与遗漏都无处可藏。
+
+    数组形式依赖 minItems/maxItems，而实测 Ollama 不强制数组长度，同一个 block_id 可以
+    重复出现并挤掉别的块；对象键加 required 是各实现都支持的基本约束。模型看不到 schema，
+    值是否正确仍由 _validated_prediction 判定。
+    """
+    ids = list(block_ids)
+    if not ids:
+        raise ValueError("predictions schema requires at least one block id")
+    # label 与 heading_level 必须自洽：heading 只接受 1..6，body 只接受 null。
+    heading_row = {
+        "type": "object",
+        "properties": {
+            "label": {"type": "string", "enum": [HEADING_LABEL]},
+            "heading_level": {"type": "integer", "enum": [1, 2, 3, 4, 5, 6]},
+        },
+        "required": ["label", "heading_level"],
+        "additionalProperties": False,
+    }
+    body_row = {
+        "type": "object",
+        "properties": {
+            "label": {"type": "string", "enum": [BODY_LABEL]},
+            "heading_level": {"type": "null"},
+        },
+        "required": ["label", "heading_level"],
+        "additionalProperties": False,
+    }
+    return {
+        "type": "object",
+        "properties": {
+            "predictions": {
+                "type": "object",
+                "properties": {
+                    block_id: {"oneOf": [heading_row, body_row]} for block_id in ids
+                },
+                "required": ids,
+                "additionalProperties": False,
+            },
+        },
+        "required": ["predictions"],
+        "additionalProperties": False,
+    }
+
+
+def _prediction_rows(decoded: Any) -> Any:
+    """predictions 既接受按 block_id 键控的对象，也接受旧的数组形式。
+
+    对象形式下重复键在语法上不可能；数组形式仍被本地 token 级约束解码使用。
+    非对象取值会被丢弃，随后由“必须覆盖全部输入块”失败关闭。
+    """
+    rows = decoded.get("predictions") if isinstance(decoded, dict) else decoded
+    if isinstance(rows, dict):
+        return [
+            {"block_id": key, **value}
+            for key, value in rows.items() if isinstance(value, dict)
+        ]
+    return rows
+
+
+def _single_parent_schema(parent_ids: Sequence[str]) -> dict[str, Any]:
+    """streaming 层级：parent_id 只能逐字复制活动路径里的某个 ID。"""
+    ids = list(parent_ids)
+    if not ids:
+        raise ValueError("single parent schema requires at least one candidate id")
+    return {
+        "type": "object",
+        "properties": {"parent_id": {"type": "string", "enum": ids}},
+        "required": ["parent_id"],
+        "additionalProperties": False,
+    }
+
+
+def _parents_schema(heading_ids: Sequence[str], parent_ids: Sequence[str]) -> dict[str, Any]:
+    """global 层级：每个待定标题恰好一行，父节点只能是本文档内更早的标题或 null。
+
+    “父节点必须出现在子节点之前”无法用 JSON Schema 表达，仍由调用方校验。
+    """
+    query = list(heading_ids)
+    parents = list(parent_ids)
+    if not query:
+        raise ValueError("parents schema requires at least one query heading id")
+    return {
+        "type": "object",
+        "properties": {
+            "predictions": {
+                "type": "array",
+                "minItems": len(query),
+                "maxItems": len(query),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "heading_id": {"type": "string", "enum": query},
+                        "parent_id": {"type": ["string", "null"], "enum": [*parents, None]},
+                    },
+                    "required": ["heading_id", "parent_id"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["predictions"],
+        "additionalProperties": False,
+    }
+
+
+def _build_response_format(
+    mode: str, name: str | None, schema: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """json_schema 交给服务端 grammar 约束字段；其余情况一律退回 json_object。"""
+    if mode == "json_schema" and name is not None and schema is not None:
+        return {
+            "type": "json_schema",
+            "json_schema": {"name": name, "strict": True, "schema": schema},
+        }
+    return {"type": "json_object"}
+
+
 class OpenAICompatibleHeadingClassifier:
     """批量零样本判别；transport 仅供无网络单元测试替换。"""
 
@@ -160,6 +291,7 @@ class OpenAICompatibleHeadingClassifier:
         timeout: float = 120.0,
         max_tokens: int = 4096,
         use_response_format: bool = True,
+        response_format_mode: str = "json_object",
         disable_thinking: bool = False,
         max_retries: int = 2,
         transport: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -172,12 +304,18 @@ class OpenAICompatibleHeadingClassifier:
             raise ValueError("max_tokens must be at least 256")
         if max_retries < 0:
             raise ValueError("max_retries must be non-negative")
+        if response_format_mode not in RESPONSE_FORMAT_MODES:
+            raise ValueError(
+                f"response_format_mode must be one of {RESPONSE_FORMAT_MODES}: "
+                f"{response_format_mode!r}"
+            )
         self.url = _endpoint(base_url)
         self.model = model.strip()
         self.api_key = api_key if api_key is not None else os.environ.get("HEADING_MODEL_API_KEY")
         self.timeout = timeout
         self.max_tokens = max_tokens
         self.use_response_format = use_response_format
+        self.response_format_mode = response_format_mode
         self.disable_thinking = disable_thinking
         self.max_retries = max_retries
         self.transport = transport
@@ -227,7 +365,9 @@ class OpenAICompatibleHeadingClassifier:
             ],
         }
         if self.use_response_format:
-            payload["response_format"] = {"type": "json_object"}
+            payload["response_format"] = _build_response_format(
+                self.response_format_mode, "heading_predictions", _predictions_schema(local_ids),
+            )
         if self.disable_thinking:
             # Qwen 兼容服务常见两种开关；只有用户显式要求时才发送这些扩展字段。
             payload["enable_thinking"] = False
@@ -241,14 +381,14 @@ class OpenAICompatibleHeadingClassifier:
                 format_recovery = None
                 try:
                     decoded = _json_content(content)
-                    rows = decoded.get("predictions") if isinstance(decoded, dict) else decoded
+                    rows = _prediction_rows(decoded)
                 except ValueError:
                     rows = _recover_single_prediction_from_invalid_json(content, expected_ids)
                     if rows is None:
                         raise
                     format_recovery = "whitelist_fields_from_invalid_json"
                 if not isinstance(rows, list):
-                    raise ValueError("Model JSON must contain a predictions array")
+                    raise ValueError("Model JSON must contain predictions as an object or array")
                 known_rows = []
                 extra_block_ids = []
                 for row in rows:
@@ -327,7 +467,7 @@ class OpenAICompatibleHeadingClassifier:
                 correction = json.dumps({
                     "error": str(exc),
                     "instruction": (
-                        "重新标注同一批块。每个输入block_id恰好输出一次；"
+                        "重新标注同一批块。predictions必须恰好以每个输入block_id为键；"
                         "label只能是heading或body，不得复制raw_label；"
                         "heading_level仅heading为1到6的整数，body必须为null。"
                         "不得把本提示中的说明文字当作block_id或输出值。"

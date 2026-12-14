@@ -28,7 +28,9 @@ from chapter_tree.heading_classifier import (
 from chapter_tree.heading_hierarchy import HIERARCHY_MODES, predict_document_structure
 from chapter_tree.local_hf_classifier import LocalHFHeadingClassifier
 from chapter_tree.native_classifier import NativeHeadingClassifier
-from chapter_tree.zero_shot_classifier import OpenAICompatibleHeadingClassifier
+from chapter_tree.zero_shot_classifier import (
+    RESPONSE_FORMAT_MODES, OpenAICompatibleHeadingClassifier,
+)
 from doc_parser.native_text import reflow_native_documents
 
 
@@ -48,6 +50,8 @@ def _run_fingerprint(classifier, args) -> str:
         "max_length": args.max_length,
         "disable_thinking": args.disable_thinking,
         "use_response_format": not args.without_response_format,
+        # 缺省只用于外部构造的参数替身；main() 的 argparse 总会给出该字段。
+        "response_format_mode": getattr(args, "response_format_mode", "json_object"),
         "hierarchy_mode": args.hierarchy_mode,
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -90,6 +94,13 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--disable-thinking", action="store_true")
     parser.add_argument("--without-response-format", action="store_true")
+    parser.add_argument(
+        "--response-format-mode", choices=RESPONSE_FORMAT_MODES, default="json_object",
+        help=(
+            "远程 zero-shot 的输出约束：json_object 只保证合法 JSON；"
+            "json_schema 额外把字段与取值交给服务端 grammar 约束"
+        ),
+    )
     parser.add_argument("--output", required=True, help="New prediction JSONL path")
     parser.add_argument(
         "--resume", action="store_true",
@@ -107,6 +118,10 @@ def main() -> None:
     output = Path(args.output)
     if args.local_model and args.mode != "zero-shot":
         raise ValueError("--local-model 只用于 --mode zero-shot")
+    if args.local_model and args.response_format_mode != "json_object":
+        raise ValueError(
+            "--local-model 走 token 级约束解码，不接受 --response-format-mode json_schema"
+        )
     if args.hierarchy_mode and args.mode != "zero-shot":
         raise ValueError("--hierarchy-mode 需要与 --mode zero-shot 一起使用")
     if args.resume and not args.hierarchy_mode:
@@ -146,6 +161,7 @@ def main() -> None:
                 max_tokens=args.max_tokens,
                 disable_thinking=args.disable_thinking,
                 use_response_format=not args.without_response_format,
+                response_format_mode=args.response_format_mode,
             )
         else:
             classifier = OpenAICompatibleHeadingClassifier(
@@ -155,6 +171,7 @@ def main() -> None:
                 max_tokens=args.max_tokens,
                 disable_thinking=args.disable_thinking,
                 use_response_format=not args.without_response_format,
+                response_format_mode=args.response_format_mode,
             )
     else:
         if not args.model:
