@@ -135,6 +135,57 @@ def test_transformer_prediction_can_supply_heading_and_veto_upstream():
     assert tree["nodes"][1]["heading_source"] == "transformer"
 
 
+def test_hybrid_prediction_cannot_promote_caption_or_footnote():
+    blocks = [
+        block("b0", "第一章 总则", kind="heading", native_kind="paragraph_title"),
+        block("b1", "图5 组网拓扑", native_kind="figure_title"),
+        block("b2", "龙芯中科技术股份有限公司", native_kind="vision_footnote"),
+        block("b3", "表1 参数表", native_kind="table_title"),
+        block("b4", "正文"),
+    ]
+    predictions = [
+        {"block_id": "b1", "label": "heading", "heading_level": 1, "mode": "zero_shot_llm"},
+        {"block_id": "b2", "label": "heading", "heading_level": 1, "mode": "zero_shot_llm"},
+        {"block_id": "b3", "label": "heading", "heading_level": 1, "mode": "zero_shot_llm"},
+    ]
+    tree = build_chapter_tree(
+        blocks, document_id="caption", predictions=predictions,
+        config=ChapterTreeConfig(heading_mode="hybrid"),
+    )
+    assert [item["is_heading"] for item in tree["block_decisions"]] == [True, False, False, False, False]
+    rejected = [item for item in tree["warnings"] if item["type"] == "caption_heading_prediction_rejected"]
+    assert {item["block_id"] for item in rejected} == {"b1", "b2", "b3"}
+    assert {item["raw_label"] for item in rejected} == {
+        "figure_title", "vision_footnote", "table_title",
+    }
+    assert tree["stats"]["heading_block_count"] == 1
+
+
+def test_hybrid_prediction_rejects_caption_whose_raw_label_is_in_metadata():
+    caption = block("b0", "图5 组网拓扑", native_kind="paragraph")
+    caption["metadata"]["raw_label"] = "figure_title"
+    body = block("b1", "正文")
+    tree = build_chapter_tree(
+        [caption, body], document_id="metadata-caption",
+        predictions=[{"block_id": "b0", "label": "heading", "heading_level": 1, "mode": "zero_shot_llm"}],
+        config=ChapterTreeConfig(heading_mode="hybrid"),
+    )
+    assert [item["is_heading"] for item in tree["block_decisions"]] == [False, False]
+    assert tree["warnings"][0]["type"] == "caption_heading_prediction_rejected"
+
+
+def test_caption_block_is_not_promoted_by_numbering_when_prediction_is_body():
+    caption = block("b0", "3.4.2 漏洞复现记录一：对象级越权", kind="paragraph", native_kind="figure_title")
+    body = block("b1", "正文")
+    tree = build_chapter_tree(
+        [caption, body], document_id="numbered-caption",
+        predictions=[{"block_id": "b0", "label": "body", "mode": "zero_shot_llm"}],
+        config=ChapterTreeConfig(heading_mode="hybrid"),
+    )
+    assert [item["is_heading"] for item in tree["block_decisions"]] == [False, False]
+    assert not any(w["type"] == "caption_heading_prediction_rejected" for w in tree["warnings"])
+
+
 def test_cli_round_trip_does_not_modify_document_ir(tmp_path):
     ir = {
         "document_id": "cli", "source_path": "cli.docx", "source_hash": "abc",

@@ -119,7 +119,7 @@ scripts/
     query_task_context.py          # 证据组覆盖、来源路由、有限补检与 TaskContext 直接 Python 入口
     chat_document.py               # 规划／复核／回答 LLM、多轮 loop、会话恢复、反馈模式与 trace
   headings/                      # 标题模型训练与数据集
-    train_heading_encoder.py       # 推荐入口：标注／consensus 标签微调小编码器，含正文指纹校验与图题排除
+    train_heading_encoder.py       # 推荐入口：标注／consensus 标签微调小编码器，含正文指纹校验与图题／脚注排除
     build_docx_heading_dataset.py  # 无 OCR 的 DOCX 标题补充、章节树和新样式 DOCX 数据集
   versions/                      # 版本发布与版本对象
     publish_document_version.py    # 发布单文档线性版本并复用不变 child 的向量
@@ -306,7 +306,7 @@ DOCX 自动编号列表另从 OOXML `numPr/numbering.xml` 提取，保存到 `li
 .venv\Scripts\python.exe scripts\headings\train_heading_encoder.py --parsed "var\parsed2" --predictions "DeepSeek=var\probe-deepseek.jsonl" --annotations "var\heading-annotations.jsonl" --features text+raw_label --split document --base-model "models\rbt3" --output "var\heading-model-exp01" --epochs 1 --batch-size 16 --max-length 128 --device cpu
 ```
 
-标签优先级 = 人工标注 > consensus；`--consensus-voters models+ocr`（默认）除模型预测外还会把 OCR 拉进投票，再通过 `--predictions` 塞进 0.6B 时正样本会被压到 100 出头，真要训先决定投票方（`--consensus-voters models` 或 `--label-policy source:DeepSeek`）。图题／表题（`caption`、`figure_title`、`figure_caption`、`image_title`、`image_caption`、`table_title`、`table_caption`）即使被标成 heading 也整块排除并打印条数、写进 `training_summary.json` 的 `excluded_caption_headings`，避免把"图5 ……"学成章节标题；标签是 body 的图题保留作负例。评估泛化必须用 `--split document`；`--features` 不是 `text` 时推理端必须复用训练脚本的 `build_input_text`——`TransformerHeadingClassifier` 加载时会读 `training_summary.json` 的 `features`，非 `text` 直接报错（旧 summary 没有该字段按 `text` 处理），不会静默把错配的输入喂进模型。
+标签优先级 = 人工标注 > consensus；`--consensus-voters models+ocr`（默认）除模型预测外还会把 OCR 拉进投票，再通过 `--predictions` 塞进 0.6B 时正样本会被压到 100 出头，真要训先决定投票方（`--consensus-voters models` 或 `--label-policy source:DeepSeek`）。图题／表题／视觉脚注（`caption`、`figure_title`、`figure_caption`、`image_title`、`image_caption`、`table_title`、`table_caption`、`vision_footnote`，统一定义在 `src/chapter_tree/heading_labels.py`）即使被标成 heading 也整块排除并打印条数、写进 `training_summary.json` 的 `excluded_caption_headings`，避免把"图5 ……"或页脚公司名学成章节标题；标签是 body 的这类块保留作负例。评估泛化必须用 `--split document`；`--features` 不是 `text` 时推理端必须复用训练脚本的 `build_input_text`——`TransformerHeadingClassifier` 加载时会读 `training_summary.json` 的 `features`，非 `text` 直接报错（旧 summary 没有该字段按 `text` 处理），不会静默把错配的输入喂进模型。
 
 训练与验证怎么隔离由 `--split` 决定：`document` 按文档切，`random`（默认）会把同篇相邻块同时放进训练和验证，指标偏乐观；单文档数据无论哪种切法都没有验证集，不能据此报告泛化精度。训练环境需要 PyTorch、Transformers 和 safetensors，建议与 PaddleOCR 推理环境分开，按本机 CUDA 版本安装 PyTorch。`training_summary.json` 保存超参数、文档划分、类别权重及每轮标题类 F1／混淆矩阵。
 
@@ -462,7 +462,7 @@ documents/<原文档名>/
 .venv\Scripts\python.exe scripts\offline\build_chapter_tree.py --input "var\parsed\results\document.json" --output "var\chapter-tree-exp02" --mode hybrid --predictions "var\heading-predictions-exp01.jsonl"
 ```
 
-`--mode native` 只信任原生标题；`upstream` 使用上游标签和显式编号；`hybrid` 合并三类证据。输出目录必须为空，且不修改 `document.json`。每份输出包含：
+`--mode native` 只信任原生标题；`upstream` 使用上游标签和显式编号；`hybrid` 合并三类证据。`hybrid` 下预测为 heading 的图题／表题／视觉脚注（`raw_label` 属于 `CAPTION_RAW_LABELS`）不会提升为章节节点，并记录 `caption_heading_prediction_rejected` 警告——与训练侧排除口径共用 `src/chapter_tree/heading_labels.py`，`zero-shot` 的预测也不会再把"图5 ……"或页脚公司名带进章节树。输出目录必须为空，且不修改 `document.json`。每份输出包含：
 
 - `chapter-tree.json`：`chapter-tree.v1`，保存任意深度节点、标题路径、块归属、判定来源、层级跳跃警告和覆盖自检。
 - `chapter-groups.json`：`chapter-groups.v1`，保存扁平结构 groups。空祖先标题并入首个有正文的后代，尾部纯标题保留为显式 heading-only group；每个输入块恰好覆盖一次。后续 CDC 只生成 parent/child 两层，不增加孙块。
@@ -555,7 +555,7 @@ python scripts/offline/build_chunks_batch.py --input var/full-exp01 --prediction
 .venv\Scripts\python.exe scripts\offline\export_retrieval_units.py --input "var\chunks-exp01\chunks.jsonl" --security "config\security.json" --producer chapter_tree --output "var\retrieval-units-exp01-v2" --model "models\bge-small-zh-v1.5" --reuse-vectors "var\retrieval-units-exp01" --device cpu
 ```
 
-`vector_id` 由 `模型 + 正文哈希` 算出，所以只有同模型、同正文的向量才会命中；换模型必然全部重新编码。复用来源里的向量会逐个校验形状、dtype 和有限数值，任一非法即失败关闭，不静默回退到重新编码。复用的向量只做格式校验，**无法证明它确实由该正文算出**——这与版本发布的既有边界一致。清单用 `encoded_unique_text_count` / `reused_unique_text_count` / `reuse_source_count` 记录本次实际编码与复用的数量。批量模式会自动把本批次已导出的文档目录并入复用来源，跨文档相同正文只编码一次。不传该参数时行为完全不变。
+`vector_id` 由 `模型 + 正文哈希` 算出，所以只有同模型、同正文的向量才会命中；换模型必然全部重新编码。复用来源里的向量会逐个校验形状、dtype 和有限数值，任一非法即失败关闭，不静默回退到重新编码。复用的向量只做格式校验，**无法证明它确实由该正文算出**——这与版本发布的既有边界一致。清单用 `encoded_unique_text_count` / `reused_unique_text_count` / `reuse_source_count` 记录本次实际编码与复用的数量。批量模式会自动把本批次已导出的文档目录并入复用来源，跨文档相同正文只编码一次。不传该参数时行为完全不变。一键构建 `run_document_build.py` 也接受同名可重复的 `--reuse-vectors DIR`，**只转发给 `vector_export` 阶段**（`parse`／`headings`／`chunks` 不接收），并在启动任何阶段前校验目录存在且不等于本次 `retrieval/` 输出。
 
 `--input` 也可以直接传批量切块根目录，不需要逐文档命令或 PowerShell／bash 循环：
 
@@ -925,7 +925,7 @@ set MILVUS_URI=var\milvus\retrieval.db
 
 ## 一条命令运行前四阶段，并比较最近两个版本
 
-`run_document_build.py` 是直接 Python 编排器，不使用 PowerShell／bash 拼批处理。它用当前解释器依次运行 `run_parser.py`、`classify_headings.py`、`build_chunks_batch.py` 和 `export_retrieval_units.py`，任一阶段非零退出就停止，不把半成品送入下一阶段。每次必须给一个新的空 `--output`，四阶段产物分别位于 `parsed/`、`headings.jsonl`、`chunks/` 和 `retrieval/`，最后写入 `pipeline-result.json`。
+`run_document_build.py` 是直接 Python 编排器，不使用 PowerShell／bash 拼批处理。它用当前解释器依次运行 `run_parser.py`、`classify_headings.py`、`build_chunks_batch.py` 和 `export_retrieval_units.py`，任一阶段非零退出就停止，不把半成品送入下一阶段。每次必须给一个新的空 `--output`，四阶段产物分别位于 `parsed/`、`headings.jsonl`、`chunks/` 和 `retrieval/`，最后写入 `pipeline-result.json`。可选 `--reuse-vectors DIR`（可重复）只传给 `vector_export`，命中内容寻址向量的正文直接复用、不重新编码；缺失的复用目录在启动编排前即报错。
 
 本地 Qwen＋本地嵌入模型的完整示例：
 

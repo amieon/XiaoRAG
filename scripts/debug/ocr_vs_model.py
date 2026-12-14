@@ -3,7 +3,7 @@
 以每份预测为参照，报告 raw_label 的精确率／召回率、来源两两分歧矩阵和分歧样例。
 不改任何产物，不重跑模型。
 
-判定口径与 chapter_tree/tree.py:139 保持一致：
+判定口径与 chapter_tree/tree.py 的上游标题分支保持一致：
     标题类 raw_label = {title, doc_title, document_title, paragraph_title, section_heading}
     或 block_type / kind 本身就是 heading
 raw_label 缺失时退回 block_type（与 doc_chunking/model.py:_native_kind 一致）。
@@ -19,19 +19,16 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-TITLE_RAW_LABELS = frozenset({
-    "title", "doc_title", "document_title", "paragraph_title", "section_heading",
-})
-HEADING_KINDS = frozenset({"heading", "title", "doc_title", "document_title"})
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
 # 与 doc_chunking/preprocess.py:FURNITURE 对齐，并补上 KINDS 映射后的别名。
-FURNITURE_LABELS = frozenset({
-    "header", "page_header", "header_image",
-    "footer", "page_footer", "footer_image",
-    "page_number", "number", "watermark",
-})
+from chapter_tree.heading_labels import FURNITURE_LABELS, HEADING_KINDS, TITLE_RAW_LABELS
+
 PAGE_ID_RE = re.compile(r"^(.*)_p\d+$")
 OCR_SOURCE = "OCR"
 

@@ -132,6 +132,30 @@ class HeadingEncoderLabelTests(unittest.TestCase):
         self.assertEqual(sample_count(output), 6)
         self.assertNotIn("caption_heading", output)
 
+    def test_vision_footnote_labelled_heading_is_excluded(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        parsed = Path(directory.name)
+        write_document(parsed, "doc_c", [
+            ("doc_c_p0001_b0000", "第一章 总则", "paragraph_title"),
+            ("doc_c_p0001_b0001", "龙芯中科技术股份有限公司", "vision_footnote"),
+            ("doc_c_p0001_b0002", "正文。", "text"),
+        ])
+        predictions = parsed / "predictions.jsonl"
+        write_predictions(predictions, {
+            ("doc_c", "doc_c_p0001_b0000"): "heading",
+            ("doc_c", "doc_c_p0001_b0001"): "body",
+            ("doc_c", "doc_c_p0001_b0002"): "body",
+        })
+        annotations = parsed / "annotations.jsonl"
+        write_annotations(annotations, [
+            ("doc_c", "doc_c_p0001_b0001", "heading", "龙芯中科技术股份有限公司", None),
+        ])
+        output = run_dry_run(parsed, predictions, annotations)
+        self.assertEqual(sample_count(output), 2)
+        self.assertIn("'caption_heading': 1", output)
+        self.assertIn("doc_c/doc_c_p0001_b0001", output)
+
     def test_stale_annotation_sha_excludes_block_before_consensus(self):
         output = self.build([
             ("doc_a", "doc_a_p0001_b0001", "heading", "为规范公司治理，制定本办法。", "0" * 64),

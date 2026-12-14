@@ -22,17 +22,13 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from chapter_tree.heading_labels import FURNITURE_LABELS, HEADING_KINDS, TITLE_RAW_LABELS
+
 ANNOTATION_SCHEMA = "heading-annotation.v1"
 DECISIONS = {"h": "heading", "b": "body", "u": "uncertain"}
-TITLE_RAW_LABELS = frozenset({
-    "title", "doc_title", "document_title", "paragraph_title", "section_heading",
-})
-HEADING_KINDS = frozenset({"heading", "title", "doc_title", "document_title"})
-FURNITURE_LABELS = frozenset({
-    "header", "page_header", "header_image",
-    "footer", "page_footer", "footer_image",
-    "page_number", "number", "watermark",
-})
 OCR_SOURCE = "OCR"
 
 

@@ -94,6 +94,8 @@ def build_stage_commands(args: argparse.Namespace, output: Path) -> list[tuple[s
     ]
     if args.allow_model_download:
         export.append("--allow-model-download")
+    for directory in getattr(args, "reuse_vectors", ()) or ():
+        export.extend(["--reuse-vectors", str(directory)])
     commands = [("parse", parse)]
     if args.structure_strategy == "chapter_tree":
         commands.append(("headings", headings))
@@ -143,6 +145,12 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("pipeline_transformer_heading_model_required")
         if args.heading_mode != "zero-shot" and (args.local_model or args.hierarchy_mode):
             raise ValueError("pipeline_local_model_and_hierarchy_require_zero_shot")
+    reuse_dirs = tuple(getattr(args, "reuse_vectors", ()) or ())
+    for directory in reuse_dirs:
+        if not directory.is_dir():
+            raise ValueError(f"pipeline_reuse_vectors_dir_not_found:{directory}")
+        if directory.resolve() == (output / "retrieval").resolve():
+            raise ValueError("pipeline_reuse_vectors_must_not_be_output")
     if args.store:
         store = args.store.resolve()
         if store == output or output in store.parents or store in output.parents:
@@ -182,6 +190,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         "chunks": str(output / "chunks"),
         "retrieval": str(output / "retrieval"),
         "document_export_count": len(exports),
+        "reuse_vectors": [str(directory) for directory in reuse_dirs],
         "version_store": str(store) if store else None,
         "python": sys.executable,
         "ocr_python": str(args.ocr_python.resolve()) if args.ocr_python else sys.executable,
@@ -215,6 +224,10 @@ def main() -> None:
         help="统一主链的结构策略；native_fixed 不运行标题预测",
     )
     parser.add_argument("--allow-model-download", action="store_true", help="仅显式允许嵌入模型下载")
+    parser.add_argument(
+        "--reuse-vectors", action="append", default=[], type=Path, metavar="DIR",
+        help="仅传给 vector_export：已有的导出目录或版本库根，命中内容寻址向量则复用而不重新编码",
+    )
     parser.add_argument("--store", type=Path, help="可选：发布后两个版本即可用 diff_recent_versions.py 比较")
     parser.add_argument(
         "--ocr-python", type=Path,

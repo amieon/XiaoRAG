@@ -42,6 +42,7 @@ def options(tmp_path: Path, **overrides):
         "without_response_format": False,
         "structure_strategy": "chapter_tree",
         "allow_model_download": False,
+        "reuse_vectors": [],
         "store": None,
         "ocr_python": None,
         "parser_config": None,
@@ -141,6 +142,28 @@ def test_gpu_experiment_flags_are_forwarded_only_to_parse(tmp_path, monkeypatch)
     assert all("--gpu-cache-cleanup" not in command for command in calls[1:])
     assert all("--gpu-cache-cleanup-scope" not in command for command in calls[1:])
     assert all("--gpu-memory-trace" not in command for command in calls[1:])
+
+
+def test_reuse_vectors_is_forwarded_only_to_vector_export(tmp_path, monkeypatch):
+    calls, fake_run = fake_successful_stages(tmp_path)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    previous = tmp_path / "old-export"
+    previous.mkdir()
+    result = runner.run_pipeline(options(tmp_path, reuse_vectors=[previous]))
+
+    export_command = calls[3]
+    assert export_command.count("--reuse-vectors") == 1
+    assert export_command[export_command.index("--reuse-vectors") + 1] == str(previous)
+    assert all("--reuse-vectors" not in command for command in calls[:3])
+    assert result["reuse_vectors"] == [str(previous)]
+
+
+def test_reuse_vectors_missing_directory_is_rejected_before_any_stage(tmp_path, monkeypatch):
+    calls, fake_run = fake_successful_stages(tmp_path)
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    with pytest.raises(ValueError, match="pipeline_reuse_vectors_dir_not_found"):
+        runner.run_pipeline(options(tmp_path, reuse_vectors=[tmp_path / "missing"]))
+    assert calls == []
 
 
 def test_runner_stops_at_failed_stage_and_rejects_mixed_output(tmp_path, monkeypatch):

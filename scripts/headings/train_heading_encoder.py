@@ -1,8 +1,8 @@
 """微调小型中文编码器做标题／正文二分类。
 
-图题／表题（raw_label ∈ figure_title / figure_caption / image_* / table_*）即使最终标签是
-heading 也整块排除并单独记账：它们不是章节标题，学进模型只会把"图5 ……"当标题。
-标签是 body 的图题仍保留——那正好是"图题不是标题"的负例。
+图题／表题／视觉脚注（raw_label ∈ caption / figure_* / image_* / table_* / vision_footnote）
+即使最终标签是 heading 也整块排除并单独记账：它们不是章节标题，学进模型只会把
+"图5 ……"、页脚公司名当标题。标签是 body 的这类块仍保留——那正好是"图题不是标题"的负例。
 
 标签来源（优先级从高到低）：
   1. --annotations 里的人工结论（同一块取最后一条；uncertain 的块整块排除）
@@ -43,23 +43,13 @@ HEADING_LABEL = "heading"
 LABELS = (BODY_LABEL, HEADING_LABEL)
 LABEL_TO_ID = {label: index for index, label in enumerate(LABELS)}
 ID_TO_LABEL = {index: label for label, index in LABEL_TO_ID.items()}
-TITLE_RAW_LABELS = frozenset({
-    "title", "doc_title", "document_title", "paragraph_title", "section_heading",
-})
-HEADING_KINDS = frozenset({"heading", "title", "doc_title", "document_title"})
-# 图题／表题不是章节标题。OCR 对这一类给 figure_title，通用模型（如 DeepSeek）常把
-# "图5 组网拓扑"这种行判成标题；带 heading 标签的这类块必须排除，否则模型会学成
-# "图题 = 标题"，正好复制上游的过判。带 body 标签的保留作负例。
-CAPTION_RAW_LABELS = frozenset({
-    "caption",
-    "figure_title", "figure_caption", "image_title", "image_caption",
-    "table_title", "table_caption",
-})
-FURNITURE_LABELS = frozenset({
-    "header", "page_header", "header_image",
-    "footer", "page_footer", "footer_image",
-    "page_number", "number", "watermark",
-})
+from chapter_tree.heading_labels import (
+    CAPTION_RAW_LABELS,
+    FURNITURE_LABELS,
+    HEADING_KINDS,
+    TITLE_RAW_LABELS,
+)
+
 OCR_SOURCE = "OCR"
 
 
@@ -391,7 +381,7 @@ def main() -> int:
             dropped[origin] += 1
             continue
         if label == HEADING_LABEL and block_label(block) in CAPTION_RAW_LABELS:
-            # 图题/表题被打上 heading：是标注笔误或上游模型过判，标签本身就与章节语义
+            # 图题/表题/视觉脚注被打上 heading：是标注笔误或上游模型过判，标签本身就与章节语义
             # 冲突。硬改成 body 会覆盖人工结论，所以整块排除、单独记账，交给人去改。
             dropped["caption_heading"] += 1
             caption_headings.append((key, origin))
@@ -412,7 +402,7 @@ def main() -> int:
         shown = ", ".join(f"{key[0]}/{key[1]}" for key, _ in sorted(caption_headings)[:5])
         more = "" if len(caption_headings) <= 5 else f" 等 {len(caption_headings)} 条"
         origins = dict(Counter(origin for _, origin in caption_headings))
-        print(f"警告：{len(caption_headings)} 块图题／表题被打成 heading，已整块排除（{shown}{more}，"
+        print(f"警告：{len(caption_headings)} 块图题／表题／视觉脚注被打成 heading，已整块排除（{shown}{more}，"
               f"标签来源 {origins}）。学下去等于教模型把'图5 ……'当章节标题；"
               "要保留就先把标注改成 body。")
     if stale_keys:
@@ -664,8 +654,8 @@ def main() -> int:
             for key, origin in sorted(caption_headings)
         ],
         "excluded_caption_heading_note": (
-            "raw_label 属于图题／表题（figure_title 等）且标签为 heading 的块整块排除，"
-            "防止模型把图题学成章节标题；标签为 body 的图题保留作负例。"
+            "raw_label 属于图题／表题／视觉脚注（figure_title、vision_footnote 等）且标签为 heading 的块整块排除，"
+            "防止模型把图题／页脚学成章节标题；标签为 body 的这类块保留作负例。"
         ),
         "class_weights": {label: float(class_weights[index]) for index, label in enumerate(LABELS)},
         "validation": final_validation,

@@ -8,6 +8,8 @@ from typing import Any, Sequence
 
 from doc_chunking.model import normalize_document
 
+from .heading_labels import CAPTION_RAW_LABELS
+
 
 TRUSTED_NATIVE_SOURCES = frozenset({
     "docx_style", "docx_outline", "docx_style_outline",
@@ -95,6 +97,19 @@ def _can_promote_numbering(text: str, level: int | None, config: ChapterTreeConf
     )
 
 
+def _layout_label(block: dict[str, Any]) -> str:
+    """上游版面标签：raw_label 优先，再退回 block_type／native_kind／kind。"""
+    metadata = block.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    for value in (block.get("raw_label"), metadata.get("raw_label")):
+        if isinstance(value, str) and value:
+            return value
+    for value in (block.get("block_type"), block.get("native_kind"), block.get("kind")):
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 def _upstream_heading(
     block: dict[str, Any], *, predictions: dict[str, dict] | None,
     config: ChapterTreeConfig, warnings: list[dict[str, Any]],
@@ -124,8 +139,18 @@ def _upstream_heading(
             "source": native[0].get("source"),
         }
 
+    caption_block = _layout_label(block) in CAPTION_RAW_LABELS
+
     if config.heading_mode == "hybrid" and prediction:
         if prediction.get("label") == "heading":
+            if caption_block:
+                # 图题／表题／视觉脚注不是章节标题：上游预测过判为 heading 时不提升，
+                # 与训练脚本整块排除这类 heading 标签的口径一致。
+                warnings.append({
+                    "type": "caption_heading_prediction_rejected",
+                    "block_id": block_id, "raw_label": _layout_label(block),
+                })
+                return None
             level = prediction.get("heading_level")
             return {
                 "level": level if type(level) is int and level > 0 else 1,
@@ -134,6 +159,10 @@ def _upstream_heading(
         # Transformer 的 body 可以否决上游标签；native_absent 只是缺证据，不能否决。
         if prediction.get("mode") == "transformer":
             return None
+
+    # 图题／表题／视觉脚注不走上游标签或编号提升；可信原生证据已在前面优先返回。
+    if caption_block:
+        return None
 
     numbered_level = numbering_level(_first_line(block.get("text", "")))
     if block.get("kind") == "heading" or native_kind in {"title", "doc_title", "document_title", "paragraph_title", "section_heading"}:
