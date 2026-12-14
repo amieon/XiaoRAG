@@ -10,7 +10,7 @@ raw_label 缺失时退回 block_type（与 doc_chunking/model.py:_native_kind �
 
 比较范围：
   * 原生直通块（mode=native / decision_source=docx_native_trust）从不问模型，
-    OCR 侧若把它们算进去，模型侧永远无法重合，prec 会被砸穿，因此两边一律排除。
+    OCR 侧若把它们算进去，模型侧永远无法重合，recall 会被砸穿，因此两边一律排除。
   * --exclude-furniture 额外排除页眉／页脚／页码／页眉图。它们在建树前就被
     doc_chunking/preprocess.py 剥掉，模型对它们的判断不会进入章节树。
 """
@@ -222,7 +222,7 @@ def main() -> int:
         for name in names
     }
     # 某个来源可能只覆盖部分文档；它的指标只能在自己覆盖的块上算，
-    # 否则 OCR 侧的 A 会把该来源根本没预测过的块算进去，prec/rec 全是假的。
+    # 否则 OCR 侧的 A 会把该来源根本没预测过的块算进去，recall/prec 全是假的。
     covered = {
         name: {key for key in compared_keys if key in sources[name]}
         for name in names
@@ -243,7 +243,7 @@ def main() -> int:
         for name in names:
             print(f"—— {name} ——")
             header = (f"{'document_id':<24}{'blocks':>7}{'A':>6}{'B':>6}"
-                      f"{'A∩B':>6}{'A-B':>6}{'B-A':>6}{'prec':>7}{'rec':>7}")
+                      f"{'A∩B':>6}{'A-B':>6}{'B-A':>6}{'recall':>7}{'prec':>7}")
             print(header)
             print("-" * len(header))
             for document_id in documents:
@@ -251,36 +251,37 @@ def main() -> int:
                 a_ids = ocr_heading & set(keys)
                 b_ids = model_heading[name] & set(keys)
                 both, only_a, only_b = a_ids & b_ids, a_ids - b_ids, b_ids - a_ids
-                precision = len(both) / len(a_ids) if a_ids else float("nan")
-                recall = len(both) / len(b_ids) if b_ids else float("nan")
+                # A 作参照：|A∩B|/|A| 是该来源的召回，|A∩B|/|B| 是该来源的精确率。
+                recall = len(both) / len(a_ids) if a_ids else float("nan")
+                precision = len(both) / len(b_ids) if b_ids else float("nan")
                 print(f"{document_id:<24}{len(keys):>7}{len(a_ids):>6}{len(b_ids):>6}"
                       f"{len(both):>6}{len(only_a):>6}{len(only_b):>6}"
-                      f"{precision:>7.2f}{recall:>7.2f}")
+                      f"{recall:>7.2f}{precision:>7.2f}")
             print("")
 
     print("OCR（A）vs 各来源（B），合计：")
     header = (f"{'source':<20}{'blocks':>7}{'A':>6}{'B':>6}"
-              f"{'A∩B':>6}{'A-B':>6}{'B-A':>6}{'prec':>7}{'rec':>7}")
+              f"{'A∩B':>6}{'A-B':>6}{'B-A':>6}{'recall':>7}{'prec':>7}")
     print(header)
     print("-" * len(header))
     for name in names:
         a_ids, b_ids = ocr_heading & covered[name], model_heading[name]
         both, only_a, only_b = a_ids & b_ids, a_ids - b_ids, b_ids - a_ids
-        precision = len(both) / len(a_ids) if a_ids else float("nan")
-        recall = len(both) / len(b_ids) if b_ids else float("nan")
+        recall = len(both) / len(a_ids) if a_ids else float("nan")
+        precision = len(both) / len(b_ids) if b_ids else float("nan")
         print(f"{name:<20}{len(covered[name]):>7}{len(a_ids):>6}{len(b_ids):>6}"
               f"{len(both):>6}{len(only_a):>6}{len(only_b):>6}"
-              f"{precision:>7.2f}{recall:>7.2f}")
+              f"{recall:>7.2f}{precision:>7.2f}")
     print("")
     for name in names:
         missing = len(compared_keys) - len(covered[name])
         if missing:
             print(f"注意：{name} 只覆盖 {len(covered[name])}/{len(compared_keys)} 块"
-                  f"（缺 {missing}），它的 A/B/prec/rec 只在这 {len(covered[name])} 块上算，"
+                  f"（缺 {missing}），它的 A/B/recall/prec 只在这 {len(covered[name])} 块上算，"
                   f"不能和全覆盖的来源直接比。")
     print("A = raw_label 判标题类；B = 该来源判 heading")
-    print("prec = |A∩B| / |A|：OCR 说的标题里该来源也认的比例")
-    print("rec  = |A∩B| / |B|：该来源认的标题里 OCR 也标了的比例")
+    print("recall = |A∩B| / |A|：OCR 说的标题里该来源也认的比例（漏判 = 1 - recall）")
+    print("prec   = |A∩B| / |B|：该来源认的标题里 OCR 也标了的比例（过判 = 1 - prec）")
     print(f"已排除：原生直通 {skipped_native}（不问模型）、无预测行 {skipped_missing}"
           + (f"、装饰块 {skipped_furniture}" if args.exclude_furniture else ""))
 
