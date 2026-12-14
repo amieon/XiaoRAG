@@ -119,8 +119,7 @@ scripts/
     query_task_context.py          # 证据组覆盖、来源路由、有限补检与 TaskContext 直接 Python 入口
     chat_document.py               # 规划／复核／回答 LLM、多轮 loop、会话恢复、反馈模式与 trace
   headings/                      # 标题模型训练与数据集
-    train_heading_encoder.py       # 推荐入口：标注／consensus 标签微调小编码器，含正文指纹校验
-    train_heading_classifier.py    # 旧入口：只认 {block_id,label} 简化标签，与标注工具不通用
+    train_heading_encoder.py       # 推荐入口：标注／consensus 标签微调小编码器，含正文指纹校验与图题排除
     build_docx_heading_dataset.py  # 无 OCR 的 DOCX 标题补充、章节树和新样式 DOCX 数据集
   versions/                      # 版本发布与版本对象
     publish_document_version.py    # 发布单文档线性版本并复用不变 child 的向量
@@ -297,18 +296,17 @@ PDF 原生文本块与版面 crop 的匹配仍要求 `native_min_coverage=0.9`�
 
 DOCX 自动编号列表另从 OOXML `numPr/numbering.xml` 提取，保存到 `lists` 和 crop 的 `metadata.list_structures`，包括文档内 `num_id`、层级、序号、编号格式和渲染前缀。自动编号段落不会被编号标题规则提升为章节；`num_id` 只用于当前文档，不作为跨版本稳定身份。标题样式与列表编号同时存在时，标题角色优先。
 
-训练用的标签有两套格式，互不通用：
+训练标签只有一种格式，由 `scripts/debug/annotate_disagreements.py` 产出（append-only）：
 
-- 人工标注（`scripts/debug/annotate_disagreements.py` 产出，append-only）：`{document_id, block_id, decision: heading|body|uncertain, text_sha256, reviewer, confirmed_at, evidence{...}}`，同一块取最后一条。训练前按 `text_sha256` 复核正文，对不上或旧记录没有指纹的块整块排除并打印条数，不退回 consensus——重新解析后 `block_id` 稳定但正文已变，旧结论不能静默套上去。
-- 简化手工标签（仅 `train_heading_classifier.py` 使用）：每行 `{block_id, label}`，`label` 可写 `heading/body`，也兼容 `section_heading/document_title/paragraph/text` 等等价名称。
+- 人工标注：`{document_id, block_id, decision: heading|body|uncertain, text_sha256, reviewer, confirmed_at, evidence{...}}`，同一块取最后一条。训练前按 `text_sha256` 复核正文，对不上或旧记录没有指纹的块整块排除并打印条数，不退回 consensus——重新解析后 `block_id` 稳定但正文已变，旧结论不能静默套上去。
 
-两套格式不通用：`train_heading_classifier.py --labels` **不能**直接消费 `annotate_disagreements.py` 的标注文件。仓库当前推荐的训练入口是下面这条（`--dry-run` 只构造数据集并打印统计）：
+仓库当前的训练入口是下面这条（`--dry-run` 只构造数据集并打印统计）：
 
 ```bat
 .venv\Scripts\python.exe scripts\headings\train_heading_encoder.py --parsed "var\parsed2" --predictions "DeepSeek=var\probe-deepseek.jsonl" --annotations "var\heading-annotations.jsonl" --features text+raw_label --split document --base-model "models\rbt3" --output "var\heading-model-exp01" --epochs 1 --batch-size 16 --max-length 128 --device cpu
 ```
 
-标签优先级 = 人工标注 > consensus；`--consensus-voters models+ocr`（默认）会把 OCR 和 0.6B 都算进投票，正样本会被压到 100 出头，真要训先决定投票方（`--consensus-voters models` 或 `--label-policy source:DeepSeek`）。评估泛化必须用 `--split document`；`--features` 不是 `text` 时推理端必须复用训练脚本的 `build_input_text`，`TransformerHeadingClassifier` 不能直接加载产物。
+标签优先级 = 人工标注 > consensus；`--consensus-voters models+ocr`（默认）除模型预测外还会把 OCR 拉进投票，再通过 `--predictions` 塞进 0.6B 时正样本会被压到 100 出头，真要训先决定投票方（`--consensus-voters models` 或 `--label-policy source:DeepSeek`）。图题／表题（`caption`、`figure_title`、`figure_caption`、`image_title`、`image_caption`、`table_title`、`table_caption`）即使被标成 heading 也整块排除并打印条数、写进 `training_summary.json` 的 `excluded_caption_headings`，避免把"图5 ……"学成章节标题；标签是 body 的图题保留作负例。评估泛化必须用 `--split document`；`--features` 不是 `text` 时推理端必须复用训练脚本的 `build_input_text`——`TransformerHeadingClassifier` 加载时会读 `training_summary.json` 的 `features`，非 `text` 直接报错（旧 summary 没有该字段按 `text` 处理），不会静默把错配的输入喂进模型。
 
 训练与验证怎么隔离由 `--split` 决定：`document` 按文档切，`random`（默认）会把同篇相邻块同时放进训练和验证，指标偏乐观；单文档数据无论哪种切法都没有验证集，不能据此报告泛化精度。训练环境需要 PyTorch、Transformers 和 safetensors，建议与 PaddleOCR 推理环境分开，按本机 CUDA 版本安装 PyTorch。`training_summary.json` 保存超参数、文档划分、类别权重及每轮标题类 F1／混淆矩阵。
 

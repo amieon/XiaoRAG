@@ -1,5 +1,9 @@
 """微调小型中文编码器做标题／正文二分类。
 
+图题／表题（raw_label ∈ figure_title / figure_caption / image_* / table_*）即使最终标签是
+heading 也整块排除并单独记账：它们不是章节标题，学进模型只会把"图5 ……"当标题。
+标签是 body 的图题仍保留——那正好是"图题不是标题"的负例。
+
 标签来源（优先级从高到低）：
   1. --annotations 里的人工结论（同一块取最后一条；uncertain 的块整块排除）
   2. --label-policy 指定的自动规则：
@@ -23,6 +27,7 @@ format_model_input 与本脚本不一致，TransformerHeadingClassifier 不能�
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 import sys
@@ -42,6 +47,14 @@ TITLE_RAW_LABELS = frozenset({
     "title", "doc_title", "document_title", "paragraph_title", "section_heading",
 })
 HEADING_KINDS = frozenset({"heading", "title", "doc_title", "document_title"})
+# 图题／表题不是章节标题。OCR 对这一类给 figure_title，通用模型（如 DeepSeek）常把
+# "图5 组网拓扑"这种行判成标题；带 heading 标签的这类块必须排除，否则模型会学成
+# "图题 = 标题"，正好复制上游的过判。带 body 标签的保留作负例。
+CAPTION_RAW_LABELS = frozenset({
+    "caption",
+    "figure_title", "figure_caption", "image_title", "image_caption",
+    "table_title", "table_caption",
+})
 FURNITURE_LABELS = frozenset({
     "header", "page_header", "header_image",
     "footer", "page_footer", "footer_image",
@@ -143,16 +156,21 @@ def load_sources(values: list[str]) -> dict[str, dict[tuple[str, str], str]]:
 
 def load_annotations(
     path: Path | None,
-) -> tuple[dict[tuple[str, str], str], set[tuple[str, str]]]:
+    blocks: dict[tuple[str, str], dict] | None = None,
+) -> tuple[dict[tuple[str, str], str], set[tuple[str, str]], set[tuple[str, str]]]:
     """append-only：同一块取最后一条。
 
-    返回 (有明确结论的块 → 标签, 最后一条是 uncertain 的块)。
+    返回 (有明确结论的块 → 标签, 最后一条是 uncertain 的块, 正文已变的块)。
     uncertain 的块整块排除，不回退到自动标签——人工看了还拿不准的块，
     不该让 consensus 替它做主。无法识别的 decision 取值忽略，不覆盖历史。
+
+    传入 blocks 时按标注里的 text_sha256 复核正文：重新解析后 block_id 稳定、
+    正文却可能变，旧结论不能静默套到新正文上；指纹缺失或对不上都整块排除，
+    交给调用方记账，不退回 consensus。
     """
-    latest: dict[tuple[str, str], str] = {}
+    latest: dict[tuple[str, str], dict] = {}
     if path is None or not path.is_file():
-        return {}, set()
+        return {}, set(), set()
     with path.open("r", encoding="utf-8-sig") as stream:
         for number, line in enumerate(stream, 1):
             if not line.strip():
@@ -161,12 +179,31 @@ def load_annotations(
             key = (record.get("document_id"), record.get("block_id"))
             if not isinstance(key[0], str) or not isinstance(key[1], str):
                 raise ValueError(f"{path}:{number}: 标注行需要 document_id 和 block_id")
-            decision = record.get("decision")
-            if decision in (BODY_LABEL, HEADING_LABEL, "uncertain"):
-                latest[key] = decision
-    decided = {key: value for key, value in latest.items() if value in LABELS}
-    uncertain = {key for key, value in latest.items() if value == "uncertain"}
-    return decided, uncertain
+            if record.get("decision") in (BODY_LABEL, HEADING_LABEL, "uncertain"):
+                latest[key] = record
+
+    decided: dict[tuple[str, str], str] = {}
+    uncertain: set[tuple[str, str]] = set()
+    stale: set[tuple[str, str]] = set()
+    for key, record in latest.items():
+        if blocks is not None:
+            expected = record.get("text_sha256")
+            block = blocks.get(key)
+            if not isinstance(expected, str) or not expected or block is None:
+                stale.add(key)
+                continue
+            current = hashlib.sha256(
+                str(block.get("text") or "").encode("utf-8")
+            ).hexdigest()
+            if current != expected:
+                stale.add(key)
+                continue
+        decision = record.get("decision")
+        if decision == "uncertain":
+            uncertain.add(key)
+        else:
+            decided[key] = decision
+    return decided, uncertain, stale
 
 
 def _box_coords(box) -> tuple[float, float, float, float] | None:
@@ -329,16 +366,21 @@ def main() -> int:
 
     blocks = load_blocks(args.parsed)
     sources = load_sources(args.predictions)
-    annotations, uncertain_keys = load_annotations(args.annotations)
+    annotations, uncertain_keys, stale_keys = load_annotations(args.annotations, blocks)
 
     examples = []
     dropped: Counter[str] = Counter()
+    caption_headings: list[tuple[tuple[str, str], str]] = []
     for key, block in blocks.items():
         if not args.include_furniture and block_label(block) in FURNITURE_LABELS:
             dropped["furniture"] += 1
             continue
         if key in uncertain_keys:
             dropped["uncertain"] += 1
+            continue
+        if key in stale_keys:
+            # 正文已变，人工结论不再适用；排除而不是退回 consensus，避免静默改写标签。
+            dropped["stale_annotation"] += 1
             continue
         label, origin = resolve_label(
             key, block, sources, annotations, args.label_policy,
@@ -347,6 +389,12 @@ def main() -> int:
         )
         if label is None:
             dropped[origin] += 1
+            continue
+        if label == HEADING_LABEL and block_label(block) in CAPTION_RAW_LABELS:
+            # 图题/表题被打上 heading：是标注笔误或上游模型过判，标签本身就与章节语义
+            # 冲突。硬改成 body 会覆盖人工结论，所以整块排除、单独记账，交给人去改。
+            dropped["caption_heading"] += 1
+            caption_headings.append((key, origin))
             continue
         examples.append({
             "key": key, "label": label, "origin": origin,
@@ -360,6 +408,18 @@ def main() -> int:
     print(f"标签分布：{dict(label_counts)}")
     print(f"标签来源：{dict(origin_counts)}")
     print(f"丢弃：{dict(dropped)}")
+    if caption_headings:
+        shown = ", ".join(f"{key[0]}/{key[1]}" for key, _ in sorted(caption_headings)[:5])
+        more = "" if len(caption_headings) <= 5 else f" 等 {len(caption_headings)} 条"
+        origins = dict(Counter(origin for _, origin in caption_headings))
+        print(f"警告：{len(caption_headings)} 块图题／表题被打成 heading，已整块排除（{shown}{more}，"
+              f"标签来源 {origins}）。学下去等于教模型把'图5 ……'当章节标题；"
+              "要保留就先把标注改成 body。")
+    if stale_keys:
+        shown = ", ".join(f"{key[0]}/{key[1]}" for key in sorted(stale_keys)[:5])
+        more = "" if len(stale_keys) <= 5 else f" 等 {len(stale_keys)} 条"
+        print(f"警告：{len(stale_keys)} 条人工标注的 text_sha256 与当前正文不符（{shown}{more}），"
+              "已整块排除，不退回 consensus——旧结论不能覆盖新正文，需要重新标注。")
     if args.label_policy == "consensus":
         voters = list(sources) + ([OCR_SOURCE] if args.consensus_voters == "models+ocr" else [])
         print(f"consensus 投票方：{voters}")
@@ -598,6 +658,14 @@ def main() -> int:
         "train_label_counts": dict(train_counts),
         "validation_label_counts": dict(Counter(item["label"] for item in val)),
         "label_origin_counts": dict(origin_counts),
+        "excluded_caption_headings": [
+            {"document_id": key[0], "block_id": key[1], "origin": origin}
+            for key, origin in sorted(caption_headings)
+        ],
+        "excluded_caption_heading_note": (
+            "raw_label 属于图题／表题（figure_title 等）且标签为 heading 的块整块排除，"
+            "防止模型把图题学成章节标题；标签为 body 的图题保留作负例。"
+        ),
         "class_weights": {label: float(class_weights[index]) for index, label in enumerate(LABELS)},
         "validation": final_validation,
         "validation_source_agreement": source_agreement,
