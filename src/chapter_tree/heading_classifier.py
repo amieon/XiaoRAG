@@ -236,6 +236,22 @@ def load_heading_examples(
     return examples
 
 
+def check_inference_features(summary: dict, model_dir: Path) -> None:
+    """训练特征必须与 format_model_input 的纯 text 输入一致。
+
+    train_heading_encoder.py 的 --features 不是 text 时，输入多出 [上游标签] 前缀或几何行，
+    本类的 format_model_input 生成不出来：加载不报错，预测却会静默偏移。所以直接失败关闭。
+    旧格式 summary 没有 features 字段，按 text 处理（v1 训练用的就是 format_model_input）。
+    """
+    features = str(summary.get("features") or "text")
+    if features != "text":
+        raise ValueError(
+            f"训练特征为 {features}，与 format_model_input 的 text 输入不一致：{model_dir} "
+            "不能由 TransformerHeadingClassifier 加载；推理端必须复用 "
+            "scripts/headings/train_heading_encoder.py 的 build_input_text。"
+        )
+
+
 def format_model_input(example: HeadingExample) -> str:
     """当前块置首，避免 tokenizer 右侧截断把被分类文本吃掉。"""
     previous = (example.context.get("previous") or {}).get("text") or ""
@@ -446,6 +462,7 @@ def train_transformer(
         "labels": list(LABELS),
         "base_model": base_model,
         "device": resolved_device,
+        "features": "text",
         "hyperparameters": {
             "epochs": epochs, "batch_size": batch_size,
             "learning_rate": learning_rate, "max_length": max_length,
@@ -465,7 +482,11 @@ def train_transformer(
 
 
 class TransformerHeadingClassifier:
-    """加载已微调目录；没有训练产物时不提供伪造的默认预测。"""
+    """加载已微调目录；没有训练产物时不提供伪造的默认预测。
+
+    只接受 training_summary.json 里 features 为 text（或缺省）的产物；训练用了
+    [上游标签]／几何特征的模型输入格式不同，加载即失败，避免静默错配。
+    """
 
     def __init__(
         self, model_dir: str | Path, *, device: str | None = None,
@@ -474,6 +495,9 @@ class TransformerHeadingClassifier:
         self.model_dir = Path(model_dir)
         if not self.model_dir.is_dir():
             raise ValueError(f"Trained model directory does not exist: {self.model_dir}")
+        summary_path = self.model_dir / "training_summary.json"
+        summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
+        check_inference_features(summary, self.model_dir)
         # 推理只读本地微调目录；离线开关必须在导入 torch/transformers 之前写入。
         configure_local_hf_offline()
         torch, AutoTokenizer, AutoModelForSequenceClassification = _ml_dependencies()
@@ -482,8 +506,6 @@ class TransformerHeadingClassifier:
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_dir)
         self.model = AutoModelForSequenceClassification.from_pretrained(self.model_dir)
         self.model.to(self.device).eval()
-        summary_path = self.model_dir / "training_summary.json"
-        summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
         self.max_length = max_length or int(summary.get("hyperparameters", {}).get("max_length", 256))
 
     def predict(
