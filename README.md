@@ -17,7 +17,7 @@ src/document_identity.py  # 路径定逻辑文档；原件 SHA-256 只定内容�
 src/chapter_tree/
   reading_order.py        # 保留上游区域顺序并生成审计元数据，不做坐标重排
   context.py              # 构造前后 crop 原文窗口
-  heading_classifier.py   # heading/body 数据链、Transformer 微调与推理
+  heading_classifier.py   # heading/body 数据链、输入构造与 Transformer 推理（v1 训练辅助在 tests/heading_training_v1.py）
   native_classifier.py    # 完全信任 DOCX 原生标题证据的无模型模式
   zero_shot_classifier.py # OpenAI 兼容零样本标题判别，原生标题优先且无需微调
   local_hf_classifier.py  # Transformers 直读 models/ 下 HF 原始或量化模型目录

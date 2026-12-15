@@ -14,12 +14,10 @@ from chapter_tree.context import build_crop_context
 from chapter_tree.heading_classifier import (
     HeadingExample,
     TransformerHeadingClassifier,
-    binary_metrics,
     format_model_input,
     load_heading_examples,
-    split_examples_by_document,
-    train_transformer,
 )
+from heading_training_v1 import binary_metrics, split_examples_by_document, train_transformer
 from chapter_tree.native_classifier import NativeHeadingClassifier
 from chapter_tree.reading_order import upstream_reading_order_metadata
 
