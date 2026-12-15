@@ -15,20 +15,13 @@ from pathlib import Path
 import re
 from typing import Any, Sequence
 
+from heading_labels import BODY_LABEL, HEADING_LABEL, LABEL_ALIASES
 from local_model_env import configure_local_hf_offline
 
 
-BODY_LABEL = "body"
-HEADING_LABEL = "heading"
 LABELS = (BODY_LABEL, HEADING_LABEL)
 LABEL_TO_ID = {label: index for index, label in enumerate(LABELS)}
 ID_TO_LABEL = {index: label for label, index in LABEL_TO_ID.items()}
-LABEL_ALIASES = {
-    "body": BODY_LABEL, "paragraph": BODY_LABEL, "text": BODY_LABEL,
-    "heading": HEADING_LABEL, "title": HEADING_LABEL,
-    "section_heading": HEADING_LABEL, "document_title": HEADING_LABEL,
-    "doc_title": HEADING_LABEL, "paragraph_title": HEADING_LABEL,
-}
 
 
 @dataclass(frozen=True)

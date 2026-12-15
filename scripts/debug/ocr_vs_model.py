@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 # 与 doc_chunking/preprocess.py:FURNITURE 对齐，并补上 KINDS 映射后的别名。
-from chapter_tree.heading_labels import FURNITURE_LABELS, HEADING_KINDS, TITLE_RAW_LABELS
+from heading_labels import FURNITURE_LABELS, HEADING_KINDS, TITLE_RAW_LABELS
 
 PAGE_ID_RE = re.compile(r"^(.*)_p\d+$")
 OCR_SOURCE = "OCR"

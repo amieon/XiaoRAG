@@ -8,7 +8,7 @@ from typing import Any, Sequence
 
 from doc_chunking.model import normalize_document
 
-from .heading_labels import CAPTION_RAW_LABELS
+from heading_labels import CAPTION_RAW_LABELS, DOC_TITLE_RAW_LABELS, TITLE_RAW_LABELS
 
 
 TRUSTED_NATIVE_SOURCES = frozenset({
@@ -165,14 +165,14 @@ def _upstream_heading(
         return None
 
     numbered_level = numbering_level(_first_line(block.get("text", "")))
-    if block.get("kind") == "heading" or native_kind in {"title", "doc_title", "document_title", "paragraph_title", "section_heading"}:
+    if block.get("kind") == "heading" or native_kind in TITLE_RAW_LABELS:
         level = _metadata_level(block) or numbered_level
         if level is None:
             level = 1
             warnings.append({"type": "heading_level_defaulted", "block_id": block_id, "level": 1})
         return {
             "level": level,
-            "kind": "document_title" if native_kind in {"doc_title", "document_title", "title"} else "section",
+            "kind": "document_title" if native_kind in DOC_TITLE_RAW_LABELS else "section",
             "source": "upstream_layout_label",
         }
     metadata = block.get("metadata") or {}

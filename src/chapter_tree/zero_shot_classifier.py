@@ -11,6 +11,7 @@ import sys
 from typing import Any, Callable, Sequence
 from urllib import error, request
 
+from heading_labels import LABEL_ALIASES
 from .heading_classifier import BODY_LABEL, HEADING_LABEL, HeadingExample
 from .native_classifier import NativeHeadingClassifier
 
@@ -117,19 +118,6 @@ def _recover_single_prediction_from_invalid_json(
     return [row]
 
 
-MODEL_LABEL_ALIASES = {
-    "text": BODY_LABEL,
-    "paragraph": BODY_LABEL,
-    "body_text": BODY_LABEL,
-    "正文": BODY_LABEL,
-    "title": HEADING_LABEL,
-    "doc_title": HEADING_LABEL,
-    "paragraph_title": HEADING_LABEL,
-    "section_heading": HEADING_LABEL,
-    "标题": HEADING_LABEL,
-}
-
-
 def _validated_prediction(value: Any, expected_ids: set[str]) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("Each model prediction must be an object")
@@ -137,7 +125,7 @@ def _validated_prediction(value: Any, expected_ids: set[str]) -> dict[str, Any]:
     raw_label = value.get("label")
     label = raw_label
     if isinstance(raw_label, str):
-        label = MODEL_LABEL_ALIASES.get(raw_label.strip().casefold(), raw_label.strip().casefold())
+        label = LABEL_ALIASES.get(raw_label.strip().casefold(), raw_label.strip().casefold())
     level = value.get("heading_level")
     if not isinstance(block_id, str) or block_id not in expected_ids:
         raise ValueError(f"Model returned an unknown block_id: {block_id!r}")

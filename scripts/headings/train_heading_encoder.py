@@ -43,7 +43,7 @@ HEADING_LABEL = "heading"
 LABELS = (BODY_LABEL, HEADING_LABEL)
 LABEL_TO_ID = {label: index for index, label in enumerate(LABELS)}
 ID_TO_LABEL = {index: label for label, index in LABEL_TO_ID.items()}
-from chapter_tree.heading_labels import (
+from heading_labels import (
     CAPTION_RAW_LABELS,
     FURNITURE_LABELS,
     HEADING_KINDS,

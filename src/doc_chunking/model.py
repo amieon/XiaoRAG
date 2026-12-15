@@ -10,38 +10,7 @@ import math
 from typing import Any
 
 
-KINDS = {
-    "text": "paragraph",
-    "body": "paragraph",
-    "paragraph": "paragraph",
-    "title": "heading",
-    "doc_title": "heading",
-    "document_title": "heading",
-    "paragraph_title": "heading",
-    "section_heading": "heading",
-    "figure": "image",
-    "image": "image",
-    "figure_caption": "caption",
-    "image_caption": "caption",
-    "figure_title": "caption",
-    "table_title": "caption",
-    "display_formula": "formula",
-    "equation": "formula",
-    "interline_equation": "formula",
-    "inline_formula": "formula",
-    "inline_equation": "formula",
-    "list": "list_item",
-    "list_item": "list_item",
-    "reference": "paragraph",
-    "header": "header",
-    "page_header": "header",
-    "header_image": "header",
-    "footer": "footer",
-    "page_footer": "footer",
-    "footer_image": "footer",
-    "page_number": "page_number",
-    "number": "page_number",
-}
+from heading_labels import RAW_LABEL_KINDS as KINDS
 
 
 def _metadata(value: dict[str, Any]) -> dict[str, Any]:

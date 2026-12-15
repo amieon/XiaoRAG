@@ -306,7 +306,7 @@ DOCX 自动编号列表另从 OOXML `numPr/numbering.xml` 提取，保存到 `li
 .venv\Scripts\python.exe scripts\headings\train_heading_encoder.py --parsed "var\parsed2" --predictions "DeepSeek=var\probe-deepseek.jsonl" --annotations "var\heading-annotations.jsonl" --features text+raw_label --split document --base-model "models\rbt3" --output "var\heading-model-exp01" --epochs 1 --batch-size 16 --max-length 128 --device cpu
 ```
 
-标签优先级 = 人工标注 > consensus；`--consensus-voters models+ocr`（默认）除模型预测外还会把 OCR 拉进投票，再通过 `--predictions` 塞进 0.6B 时正样本会被压到 100 出头，真要训先决定投票方（`--consensus-voters models` 或 `--label-policy source:DeepSeek`）。图题／表题／视觉脚注（`caption`、`figure_title`、`figure_caption`、`image_title`、`image_caption`、`table_title`、`table_caption`、`vision_footnote`，统一定义在 `src/chapter_tree/heading_labels.py`）即使被标成 heading 也整块排除并打印条数、写进 `training_summary.json` 的 `excluded_caption_headings`，避免把"图5 ……"或页脚公司名学成章节标题；标签是 body 的这类块保留作负例。评估泛化必须用 `--split document`；`--features` 不是 `text` 时推理端必须复用训练脚本的 `build_input_text`——`TransformerHeadingClassifier` 加载时会读 `training_summary.json` 的 `features`，非 `text` 直接报错（旧 summary 没有该字段按 `text` 处理），不会静默把错配的输入喂进模型。
+标签优先级 = 人工标注 > consensus；`--consensus-voters models+ocr`（默认）除模型预测外还会把 OCR 拉进投票，再通过 `--predictions` 塞进 0.6B 时正样本会被压到 100 出头，真要训先决定投票方（`--consensus-voters models` 或 `--label-policy source:DeepSeek`）。图题／表题／视觉脚注（`caption`、`figure_title`、`figure_caption`、`image_title`、`image_caption`、`table_title`、`table_caption`、`vision_footnote`，统一定义在 `src/heading_labels.py`）即使被标成 heading 也整块排除并打印条数、写进 `training_summary.json` 的 `excluded_caption_headings`，避免把"图5 ……"或页脚公司名学成章节标题；标签是 body 的这类块保留作负例。评估泛化必须用 `--split document`；`--features` 不是 `text` 时推理端必须复用训练脚本的 `build_input_text`——`TransformerHeadingClassifier` 加载时会读 `training_summary.json` 的 `features`，非 `text` 直接报错（旧 summary 没有该字段按 `text` 处理），不会静默把错配的输入喂进模型。
 
 训练与验证怎么隔离由 `--split` 决定：`document` 按文档切，`random`（默认）会把同篇相邻块同时放进训练和验证，指标偏乐观；单文档数据无论哪种切法都没有验证集，不能据此报告泛化精度。训练环境需要 PyTorch、Transformers 和 safetensors，建议与 PaddleOCR 推理环境分开，按本机 CUDA 版本安装 PyTorch。`training_summary.json` 保存超参数、文档划分、类别权重及每轮标题类 F1／混淆矩阵。
 
@@ -462,7 +462,7 @@ documents/<原文档名>/
 .venv\Scripts\python.exe scripts\offline\build_chapter_tree.py --input "var\parsed\results\document.json" --output "var\chapter-tree-exp02" --mode hybrid --predictions "var\heading-predictions-exp01.jsonl"
 ```
 
-`--mode native` 只信任原生标题；`upstream` 使用上游标签和显式编号；`hybrid` 合并三类证据。`hybrid` 下预测为 heading 的图题／表题／视觉脚注（`raw_label` 属于 `CAPTION_RAW_LABELS`）不会提升为章节节点，并记录 `caption_heading_prediction_rejected` 警告——与训练侧排除口径共用 `src/chapter_tree/heading_labels.py`，`zero-shot` 的预测也不会再把"图5 ……"或页脚公司名带进章节树。输出目录必须为空，且不修改 `document.json`。每份输出包含：
+`--mode native` 只信任原生标题；`upstream` 使用上游标签和显式编号；`hybrid` 合并三类证据。`hybrid` 下预测为 heading 的图题／表题／视觉脚注（`raw_label` 属于 `CAPTION_RAW_LABELS`）不会提升为章节节点，并记录 `caption_heading_prediction_rejected` 警告——与训练侧排除口径共用 `src/heading_labels.py`，`zero-shot` 的预测也不会再把"图5 ……"或页脚公司名带进章节树。输出目录必须为空，且不修改 `document.json`。每份输出包含：
 
 - `chapter-tree.json`：`chapter-tree.v1`，保存任意深度节点、标题路径、块归属、判定来源、层级跳跃警告和覆盖自检。
 - `chapter-groups.json`：`chapter-groups.v1`，保存扁平结构 groups。空祖先标题并入首个有正文的后代，尾部纯标题保留为显式 heading-only group；每个输入块恰好覆盖一次。后续 CDC 只生成 parent/child 两层，不增加孙块。

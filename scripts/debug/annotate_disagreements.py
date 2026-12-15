@@ -25,7 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from chapter_tree.heading_labels import FURNITURE_LABELS, HEADING_KINDS, TITLE_RAW_LABELS
+from heading_labels import FURNITURE_LABELS, HEADING_KINDS, TITLE_RAW_LABELS
 
 ANNOTATION_SCHEMA = "heading-annotation.v1"
 DECISIONS = {"h": "heading", "b": "body", "u": "uncertain"}
