@@ -10,6 +10,8 @@ from doc_chunking.model import normalize_document
 
 from heading_labels import CAPTION_RAW_LABELS, DOC_TITLE_RAW_LABELS, TITLE_RAW_LABELS
 
+from .heading_levels import body_like_heading_reason, resolve_heading_levels
+
 
 TRUSTED_NATIVE_SOURCES = frozenset({
     "docx_style", "docx_outline", "docx_style_outline",
@@ -24,6 +26,10 @@ class ChapterTreeConfig:
     promote_numbered_headings: bool = True
     max_promoted_heading_chars: int = 80
     flat_headings: bool = False
+    # 用文档内编号／并列家族／明确层级统一推导层级，忽略模型逐块猜的 heading_level。
+    deterministic_heading_levels: bool = True
+    # 非原生标题若明显像正文段落或题注（第X条、句末标点、过长、“图1”…），拒绝建树。
+    drop_body_like_headings: bool = True
 
     def __post_init__(self) -> None:
         if self.heading_mode not in {"native", "upstream", "hybrid"}:
@@ -90,10 +96,14 @@ def numbering_level(text: str) -> int | None:
 
 
 def _can_promote_numbering(text: str, level: int | None, config: ChapterTreeConfig) -> bool:
+    stripped = text.strip()
     return bool(
         config.promote_numbered_headings and level is not None
-        and "\n" not in text.strip() and 0 < len(text.strip()) <= config.max_promoted_heading_chars
-        and not text.strip().endswith(TERMINAL_PUNCTUATION)
+        and "\n" not in stripped and 0 < len(stripped) <= config.max_promoted_heading_chars
+        and not stripped.endswith(TERMINAL_PUNCTUATION)
+        # 句中出现句末／分句标点的是被 OCR 切断的正文或列表项（如“2. 合同管理…；月底将合”），
+        # 不能因为结尾恰好没有标点就提升成标题。
+        and not any(mark in stripped for mark in ("。", "；", "！", "？", "，", ","))
     )
 
 
@@ -125,18 +135,22 @@ def _upstream_heading(
         levels = [item.get("heading_level") for item in native if type(item.get("heading_level")) is int]
         if len(native) != 1 or len(levels) != 1:
             warnings.append({"type": "ambiguous_native_heading_level", "block_id": block_id})
+        level = levels[0] if len(levels) == 1 else 1
         return {
-            "level": levels[0] if len(levels) == 1 else 1,
+            "level": level,
             "kind": "document_title" if native[0].get("role") == "document_title" else "section",
             "source": native[0].get("source"),
+            "_explicit_level": level if type(levels[0]) is int else None,
         }
 
     if native:
         levels = [item.get("heading_level") for item in native if type(item.get("heading_level")) is int]
+        level = levels[0] if len(levels) == 1 else 1
         return {
-            "level": levels[0] if len(levels) == 1 else 1,
+            "level": level,
             "kind": "document_title" if native[0].get("role") == "document_title" else "section",
             "source": native[0].get("source"),
+            "_explicit_level": level if len(levels) == 1 else None,
         }
 
     caption_block = _layout_label(block) in CAPTION_RAW_LABELS
@@ -151,10 +165,19 @@ def _upstream_heading(
                     "block_id": block_id, "raw_label": _layout_label(block),
                 })
                 return None
+            if config.drop_body_like_headings:
+                reason = body_like_heading_reason(block.get("text", ""))
+                if reason is not None:
+                    warnings.append({
+                        "type": "body_like_heading_rejected",
+                        "block_id": block_id, "reason": reason,
+                    })
+                    return None
             level = prediction.get("heading_level")
             return {
                 "level": level if type(level) is int and level > 0 else 1,
                 "kind": "section", "source": prediction.get("mode", "prediction"),
+                "_explicit_level": None,
             }
         # Transformer 的 body 可以否决上游标签；native_absent 只是缺证据，不能否决。
         if prediction.get("mode") == "transformer":
@@ -166,20 +189,35 @@ def _upstream_heading(
 
     numbered_level = numbering_level(_first_line(block.get("text", "")))
     if block.get("kind") == "heading" or native_kind in TITLE_RAW_LABELS:
-        level = _metadata_level(block) or numbered_level
+        metadata_level = _metadata_level(block)
+        level = metadata_level or numbered_level
         if level is None:
             level = 1
-            warnings.append({"type": "heading_level_defaulted", "block_id": block_id, "level": 1})
+            if not config.deterministic_heading_levels:
+                warnings.append({"type": "heading_level_defaulted", "block_id": block_id, "level": 1})
+        kind = "document_title" if native_kind in DOC_TITLE_RAW_LABELS else "section"
+        if config.drop_body_like_headings and kind == "section":
+            reason = body_like_heading_reason(block.get("text", ""))
+            if reason is not None:
+                warnings.append({
+                    "type": "body_like_heading_rejected",
+                    "block_id": block_id, "reason": reason,
+                })
+                return None
         return {
             "level": level,
-            "kind": "document_title" if native_kind in DOC_TITLE_RAW_LABELS else "section",
+            "kind": kind,
             "source": "upstream_layout_label",
+            "_explicit_level": metadata_level,
         }
     metadata = block.get("metadata") or {}
     if block.get("kind") == "paragraph" and not metadata.get("list_structures") and _can_promote_numbering(
         block.get("text", ""), numbered_level, config,
     ):
-        return {"level": numbered_level, "kind": "section", "source": "explicit_numbering"}
+        return {
+            "level": numbered_level, "kind": "section", "source": "explicit_numbering",
+            "_explicit_level": numbered_level,
+        }
     return None
 
 
@@ -215,11 +253,35 @@ def build_chapter_tree(
     stack: list[_Node] = []
     decisions = []
     warnings: list[dict[str, Any]] = []
+    headings: list[dict[str, Any] | None] = []
     for block in blocks:
+        headings.append(_upstream_heading(
+            block, predictions=prediction_map, config=config, warnings=warnings,
+        ))
+    if config.deterministic_heading_levels:
+        candidates = [
+            {
+                "block_id": block["block_id"],
+                "text": block.get("text", ""),
+                "kind": heading["kind"],
+                "explicit_level": heading.get("_explicit_level"),
+            }
+            for block, heading in zip(blocks, headings) if heading is not None
+        ]
+        resolved_levels = resolve_heading_levels(candidates)
+        resolved_iter = iter(resolved_levels)
+        for heading in headings:
+            if heading is None:
+                continue
+            resolved = next(resolved_iter)
+            heading["level"] = resolved["level"]
+            heading["kind"] = resolved["kind"]
+            heading["_level_basis"] = resolved["basis"]
+        warnings[:] = [warning for warning in warnings if warning.get("type") != "heading_level_defaulted"]
+    for block, heading in zip(blocks, headings):
         block_id = block["block_id"]
-        heading = _upstream_heading(block, predictions=prediction_map, config=config, warnings=warnings)
         if heading is not None and config.flat_headings:
-            heading = {**heading, "level": 1, "source": "baseline_no_tree"}
+            heading = {**heading, "level": 1, "source": "baseline_no_tree", "_level_basis": "flat"}
         if heading is None:
             parent = stack[-1] if stack else root
             parent.block_ids.append(block_id)
@@ -253,10 +315,13 @@ def build_chapter_tree(
         parent.children.append(node.section_id)
         nodes.append(node)
         stack.append(node)
-        decisions.append({
+        decision = {
             "block_id": block_id, "is_heading": True, "heading_level": level,
             "section_id": node.section_id, "source": heading["source"],
-        })
+        }
+        if heading.get("_level_basis") is not None:
+            decision["level_basis"] = heading["_level_basis"]
+        decisions.append(decision)
 
     by_id = {node.section_id: node for node in nodes}
 

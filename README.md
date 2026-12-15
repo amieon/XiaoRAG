@@ -25,6 +25,7 @@ src/chapter_tree/
   heading_diff.py         # 两份 headings JSONL 的块对齐、路径剥离与分类／层级差异
   tree_diff.py            # 章节树的 document_id 归一化与 JSON 字段级差异
   tree.py                 # 原生／上游标题与显式编号构建确定性章节树
+  heading_levels.py       # 标题层级规则：编号、并列家族、正文样标题过滤
   groups.py               # 章节树转两层父子分块可消费的 flat groups
 src/doc_chunking/
   cdc.py                  # 有界滚动哈希、内容定义候选点与自然边界吸附
@@ -456,6 +457,15 @@ documents/<原文档名>/
 ## 确定性章节树与结构 groups
 
 章节树按 `page_no/reading_order` 的物理顺序构建，不用坐标二次排序，也不把树遍历顺序当成正文顺序。标题证据优先级为原生 DOCX 结构、可选 Transformer 预测、上游布局标题；普通段落中的显式“第一章／1.1”编号可保守补充层级。列表、表格、公式和带句末标点的编号正文不会被编号规则提升为标题。完全没有标题时保留根节点下平铺，层级跳跃只记录警告，不伪造缺失章节。
+
+**层级推导默认走确定性规则（`ChapterTreeConfig.deterministic_heading_levels=True`）**，不再直接采用零样本模型逐块猜的 `heading_level`（实测 7B 会把十个并列的“线路一…线路十”猜成 `1,1,2,1,2,3,4,4`）：
+
+- 原生大纲／块元数据的明确层级优先保留；
+- 显式编号按文档内出现的类型归并为连续层级：`第X编/章/节`、`一、`、`（一）`、`I.`、`A.`、`1.`／`1.1`／`1.1.1`；同一文档原生大纲只覆盖部分标题时，用带明确层级的编号标题标定该编号类型的基准级别；
+- 无编号但共享同一模板前缀的并列标题（“线路一：…”“线路十：…”，“Exercise 1:…”“Exercise 2:…”）识别为同级兄弟（`basis=sibling_family`），不因模型或逐块猜测互相嵌套；
+- 其余无编号标题回退到一级、平铺为并列章节，不伪造嵌套；`block_decisions[].level_basis` 记录 `document_title / explicit / numbering / sibling_family / default`。
+
+`drop_body_like_headings=True` 还会在建树时拒绝明显像正文或题注的非原生标题候选并记 `body_like_heading_rejected` 警告：`第X条 …`、以 `。；.;` 结尾、长度超过 120 字、长句含句号，以及 `图1`／`Listing 1` 这类题注前缀；普通段落编号提升也拒绝句中含 `。；！？，,` 的块，避免 OCR 切断的正文句被当成编号标题。
 
 ```bat
 .venv\Scripts\python.exe scripts\offline\build_chapter_tree.py --input "var\parsed\results\document.json" --output "var\chapter-tree-exp01" --mode native
