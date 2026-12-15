@@ -6,10 +6,13 @@
 <style>
   :root { color-scheme: light; }
   body { margin: 0; font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; color: #1c1c1c; background: #f4f5f7; }
-  header { position: sticky; top: 0; z-index: 10; background: #fff; border-bottom: 1px solid #dcdfe4; padding: 10px 16px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  header { position: sticky; top: 0; z-index: 20; background: #fff; border-bottom: 1px solid #dcdfe4; padding: 10px 16px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
   header h1 { font-size: 16px; margin: 0; }
   .layers label { margin-right: 12px; white-space: nowrap; }
   .layers .off { color: #9aa0a6; }
+  .tree-toggle { border: 1px solid #cfd8e3; background: #fff; color: #1a56db; border-radius: 999px; padding: 5px 12px; font-size: 13px; cursor: pointer; white-space: nowrap; }
+  .tree-toggle:hover:not([disabled]) { background: #eef4ff; border-color: #b9ccff; }
+  .tree-toggle[disabled] { color: #9aa0a6; border-color: #e3e6ea; cursor: not-allowed; background: #fafafa; }
   .layout { display: grid; grid-template-columns: 110px minmax(0, 1fr) 460px; gap: 16px; padding: 16px; align-items: start; }
   nav a { display: block; padding: 2px 0; color: #1a56db; text-decoration: none; }
   nav a:hover { text-decoration: underline; }
@@ -20,7 +23,7 @@
   .box:hover, .box.active { background: rgba(224,49,49,.18); }
   .box.asset { border-style: dashed; }
   .page-title { margin: 0 0 6px; font-size: 13px; color: #5f6368; }
-  aside { position: sticky; top: 64px; max-height: calc(100vh - 80px); overflow: auto; background: #fff; border: 1px solid #dcdfe4; border-radius: 6px; padding: 12px 14px; }
+  aside#panel { position: sticky; top: 64px; max-height: calc(100vh - 80px); overflow: auto; background: #fff; border: 1px solid #dcdfe4; border-radius: 6px; padding: 12px 14px; }
   aside h2 { font-size: 15px; margin: 0 0 8px; }
   aside h3 { font-size: 13px; margin: 14px 0 6px; padding-top: 10px; border-top: 1px solid #eceef1; }
   aside .muted { color: #9aa0a6; }
@@ -33,12 +36,75 @@
   .card .id { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: #1a56db; word-break: break-all; }
   .tag { display: inline-block; background: #eef2ff; color: #3730a3; border-radius: 3px; padding: 0 6px; font-size: 12px; margin-right: 4px; }
   details summary { cursor: pointer; color: #5f6368; }
+
+  /* 章节树抽屉 */
+  .tree-drawer { position: fixed; z-index: 40; left: 126px; top: 66px; bottom: 14px; width: min(520px, calc(100vw - 160px));
+    background: #fff; border: 1px solid #dcdfe4; border-radius: 10px; box-shadow: 0 18px 50px rgba(15,23,42,.20);
+    display: flex; flex-direction: column; overflow: hidden; transform: translateX(-16px) scale(.985); opacity: 0; pointer-events: none;
+    transition: opacity .16s ease, transform .16s ease; }
+  .tree-drawer.open { transform: none; opacity: 1; pointer-events: auto; }
+  .tree-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 14px 8px; }
+  .tree-head h2 { font-size: 15px; margin: 0; }
+  .tree-head .muted { font-size: 11px; display: block; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
+  .tree-close { border: 0; background: #f1f3f6; color: #5f6368; width: 26px; height: 26px; border-radius: 6px; cursor: pointer; font-size: 16px; line-height: 1; flex: none; }
+  .tree-close:hover { background: #e6eaf0; color: #1c1c1c; }
+  .tree-stats { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 8px; }
+  .stat-chip { background: #f6f8fb; border: 1px solid #e6eaf0; border-radius: 999px; padding: 2px 9px; font-size: 11px; color: #4b5563; }
+  .stat-chip b { color: #1f2937; font-weight: 600; }
+  .stat-chip.warn-chip { background: #fff4e5; border-color: #f6d9b8; color: #b3541e; }
+  .tree-tools { display: flex; gap: 6px; padding: 0 14px 8px; align-items: center; }
+  .tree-tools input { flex: 1; min-width: 0; border: 1px solid #dcdfe4; border-radius: 6px; padding: 5px 8px; font-size: 12px; outline: none; }
+  .tree-tools input:focus { border-color: #9db7ff; box-shadow: 0 0 0 2px rgba(26,86,219,.12); }
+  .tree-tools button { border: 1px solid #dcdfe4; background: #fff; color: #5f6368; border-radius: 6px; padding: 4px 8px; font-size: 11px; cursor: pointer; }
+  .tree-tools button:hover { background: #f3f6fb; color: #1c1c1c; }
+  .tree-warnings { padding: 0 14px 6px; }
+  .tree-warn-box { border: 1px solid #f3e3cf; background: #fffaf3; border-radius: 6px; padding: 5px 8px; font-size: 12px; color: #8a4b12; }
+  .warn-list { max-height: 126px; overflow: auto; margin-top: 4px; }
+  .warn-row { display: block; width: 100%; text-align: left; border: 0; background: transparent; padding: 3px 2px; cursor: pointer; color: #6f3d0f; font-size: 11px; border-radius: 4px; }
+  .warn-row:hover { background: #fff0dd; }
+  .tree-body { flex: 1; overflow: auto; padding: 6px 10px 22px; font-size: 13px; }
+  .tree-note { color: #9aa0a6; font-size: 12px; margin: 8px 4px; }
+  .tree-node.collapsed > .tree-children { display: none; }
+  .tree-row { display: flex; align-items: flex-start; gap: 6px; padding: 5px 6px 5px 8px; border-radius: 6px; cursor: pointer;
+    border-left: 2px solid transparent; transition: background .1s ease; }
+  .tree-row:hover { background: #f3f6fb; }
+  .tree-row.active { background: #e8efff; border-left-color: #4c7df0; box-shadow: inset 0 0 0 1px #c5d5ff; }
+  .tree-children { margin-left: 13px; border-left: 1px dashed #d9dee7; padding-left: 9px; }
+  .tree-chevron { width: 16px; height: 16px; border: 0; background: none; color: #7b8494; cursor: pointer; padding: 0; line-height: 16px; font-size: 11px; margin-top: 2px; flex: none; }
+  .tree-chevron:hover { color: #1a56db; }
+  .tree-chevron.leaf { visibility: hidden; cursor: default; }
+  .tree-level { flex: none; font-size: 10px; font-weight: 700; border-radius: 4px; padding: 1px 5px; margin-top: 2px; background: #eef2ff; color: #3730a3; min-width: 22px; text-align: center; box-sizing: border-box; }
+  .tree-level.l1 { background: #dbeafe; color: #1d4ed8; }
+  .tree-level.l2 { background: #e0f2fe; color: #0369a1; }
+  .tree-level.l3 { background: #dcfce7; color: #15803d; }
+  .tree-level.l4 { background: #fef3c7; color: #a16207; }
+  .tree-level.l5 { background: #ffedd5; color: #c2410c; }
+  .tree-level.l6 { background: #fee2e2; color: #b91c1c; }
+  .tree-main { flex: 1; min-width: 0; }
+  .tree-title { color: #202124; word-break: break-word; }
+  .tree-title.empty { color: #9aa0a6; font-style: italic; }
+  .tree-meta { color: #8a919e; font-size: 11px; margin-top: 1px; }
+  .tree-badge { display: inline-block; font-size: 10px; padding: 1px 5px; border-radius: 4px; margin-left: 4px; background: #f1f3f6; color: #5f6368; vertical-align: 1px; white-space: nowrap; }
+  .tree-badge.src-native { background: #e7f6ec; color: #1b7a3d; }
+  .tree-badge.src-number { background: #e8f4f8; color: #0e6a85; }
+  .tree-badge.src-upstream { background: #eef2ff; color: #3730a3; }
+  .tree-badge.src-model { background: #fff3e0; color: #b45309; }
+  .tree-badge.warn { background: #fff4e5; color: #b3541e; }
+  .tree-badge.empty { background: #f3f4f6; color: #8a919e; }
+  .tree-warn-box .muted { color: #a78b6c; }
+  @media (max-width: 900px) {
+    .layout { grid-template-columns: 1fr; }
+    nav { display: none; }
+    aside#panel { position: static; max-height: none; }
+    .tree-drawer { left: 12px; right: 12px; width: auto; top: 60px; }
+  }
 </style>
 </head>
 <body>
 <header>
   <h1>离线产物查看器</h1>
   <select id="doc"></select>
+  <button id="treeToggle" class="tree-toggle" type="button" disabled>章节树</button>
   <div class="layers" id="layers"></div>
   <span id="status" class="muted"></span>
 </header>
@@ -47,14 +113,70 @@
   <main id="main"></main>
   <aside id="panel"><p class="muted">把鼠标移到红框上查看该块在各层的产物；点击可固定。</p></aside>
 </div>
+
+<aside id="treeDrawer" class="tree-drawer" aria-hidden="true" aria-label="章节树">
+  <div class="tree-head">
+    <div>
+      <h2>章节树</h2>
+      <span id="treeSub" class="muted"></span>
+    </div>
+    <button id="treeClose" class="tree-close" type="button" title="关闭">×</button>
+  </div>
+  <div id="treeStats" class="tree-stats"></div>
+  <div class="tree-tools">
+    <input id="treeSearch" type="search" placeholder="搜索标题或来源…" autocomplete="off">
+    <button id="treeExpandAll" type="button">展开</button>
+    <button id="treeCollapseAll" type="button">折叠</button>
+  </div>
+  <div id="treeWarnings" class="tree-warnings"></div>
+  <div id="treeBody" class="tree-body"></div>
+</aside>
+
 <script>
 const LAYER_LABELS = {parse: "解析", headings: "标题", chunks: "切块", export: "检索单元", index: "索引", extraction: "事实抽取"};
+const SOURCE_LABELS = {
+  docx_style_outline: "DOCX样式", docx_native_trust: "DOCX原生", native_heading: "原生标题",
+  upstream_layout_label: "OCR标签", explicit_numbering: "编号", numbering: "编号",
+  zero_shot_llm: "零样本", transformer: "编码器", prediction: "预测"
+};
+const WARNING_LABELS = {
+  heading_level_defaulted: "默认层级", heading_level_jump: "层级跳变",
+  caption_heading_prediction_rejected: "图题拒绝", ambiguous_native_heading_level: "原生层级歧义"
+};
 let docs = [], view = null, enabled = {}, pinned = null, docIndex = 0;
+let blockById = new Map(), treeRowByBlockId = new Map();
 
-const esc = (v) => String(v ?? "").replace(/[&<>]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c]));
+const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;"}[c]));
 const json = (v) => `<pre>${esc(JSON.stringify(v, null, 2))}</pre>`;
 const clipText = (t) => (t ? `<pre>${esc(t.text)}${t.truncated ? "\n…（共 " + t.length + " 字，已截断）" : ""}</pre>` : "<span class=muted>（无）</span>");
 const kv = (pairs) => `<dl class="kv">${pairs.filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(typeof v === "object" ? JSON.stringify(v) : v)}</dd>`).join("")}</dl>`;
+
+function sourceLabel(source) {
+  if (!source) return "";
+  return SOURCE_LABELS[source] || source;
+}
+function sourceClass(source) {
+  const s = String(source || "").toLowerCase();
+  if (!s) return "";
+  if (s.includes("docx") || s.includes("native")) return "src-native";
+  if (s.includes("number")) return "src-number";
+  if (s.includes("upstream") || s.includes("layout")) return "src-upstream";
+  if (s.includes("llm") || s.includes("model") || s.includes("transformer") || s.includes("prediction")) return "src-model";
+  return "";
+}
+function warningLabel(type) { return WARNING_LABELS[type] || type || "警告"; }
+function warningDetail(w) {
+  const parts = [];
+  if (w.message) parts.push(w.message);
+  if (w.type === "heading_level_defaulted" && w.level !== undefined) parts.push(`level=${w.level}`);
+  if (w.type === "heading_level_jump") parts.push(`parent=${w.parent_level} → ${w.heading_level}`);
+  if (w.raw_label) parts.push(`raw_label=${w.raw_label}`);
+  return parts.join(" · ") || w.block_id || "";
+}
+function pageNoOfBlock(blockId) {
+  const m = /_p(\d+)_b/.exec(blockId || "");
+  return m ? Number(m[1]) : null;
+}
 
 async function boot() {
   const data = await (await fetch("/api/documents")).json();
@@ -62,17 +184,31 @@ async function boot() {
   const select = document.getElementById("doc");
   select.innerHTML = docs.map((d, i) => `<option value="${i}">${esc(d.document_id)}（${d.page_count} 页 / ${d.block_count} 块）</option>`).join("");
   select.onchange = () => load(Number(select.value));
+  document.getElementById("treeToggle").onclick = () => setTreeDrawer(!document.getElementById("treeDrawer").classList.contains("open"));
+  document.getElementById("treeClose").onclick = () => setTreeDrawer(false);
+  document.getElementById("treeSearch").oninput = (event) => filterTree(event.target.value);
+  document.getElementById("treeExpandAll").onclick = () => setAllCollapsed(false);
+  document.getElementById("treeCollapseAll").onclick = () => setAllCollapsed(true);
   if (docs.length) await load(0); else document.getElementById("status").textContent = "没有找到文档";
+}
+
+function setTreeDrawer(open) {
+  const drawer = document.getElementById("treeDrawer");
+  drawer.classList.toggle("open", open);
+  drawer.setAttribute("aria-hidden", open ? "false" : "true");
 }
 
 async function load(index) {
   docIndex = index;
   pinned = null;
+  blockById = new Map();
   view = await (await fetch(`/api/document?index=${index}`)).json();
   enabled = {};
   for (const key of Object.keys(LAYER_LABELS)) enabled[key] = Boolean(view.layers[key] && view.layers[key].available);
   renderLayers();
   renderPages();
+  setupTree(view.chapter_tree);
+  setTreeDrawer(false);
   document.getElementById("panel").innerHTML = `<p class="muted">把鼠标移到红框上查看该块在各层的产物；点击可固定。</p>`;
   document.getElementById("status").textContent = `关系类型：${(view.relation_types || []).join("、") || "无"}`;
 }
@@ -108,6 +244,7 @@ function renderPages() {
       holder.innerHTML = `<div class="missing">找不到页图：${esc(page.image_ref || "（无 image_ref）")}</div>`;
     }
     page.blocks.forEach((block) => {
+      blockById.set(block.block_id, block);
       const bbox = block.bbox;
       if (!Array.isArray(bbox) || bbox.length !== 4 || !page.width || !page.height) return;
       const box = document.createElement("div");
@@ -132,6 +269,7 @@ function show(block) {
   document.querySelectorAll(".box.active").forEach((el) => el.classList.remove("active"));
   const active = document.querySelector(`.box[data-block-id="${CSS.escape(block.block_id)}"]`);
   if (active) active.classList.add("active");
+  syncTreeActive(block.block_id, pinned === block);
   const parts = [`<h2>${esc(block.block_type || "块")} <span class="tag">${esc(block.block_id)}</span>${pinned === block ? '<span class="tag">已固定</span>' : ""}</h2>`];
   const layer = (key) => (view.layers[key] || {}).available;
 
@@ -144,7 +282,11 @@ function show(block) {
   }
   if (enabled.headings) {
     const body = (block.heading || []).map((h) => `<div class="card">${kv([["label", h.label], ["置信度", h.confidence], ["level", h.level], ["parent_id", h.parent_id], ["heading_id", h.heading_id], ["来源", h.source || h.hierarchy_source]])}</div>`).join("")
-      + (block.tree || []).map((n) => `<div class="card"><div class="id">章节树节点</div>${kv([["level", n.level], ["title", n.title], ["title_path", n.title_path], ["kind", n.kind], ["source", n.source]])}</div>`).join("");
+      + (block.tree || []).map((n) => `<div class="card"><div class="id">章节树节点</div>${kv([
+        ["level", n.level], ["title", n.title], ["title_path", (n.title_path || []).join(" / ")],
+        ["kind", n.kind], ["source", n.source || n.heading_source], ["section_id", n.section_id],
+        ["正文块数", (n.content_block_ids || []).length],
+      ])}</div>`).join("");
     parts.push(section("标题层", body || '<p class="muted">该块没有标题预测记录。</p>'));
   }
   if (enabled.chunks) {
@@ -176,6 +318,256 @@ function show(block) {
   parts.push(section("跨模态与关系", cmBody || '<p class="muted">无。</p>'));
 
   document.getElementById("panel").innerHTML = parts.join("");
+}
+
+/* ---------- 章节树 ---------- */
+function setupTree(tree) {
+  const toggle = document.getElementById("treeToggle");
+  const body = document.getElementById("treeBody");
+  const warningsBox = document.getElementById("treeWarnings");
+  const statsBox = document.getElementById("treeStats");
+  const sub = document.getElementById("treeSub");
+  treeRowByBlockId = new Map();
+  document.getElementById("treeSearch").value = "";
+  if (!tree || !Array.isArray(tree.nodes) || !tree.nodes.length) {
+    toggle.disabled = true;
+    toggle.textContent = "章节树（缺失）";
+    body.innerHTML = `<p class="tree-note">当前文档没有可用的章节树产物。</p>`;
+    warningsBox.innerHTML = "";
+    statsBox.innerHTML = "";
+    sub.textContent = "";
+    return;
+  }
+
+  const sectionCount = tree.stats && tree.stats.section_count !== undefined
+    ? tree.stats.section_count
+    : tree.nodes.filter((n) => n.kind !== "root").length;
+  toggle.disabled = false;
+  toggle.textContent = `章节树（${sectionCount}）`;
+  sub.textContent = tree.schema_version || "chapter-tree";
+  sub.title = tree.path || "";
+
+  statsBox.innerHTML = renderTreeStats(tree);
+  warningsBox.innerHTML = renderTreeWarnings(tree.warnings || []);
+  renderTreeNodes(tree, body);
+}
+
+function renderTreeStats(tree) {
+  const s = tree.stats || {};
+  const chips = [];
+  const add = (label, value) => {
+    if (value !== undefined && value !== null && value !== "") {
+      chips.push(`<span class="stat-chip">${esc(label)} <b>${esc(value)}</b></span>`);
+    }
+  };
+  add("输入块", s.input_block_count);
+  add("标题块", s.heading_block_count);
+  add("章节", s.section_count);
+  add("最大深度", s.max_depth);
+  add("空节", s.empty_section_count);
+  if (tree.config && tree.config.heading_mode) add("模式", tree.config.heading_mode);
+  if (s.flat_document) chips.push('<span class="stat-chip warn-chip">平铺文档</span>');
+  const check = tree.self_check || {};
+  if (check.status && check.status !== "passed") chips.push(`<span class="stat-chip warn-chip">自检 ${esc(check.status)}</span>`);
+  if ((tree.warnings || []).length) chips.push(`<span class="stat-chip warn-chip">警告 ${(tree.warnings || []).length}</span>`);
+  return chips.join("");
+}
+
+function renderTreeWarnings(warnings) {
+  if (!warnings.length) return `<p class="tree-note">没有树构建警告。</p>`;
+  const counts = {};
+  for (const w of warnings) {
+    const key = warningLabel(w.type);
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  const summary = Object.entries(counts).map(([k, v]) => `${k}×${v}`).join("，");
+  const rows = warnings.map((w, index) => {
+    const pageNo = pageNoOfBlock(w.block_id);
+    const where = [pageNo ? `p${pageNo}` : "", w.block_id].filter(Boolean).join(" · ");
+    return `<button class="warn-row" type="button" data-warn="${index}"><span class="tree-badge warn">${esc(warningLabel(w.type))}</span> ${esc(warningDetail(w))} <span class="muted">${esc(where)}</span></button>`;
+  }).join("");
+  return `<details class="tree-warn-box"><summary>警告 ${warnings.length} 条：${esc(summary)}</summary><div class="warn-list">${rows}</div></details>`;
+}
+
+function renderTreeNodes(tree, container) {
+  const nodes = tree.nodes || [];
+  const byId = new Map();
+  for (const node of nodes) {
+    const id = node.section_id || node.block_id;
+    if (id) byId.set(id, node);
+  }
+  const warningsByBlock = new Map();
+  for (const w of tree.warnings || []) {
+    if (w.block_id) {
+      if (!warningsByBlock.has(w.block_id)) warningsByBlock.set(w.block_id, []);
+      warningsByBlock.get(w.block_id).push(w);
+    }
+  }
+  const childrenOf = (node) => (node.child_section_ids || []).map((id) => byId.get(id)).filter(Boolean);
+  let root = tree.root_section_id ? byId.get(tree.root_section_id) : null;
+  if (!root) root = nodes.find((n) => !n.parent_section_id) || null;
+  const topLevel = root ? childrenOf(root) : nodes.filter((n) => !n.parent_section_id || !byId.has(n.parent_section_id));
+
+  container.innerHTML = "";
+  const build = (node) => {
+    const wrap = document.createElement("div");
+    wrap.className = "tree-node";
+    const row = document.createElement("div");
+    row.className = "tree-row";
+    const kids = childrenOf(node);
+    if (kids.length) wrap.classList.add("has-children");
+    const blockId = node.heading_block_id || node.block_id || "";
+    const title = node.title || "";
+    const source = node.heading_source || node.source || "";
+    const pageNo = pageNoOfBlock(blockId);
+    const contentCount = (node.content_block_ids || []).length;
+    const blockWarnings = blockId ? (warningsByBlock.get(blockId) || []) : [];
+
+    row.dataset.search = [title, source, sourceLabel(source), `h${node.level || ""}`].join(" ").toLowerCase();
+    if (blockId) treeRowByBlockId.set(blockId, row);
+
+    const chevron = document.createElement("button");
+    chevron.type = "button";
+    chevron.className = "tree-chevron" + (kids.length ? "" : " leaf");
+    chevron.textContent = "▾";
+    chevron.onclick = (event) => {
+      event.stopPropagation();
+      if (!kids.length) return;
+      wrap.classList.toggle("collapsed");
+      chevron.textContent = wrap.classList.contains("collapsed") ? "▸" : "▾";
+    };
+    row.appendChild(chevron);
+
+    const levelBadge = document.createElement("span");
+    const level = Number(node.level) || 0;
+    levelBadge.className = `tree-level l${Math.min(Math.max(level, 1), 6)}`;
+    levelBadge.textContent = level > 0 ? `H${level}` : "—";
+    row.appendChild(levelBadge);
+
+    const main = document.createElement("div");
+    main.className = "tree-main";
+
+    const titleLine = document.createElement("div");
+    const titleSpan = document.createElement("span");
+    titleSpan.className = "tree-title" + (title ? "" : " empty");
+    titleSpan.textContent = title || "（无标题）";
+    if ((node.title_path || []).length > 1) titleSpan.title = node.title_path.join(" / ");
+    titleLine.appendChild(titleSpan);
+
+    if (source) {
+      const badge = document.createElement("span");
+      badge.className = `tree-badge ${sourceClass(source)}`;
+      badge.textContent = sourceLabel(source);
+      badge.title = source;
+      titleLine.appendChild(badge);
+    }
+    if (!contentCount && !kids.length && node.kind !== "root") {
+      const empty = document.createElement("span");
+      empty.className = "tree-badge empty";
+      empty.textContent = "空节";
+      titleLine.appendChild(empty);
+    }
+    for (const w of blockWarnings.slice(0, 2)) {
+      const badge = document.createElement("span");
+      badge.className = "tree-badge warn";
+      badge.textContent = warningLabel(w.type);
+      badge.title = warningDetail(w);
+      titleLine.appendChild(badge);
+    }
+    main.appendChild(titleLine);
+
+    const meta = document.createElement("div");
+    meta.className = "tree-meta";
+    const metaParts = [];
+    if (pageNo) metaParts.push(`第 ${pageNo} 页`);
+    if (contentCount) metaParts.push(`${contentCount} 块正文`);
+    if (kids.length) metaParts.push(`${kids.length} 子节`);
+    meta.textContent = metaParts.join(" · ");
+    if (metaParts.length) main.appendChild(meta);
+
+    row.appendChild(main);
+    row.title = (node.title_path || []).join(" / ") || title;
+    row.onclick = () => {
+      document.querySelectorAll(".tree-row.active").forEach((el) => el.classList.remove("active"));
+      row.classList.add("active");
+      if (blockId) jumpToBlock(blockId);
+    };
+    wrap.appendChild(row);
+
+    if (kids.length) {
+      const childBox = document.createElement("div");
+      childBox.className = "tree-children";
+      for (const child of kids) childBox.appendChild(build(child));
+      wrap.appendChild(childBox);
+    }
+    return wrap;
+  };
+
+  if (!topLevel.length) {
+    container.innerHTML = `<p class="tree-note">章节树没有可显示的节点。</p>`;
+    return;
+  }
+  for (const node of topLevel) container.appendChild(build(node));
+
+  document.querySelectorAll(".warn-row").forEach((button) => {
+    button.onclick = () => {
+      const warnings = tree.warnings || [];
+      const warning = warnings[Number(button.dataset.warn)];
+      if (warning && warning.block_id) jumpToBlock(warning.block_id);
+    };
+  });
+}
+
+function setAllCollapsed(collapsed) {
+  document.querySelectorAll("#treeBody .tree-node.has-children").forEach((wrap) => {
+    wrap.classList.toggle("collapsed", collapsed);
+    const chevron = wrap.querySelector(":scope > .tree-row > .tree-chevron");
+    if (chevron) chevron.textContent = collapsed ? "▸" : "▾";
+  });
+}
+
+function filterTree(query) {
+  const needle = String(query || "").trim().toLowerCase();
+  const container = document.getElementById("treeBody");
+  const walk = (el) => {
+    const row = el.querySelector(":scope > .tree-row");
+    const childBox = el.querySelector(":scope > .tree-children");
+    let visibleChild = false;
+    if (childBox) {
+      for (const child of childBox.children) {
+        if (walk(child)) visibleChild = true;
+      }
+    }
+    const selfMatch = !needle || (row && (row.dataset.search || "").includes(needle));
+    const visible = !needle ? true : (selfMatch || visibleChild);
+    el.style.display = visible ? "" : "none";
+    if (needle && visibleChild && childBox) {
+      el.classList.remove("collapsed");
+      const chevron = row && row.querySelector(":scope > .tree-chevron");
+      if (chevron) chevron.textContent = "▾";
+    }
+    return visible;
+  };
+  for (const top of container.children) walk(top);
+}
+
+function syncTreeActive(blockId, reveal) {
+  document.querySelectorAll(".tree-row.active").forEach((el) => el.classList.remove("active"));
+  if (!blockId) return;
+  const row = treeRowByBlockId.get(blockId);
+  if (!row) return;
+  row.classList.add("active");
+  if (reveal) row.scrollIntoView({block: "nearest"});
+}
+
+function jumpToBlock(blockId) {
+  const block = blockById.get(blockId);
+  if (block) {
+    pinned = block;
+    show(block);
+  }
+  const box = document.querySelector(`.box[data-block-id="${CSS.escape(blockId)}"]`);
+  if (box) box.scrollIntoView({behavior: "smooth", block: "center"});
 }
 
 boot().catch((error) => { document.getElementById("status").textContent = "加载失败：" + error; });

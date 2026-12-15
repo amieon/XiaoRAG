@@ -248,6 +248,45 @@ class LoaderTests(unittest.TestCase):
         self.assertEqual(block["heading"][0]["parent_id"], "h0")
         self.assertEqual(block["tree"][0]["title_path"], ["第一章 总则"])
 
+    def test_chapter_tree_layer_exposes_full_tree(self) -> None:
+        view = loader.build_view(self.discovery, self.document_path)
+        tree = view["chapter_tree"]
+        self.assertIsNotNone(tree)
+        self.assertEqual(tree["schema_version"], "chapter-tree.v1")
+        self.assertEqual(tree["nodes"][0]["title_path"], ["第一章 总则"])
+        self.assertTrue(tree["path"].endswith("chapter-tree.json"))
+
+    def test_modern_chapter_tree_maps_heading_block_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            document_path = build_fixture(root, full=False)
+            _write_json(root / "chunks" / "chapter-tree.json", {
+                "schema_version": "chapter-tree.v1",
+                "document_id": DOCUMENT_ID,
+                "root_section_id": "sec0",
+                "nodes": [
+                    {"section_id": "sec0", "parent_section_id": None, "child_section_ids": ["sec1"],
+                     "level": 0, "kind": "root", "title": "", "title_path": [],
+                     "heading_block_id": None, "content_block_ids": []},
+                    {"section_id": "sec1", "parent_section_id": "sec0", "child_section_ids": [],
+                     "level": 1, "kind": "section", "title": "第一章 总则",
+                     "title_path": ["第一章 总则"], "heading_block_id": "b1",
+                     "heading_source": "docx_style_outline", "content_block_ids": ["b2"]},
+                ],
+                "stats": {"section_count": 1, "max_depth": 1},
+                "warnings": [{"type": "heading_level_defaulted", "block_id": "b1", "level": 1}],
+                "config": {"heading_mode": "hybrid"},
+                "self_check": {"status": "passed"},
+            })
+            discovery = loader.discover(root)
+            view = loader.build_view(discovery, document_path)
+            tree = view["chapter_tree"]
+            self.assertEqual(tree["stats"]["section_count"], 1)
+            self.assertEqual(tree["warnings"][0]["type"], "heading_level_defaulted")
+            node = self._block(view, "b1")["tree"][0]
+            self.assertEqual(node["title"], "第一章 总则")
+            self.assertEqual(node["heading_source"], "docx_style_outline")
+
     def test_asset_block_reports_caption_and_missing_reference(self) -> None:
         view = loader.build_view(self.discovery, self.document_path)
         block = self._block(view, "b3")

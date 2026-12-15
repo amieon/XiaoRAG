@@ -164,14 +164,22 @@ def _group(records: list[dict[str, Any]], key: str) -> dict[str, list[dict[str, 
 
 
 def _tree_nodes(tree: Any) -> dict[str, list[dict[str, Any]]]:
-    """章节树结构不固定，递归找带 block_id 的节点。"""
+    """按 heading_block_id（兼容旧 block_id）把章节树节点归到块上。"""
     nodes: dict[str, list[dict[str, Any]]] = {}
+    if isinstance(tree, dict) and isinstance(tree.get("nodes"), list):
+        for item in tree["nodes"]:
+            if not isinstance(item, dict):
+                continue
+            block_id = item.get("heading_block_id") or item.get("block_id")
+            if isinstance(block_id, str):
+                nodes.setdefault(block_id, []).append(item)
+        return nodes
     stack = [tree]
     while stack:
         item = stack.pop()
         if isinstance(item, dict):
-            block_id = item.get("block_id")
-            if isinstance(block_id, str) and any(
+            block_id = item.get("heading_block_id") or item.get("block_id")
+            if isinstance(block_id, str) and "is_heading" not in item and any(
                 key in item for key in ("level", "heading_level", "title", "title_path")
             ):
                 nodes.setdefault(block_id, []).append(item)
@@ -179,6 +187,26 @@ def _tree_nodes(tree: Any) -> dict[str, list[dict[str, Any]]]:
         elif isinstance(item, list):
             stack.extend(item)
     return nodes
+
+
+def _chapter_tree_view(payload: dict[str, Any], path: Path) -> dict[str, Any] | None:
+    nodes = [
+        item for item in payload.get("nodes") or []
+        if isinstance(item, dict) and isinstance(item.get("section_id") or item.get("block_id"), str)
+    ]
+    if not nodes:
+        return None
+    return {
+        "path": str(path),
+        "schema_version": payload.get("schema_version"),
+        "root_section_id": payload.get("root_section_id"),
+        "section_order": payload.get("section_order"),
+        "nodes": nodes,
+        "stats": payload.get("stats") or {},
+        "warnings": payload.get("warnings") or [],
+        "config": payload.get("config") or {},
+        "self_check": payload.get("self_check") or {},
+    }
 
 
 def _quality_status(record: dict[str, Any]) -> str | None:
@@ -296,11 +324,22 @@ def build_view(discovery: Discovery, document_path: str | Path) -> dict[str, Any
                 chunks_by_block.setdefault(block_id, []).append(item)
 
     tree_by_block: dict[str, list[dict[str, Any]]] = {}
+    document_tree: dict[str, Any] | None = None
+    tree_path: Path | None = None
     for path in discovery.trees:
         try:
-            tree_by_block.update(_tree_nodes(read_json(path)))
+            payload = read_json(path)
         except (OSError, json.JSONDecodeError):
             continue
+        if not isinstance(payload, dict):
+            continue
+        tree_document_id = payload.get("document_id")
+        if isinstance(tree_document_id, str) and tree_document_id != document_id:
+            continue
+        tree_by_block.update(_tree_nodes(payload))
+        if document_tree is None:
+            document_tree = payload
+            tree_path = path
 
     unit_records: list[dict[str, Any]] = []
     parent_records: list[dict[str, Any]] = []
@@ -606,5 +645,9 @@ def build_view(discovery: Discovery, document_path: str | Path) -> dict[str, Any
             "extraction": layer(bool(discovery.extractions), discovery.extractions, facts=len(fact_records), evidence=len(evidence_records), relations=len(relation_records)),
         },
         "relation_types": relation_types,
+        "chapter_tree": (
+            _chapter_tree_view(document_tree, tree_path)
+            if document_tree is not None and tree_path is not None else None
+        ),
         "pages": pages,
     }
