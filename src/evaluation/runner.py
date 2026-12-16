@@ -1,0 +1,250 @@
+"""XiaoRAG 本地评测运行器：真实检索／回答、逐题落盘和严格续跑。"""
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+from hybrid_retrieval.hybrid import LocalBm25Session
+from online import (
+    AdaptiveChatEngine,
+    EvidenceAnswerer,
+    EvidenceReviewer,
+    EvidenceTaskService,
+    PlanGuardrails,
+    QueryPlanner,
+    fingerprint_index,
+)
+
+from .evidence import EVAL_RUN_SCHEMA, validate_eval_run
+from .io import (
+    canonical_json,
+    jsonl_bytes,
+    prepare_empty_output_directory,
+    read_jsonl,
+    write_json,
+    write_jsonl,
+)
+
+
+RUN_MANIFEST_SCHEMA = "eval-run-manifest.v1"
+_CITATION = re.compile(r"\s*\[ev_[A-Za-z0-9_-]+\]")
+
+
+def empty_history() -> dict[str, Any]:
+    return {
+        "summary": "", "summary_is_not_evidence": True, "recent_turns": [],
+        "omitted_unsummarized_turn_count": 0, "history_chars": 0,
+        "history_char_limit": 7000,
+    }
+
+
+def prediction_without_citations(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return _CITATION.sub("", value).strip()
+
+
+class LocalBm25TaskSession(LocalBm25Session):
+    """EvidenceTaskService 的本地 BM25 适配器；明确不是 dense／RRF 混合会话。"""
+
+    def __init__(self, index_dir: str | Path) -> None:
+        super().__init__(index_dir)
+        self.observations: list[dict[str, Any]] = []
+
+    def reset_observations(self) -> None:
+        self.observations = []
+
+    def search(
+        self, query: str, *, top_k: int = 10, candidate_k: int = 50,
+        rrf_k: int = 60, dense_weight: float = 1.0, bm25_weight: float = 1.0,
+        allowed_unit_ids=None,
+    ) -> list[dict[str, Any]]:
+        # candidate_k 只扩大 BM25 候选；dense_weight/rrf_k 不制造虚假的 dense 排名。
+        hits = super().search(
+            query, top_k=max(top_k, candidate_k), allowed_unit_ids=allowed_unit_ids,
+        )[:top_k]
+        for fallback_rank, hit in enumerate(hits, 1):
+            rank = hit.get("rank") or fallback_rank
+            pages = hit.get("page_numbers") or []
+            for page in dict.fromkeys(pages):
+                self.observations.append({
+                    "document_id": hit["document_id"], "page_number": page,
+                    "unit_id": hit["unit_id"], "rank": rank,
+                })
+        return hits
+
+
+def _context_observations(result: Mapping[str, Any]) -> list[dict[str, Any]]:
+    evidence = {
+        row.get("evidence_id"): row
+        for context in result.get("task_contexts") or []
+        for row in context.get("evidence") or []
+        if isinstance(row, Mapping)
+    }
+    rows = []
+    for evidence_id in result.get("evidence_ids") or []:
+        row = evidence.get(evidence_id)
+        if not row:
+            continue
+        for page in dict.fromkeys(row.get("page_numbers") or []):
+            rows.append({
+                "document_id": row["document_id"], "page_number": page,
+                "unit_id": row.get("unit_id", ""), "rank": None,
+            })
+    return rows
+
+
+def run_from_chat_result(
+    task: Mapping[str, Any], result: Mapping[str, Any], retrieved: list[dict[str, Any]],
+) -> dict[str, Any]:
+    status = result.get("status")
+    stop_reason = result.get("stop_reason")
+    error = None
+    if status in {"answered", "partial"}:
+        mapped = "impossible" if stop_reason == "reviewer_impossible" else "answered"
+    elif status == "insufficient":
+        mapped = "impossible"
+    elif status == "clarify":
+        mapped = "clarify"
+    else:
+        mapped = "error"
+        error = str(result.get("error") or stop_reason or status or "unknown_chat_error")
+    run = {
+        "schema_version": EVAL_RUN_SCHEMA,
+        "task_id": task["task_id"],
+        "prediction": prediction_without_citations(result.get("answer")),
+        "status": mapped,
+        "retrieved": retrieved,
+        "context_evidence": _context_observations(result),
+        "error": error,
+    }
+    return validate_eval_run(run, task)
+
+
+def _engine_for_task(
+    *, service: EvidenceTaskService, client: Any, task: Mapping[str, Any], config: Mapping[str, Any],
+) -> AdaptiveChatEngine:
+    guard = config["guardrails"]
+    guardrails = PlanGuardrails(
+        max_groups=guard["max_groups"], max_top_k=guard["max_top_k"],
+        max_candidate_k=guard["max_candidate_k"],
+        max_context_budget_chars=guard["max_context_budget_chars"],
+        max_refill_rounds=guard["max_refill_rounds"],
+        allowed_document_ids=tuple(row["document_id"] for row in task["documents"]),
+    )
+    response_format = config["response_format"]
+    chat = config["chat"]
+    return AdaptiveChatEngine(
+        service=service, principals=set(config["principals"]),
+        planner=QueryPlanner(
+            client, guardrails=guardrails, max_tokens=config["planner_max_tokens"],
+            response_format=response_format,
+        ),
+        reviewer=EvidenceReviewer(
+            client, max_tokens=config["reviewer_max_tokens"], response_format=response_format,
+        ),
+        answerer=EvidenceAnswerer(
+            client, max_tokens=config["answer_max_tokens"], response_format=response_format,
+        ),
+        guardrails=guardrails, max_replan_rounds=chat["max_replan_rounds"],
+        max_search_calls=chat["max_search_calls"],
+        evidence_view_chars=chat["evidence_view_chars"],
+        max_model_calls=chat["max_model_calls"], max_model_tokens=chat["max_model_tokens"],
+    )
+
+
+def _validate_resume(output: Path, frozen: Mapping[str, Any], tasks: list[Mapping[str, Any]]):
+    manifest_path = output / "run-manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError("eval_resume_manifest_missing")
+    from .io import read_json
+    previous = read_json(manifest_path)
+    if previous.get("schema_version") != RUN_MANIFEST_SCHEMA or previous.get("frozen") != frozen:
+        raise ValueError("eval_resume_frozen_config_mismatch")
+    if previous.get("status") == "completed":
+        raise ValueError("eval_resume_run_already_completed")
+    runs = read_jsonl(output / "runs.jsonl") if (output / "runs.jsonl").is_file() else []
+    if len(runs) > len(tasks):
+        raise ValueError("eval_resume_run_count_exceeds_tasks")
+    for index, run in enumerate(runs):
+        if run.get("task_id") != tasks[index]["task_id"]:
+            raise ValueError("eval_resume_runs_are_not_task_order_prefix")
+        validate_eval_run(run, tasks[index])
+    return runs
+
+
+def run_xiaorag_evaluation(
+    tasks: Iterable[Mapping[str, Any]], task_manifest: Mapping[str, Any], *,
+    index_dir: str | Path, output_dir: str | Path, client: Any,
+    config: Mapping[str, Any], resume: bool = False, engine_factory=None,
+) -> dict[str, Any]:
+    tasks = list(tasks)
+    task_hash = hashlib.sha256(jsonl_bytes(tasks)).hexdigest()
+    if task_manifest.get("task_set_sha256") != task_hash:
+        raise ValueError("eval_task_set_sha256_mismatch")
+    index_id = fingerprint_index(index_dir)
+    session = LocalBm25TaskSession(index_dir)
+    required_docs = {row["document_id"] for task in tasks for row in task["documents"]}
+    index_docs = {row.get("document_id") for row in session.units_by_id.values()}
+    missing = sorted(required_docs - index_docs)
+    if missing:
+        raise ValueError(f"eval_index_missing_task_documents:{','.join(missing)}")
+    service = EvidenceTaskService(
+        session, index_id=index_id,
+        accepted_quality_statuses=tuple(config["accepted_quality_statuses"]),
+        evidence_source="knowledge_units",
+    )
+    frozen = {
+        **canonical_config(config), "task_set_sha256": task_hash,
+        "index_id": index_id, "retrieval_backend": "local_bm25",
+    }
+    output = Path(output_dir)
+    if resume:
+        runs = _validate_resume(output, frozen, tasks)
+    else:
+        prepare_empty_output_directory(output)
+        runs = []
+    engine_factory = engine_factory or _engine_for_task
+    manifest = {
+        "schema_version": RUN_MANIFEST_SCHEMA, "status": "running", "frozen": frozen,
+        "task_count": len(tasks), "completed_tasks": len(runs),
+        "error_count": sum(run["status"] == "error" for run in runs),
+    }
+    write_json(output / "run-manifest.json", manifest)
+    for index in range(len(runs), len(tasks)):
+        task = tasks[index]
+        session.reset_observations()
+        turn_path = output / "turns" / f"{index:06d}-{hashlib.sha256(task['task_id'].encode()).hexdigest()[:12]}.json"
+        try:
+            engine = engine_factory(service=service, client=client, task=task, config=frozen)
+            result = engine.run_turn(task["question"], empty_history())
+            run = run_from_chat_result(task, result, session.observations)
+            write_json(turn_path, {"task_id": task["task_id"], "result": result})
+        except (ValueError, RuntimeError, OSError, KeyError) as exc:
+            run = validate_eval_run({
+                "schema_version": EVAL_RUN_SCHEMA, "task_id": task["task_id"],
+                "prediction": "", "status": "error", "retrieved": session.observations,
+                "context_evidence": [], "error": f"{type(exc).__name__}: {exc}",
+            }, task)
+            write_json(turn_path, {
+                "task_id": task["task_id"],
+                "error": {"error_type": type(exc).__name__, "error": str(exc)},
+            })
+        runs.append(run)
+        write_jsonl(output / "runs.jsonl", runs)
+        manifest.update({
+            "completed_tasks": len(runs),
+            "error_count": sum(row["status"] == "error" for row in runs),
+        })
+        write_json(output / "run-manifest.json", manifest)
+    manifest["status"] = "completed"
+    write_json(output / "run-manifest.json", manifest)
+    return manifest
+
+
+def canonical_config(value: Mapping[str, Any]) -> dict[str, Any]:
+    # 防止调用方传入不可序列化配置，也保证续跑比较使用同一规范化形状。
+    import json
+    return json.loads(canonical_json(value))

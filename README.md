@@ -153,6 +153,7 @@ scripts/
   eval/                          # 统一评测任务、外部数据适配与离线评分
     import_mmlongbench_doc.py     # MMLongBench-Doc → eval-task.v1，固定文档／任务哈希
     validate_tasks.py             # 严格校验任务、PDF 内容哈希与来源路径身份
+    run_xiaorag.py                # 本地 BM25 真实检索／在线回答，逐题生成 eval-run.v1
     score_run.py                  # 离线答案／Page Recall 评分，输出逐题与分桶汇总
     # 协议、指标口径、运行记录示例与当前边界见 docs/评测-统一任务与页级证据.md
 config/

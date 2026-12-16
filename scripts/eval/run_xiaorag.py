@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""逐题运行 XiaoRAG 本地 BM25 基线并生成 eval-run.v1；不连接 pgvector。"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+from evaluation.io import read_json, read_jsonl
+from evaluation.runner import run_xiaorag_evaluation
+from evaluation.tasks import validate_eval_tasks
+from online import OpenAICompatibleChatClient
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tasks", type=Path, required=True)
+    parser.add_argument("--task-manifest", type=Path, required=True)
+    parser.add_argument("--index", type=Path, required=True, help="本地 hybrid-retrieval-index.v1；仅使用 BM25")
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--resume", action="store_true", help="严格核对冻结配置后从任务前缀续跑")
+    parser.add_argument("--base-url", default=os.environ.get("XIAORAG_LLM_BASE_URL"))
+    parser.add_argument("--model", default=os.environ.get("XIAORAG_LLM_MODEL"))
+    parser.add_argument("--api-key-env", default="XIAORAG_LLM_API_KEY")
+    parser.add_argument("--allow-no-api-key", action="store_true")
+    parser.add_argument("--without-response-format", action="store_true")
+    parser.add_argument("--disable-thinking", action="store_true")
+    parser.add_argument("--timeout", type=float, default=120.0)
+    parser.add_argument("--principal", action="append", required=True)
+    parser.add_argument(
+        "--accept-quality", action="append", choices=("pass", "review", "unknown"),
+        default=[], help="默认只接受 pass；fail 永远不可接受",
+    )
+    parser.add_argument("--max-replan-rounds", type=int, choices=(0, 1, 2), default=2)
+    parser.add_argument("--max-search-calls", type=int, default=24)
+    parser.add_argument("--max-model-calls", type=int, default=12)
+    parser.add_argument("--max-model-tokens", type=int, default=30000)
+    parser.add_argument("--evidence-view-chars", type=int, default=16000)
+    parser.add_argument("--max-groups", type=int, default=8)
+    parser.add_argument("--max-top-k", type=int, default=20)
+    parser.add_argument("--max-candidate-k", type=int, default=200)
+    parser.add_argument("--max-context-budget-chars", type=int, default=12000)
+    parser.add_argument("--max-refill-rounds", type=int, choices=(0, 1, 2), default=2)
+    parser.add_argument("--planner-max-tokens", type=int, default=2400)
+    parser.add_argument("--reviewer-max-tokens", type=int, default=2400)
+    parser.add_argument("--answer-max-tokens", type=int, default=3200)
+    return parser
+
+
+def _config(args: argparse.Namespace) -> dict:
+    return {
+        "base_url": args.base_url, "model": args.model,
+        "response_format": not args.without_response_format,
+        "disable_thinking": args.disable_thinking, "timeout": args.timeout,
+        "principals": sorted(set(args.principal)),
+        "accepted_quality_statuses": sorted(set(args.accept_quality or ["pass"])),
+        "planner_max_tokens": args.planner_max_tokens,
+        "reviewer_max_tokens": args.reviewer_max_tokens,
+        "answer_max_tokens": args.answer_max_tokens,
+        "guardrails": {
+            "max_groups": args.max_groups, "max_top_k": args.max_top_k,
+            "max_candidate_k": args.max_candidate_k,
+            "max_context_budget_chars": args.max_context_budget_chars,
+            "max_refill_rounds": args.max_refill_rounds,
+        },
+        "chat": {
+            "max_replan_rounds": args.max_replan_rounds,
+            "max_search_calls": args.max_search_calls,
+            "max_model_calls": args.max_model_calls,
+            "max_model_tokens": args.max_model_tokens,
+            "evidence_view_chars": args.evidence_view_chars,
+        },
+    }
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if not args.base_url:
+        parser.error("--base_url_or_XIAORAG_LLM_BASE_URL_required")
+    if not args.model:
+        parser.error("--model_or_XIAORAG_LLM_MODEL_required")
+    try:
+        tasks = validate_eval_tasks(read_jsonl(args.tasks))
+        task_manifest = read_json(args.task_manifest)
+        client = OpenAICompatibleChatClient(
+            base_url=args.base_url, model=args.model, api_key_env=args.api_key_env,
+            timeout=args.timeout, require_api_key=not args.allow_no_api_key,
+            disable_thinking=args.disable_thinking,
+        )
+        result = run_xiaorag_evaluation(
+            tasks, task_manifest, index_dir=args.index, output_dir=args.output_dir,
+            client=client, config=_config(args), resume=args.resume,
+        )
+        print(json.dumps({
+            "status": result["status"], "task_count": result["task_count"],
+            "completed_tasks": result["completed_tasks"], "error_count": result["error_count"],
+            "retrieval_backend": result["frozen"]["retrieval_backend"],
+            "runs": str(args.output_dir / "runs.jsonl"),
+        }, ensure_ascii=False))
+        return 0
+    except (ValueError, RuntimeError, OSError, KeyError, json.JSONDecodeError) as exc:
+        parser.error(str(exc))
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
