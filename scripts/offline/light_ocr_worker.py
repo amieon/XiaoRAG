@@ -82,6 +82,12 @@ def build_model(project: Path):
         "use_textline_orientation": False,
         "text_recognition_batch_size": int(os.environ.get("PADDLEOCR_REC_BATCH", "6")),
     }
+    # Paddle 3.3.x 的 CPU oneDNN/PIR 转换存在兼容性问题；默认使用普通 CPU kernel。
+    # 未来验证新版本后可通过环境变量显式重新启用，不影响 GPU 路径。
+    if str(kwargs["device"]).casefold().startswith("cpu"):
+        kwargs["enable_mkldnn"] = os.environ.get(
+            "PADDLEOCR_ENABLE_MKLDNN", "0",
+        ).casefold() in {"1", "true", "yes"}
     # 目录存在时使用本地权重；否则交给 PaddleOCR 的公开模型解析逻辑。
     det_dir = Path(os.environ.get("PADDLEOCR_TEXT_DET_MODEL_DIR", Path("models") / det_name))
     rec_dir = Path(os.environ.get("PADDLEOCR_TEXT_REC_MODEL_DIR", Path("models") / rec_name))

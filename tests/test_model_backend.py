@@ -260,6 +260,30 @@ class PageRuntimeCleanupTests(unittest.TestCase):
         cleanup.assert_called_once_with()
 
 
+class LightOCRDeviceConfigTests(unittest.TestCase):
+    def test_cpu_disables_mkldnn_by_default_and_gpu_leaves_it_unchanged(self):
+        for device, cpu_expected in (("cpu", False), ("gpu:0", None)):
+            with self.subTest(device=device):
+                calls = []
+
+                class FakePaddleOCR:
+                    def __init__(self, **kwargs):
+                        calls.append(kwargs)
+
+                with patch.dict(sys.modules, {
+                    "torch": SimpleNamespace(),
+                    "paddleocr": SimpleNamespace(PaddleOCR=FakePaddleOCR),
+                }), patch.dict("os.environ", {
+                    "PADDLEOCR_DEVICE": device,
+                    "PADDLEOCR_ENABLE_MKLDNN": "0",
+                }):
+                    light_ocr_worker.build_model(ROOT)
+                if cpu_expected is None:
+                    self.assertNotIn("enable_mkldnn", calls[0])
+                else:
+                    self.assertIs(calls[0]["enable_mkldnn"], cpu_expected)
+
+
 class LightOCRWorkerCleanupTests(unittest.TestCase):
     def test_worker_cleanup_switch_is_applied_once_per_request(self):
         class FakeModel:
