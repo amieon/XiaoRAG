@@ -150,7 +150,11 @@ scripts/
     annotate_disagreements.py      # 人工复核分歧块，append-only 落盘并记录正文指纹
     heading_source_stats.py        # 统计章节树里各标题来源的块数与空 section 分布
     block_coverage_check.py        # 核对标题预测对解析块的覆盖率与缺失块
-  eval/                          # 评测脚本（当前为空，只有 .gitkeep）
+  eval/                          # 统一评测任务、外部数据适配与离线评分
+    import_mmlongbench_doc.py     # MMLongBench-Doc → eval-task.v1，固定文档／任务哈希
+    validate_tasks.py             # 严格校验任务、PDF 内容哈希与来源路径身份
+    score_run.py                  # 离线答案／Page Recall 评分，输出逐题与分桶汇总
+    # 协议、指标口径、运行记录示例与当前边界见 docs/评测-统一任务与页级证据.md
 config/
   parser.json             # 路由、识别和并行参数
   knowledge_extraction.json # 通用提取器选择、按需上下文与 queue 预算，默认规则模式
