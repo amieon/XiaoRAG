@@ -49,6 +49,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--planner-max-tokens", type=int, default=2400)
     parser.add_argument("--reviewer-max-tokens", type=int, default=2400)
     parser.add_argument("--answer-max-tokens", type=int, default=3200)
+    parser.add_argument(
+        "--concise-answers", action="store_true",
+        help="按 answer_spec.type 要求简洁答案；不向模型提供金标准内容",
+    )
     return parser
 
 
@@ -62,6 +66,7 @@ def _config(args: argparse.Namespace) -> dict:
         "planner_max_tokens": args.planner_max_tokens,
         "reviewer_max_tokens": args.reviewer_max_tokens,
         "answer_max_tokens": args.answer_max_tokens,
+        "concise_answers": args.concise_answers,
         "guardrails": {
             "max_groups": args.max_groups, "max_top_k": args.max_top_k,
             "max_candidate_k": args.max_candidate_k,

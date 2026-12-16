@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from evaluation.io import jsonl_bytes, read_json, read_jsonl
 from evaluation.runner import (
     LocalBm25TaskSession,
+    _answer_output_instruction,
     _preflight_eligible_candidate,
     prediction_without_citations,
     run_from_chat_result,
@@ -68,6 +69,13 @@ def test_insufficient_is_refusal_but_runtime_failure_is_error():
     }, [])
     assert no_candidates["status"] == "error"
     assert "no_permission_and_quality_eligible_candidates" in no_candidates["error"]
+    answerer_failed = run_from_chat_result(task(), {
+        "status": "partial", "stop_reason": "ready",
+        "error": "chat_answer_body_and_evidence_id_list_must_match",
+        "answer": "已获取部分相关证据，但回答生成失败。", "task_contexts": [],
+    }, [])
+    assert answerer_failed["status"] == "error"
+    assert answerer_failed["error"] == "chat_answer_body_and_evidence_id_list_must_match"
 
 
 def test_local_bm25_session_records_actual_returned_page_ranks():
@@ -84,6 +92,13 @@ def test_local_bm25_session_records_actual_returned_page_ranks():
     assert result == hits
     assert search.call_args.kwargs["top_k"] == 20
     assert [(row["page_number"], row["rank"]) for row in session.observations] == [(3, 1), (5, 1)]
+
+
+def test_concise_answer_instruction_uses_type_but_not_gold_value():
+    instruction = _answer_output_instruction(task())
+    assert "最短充分" in instruction
+    assert "HTML" not in instruction
+    assert "HyperText" not in instruction
 
 
 def test_preflight_rejects_zero_eligible_candidates_before_model_call():

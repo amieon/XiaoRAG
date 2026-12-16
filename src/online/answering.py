@@ -70,11 +70,14 @@ def validate_chat_answer(value: Any, *, allowed_evidence_ids: set[str]) -> dict[
 class EvidenceAnswerer:
     def __init__(
         self, client: OpenAICompatibleChatClient, *, max_tokens: int = 3200,
-        response_format: bool = True,
+        response_format: bool = True, output_instruction: str = "",
     ) -> None:
         self.client = client
         self.max_tokens = max_tokens
         self.response_format = response_format
+        if not isinstance(output_instruction, str):
+            raise ValueError("answer_output_instruction_requires_string")
+        self.output_instruction = output_instruction.strip()
 
     def answer(
         self, question: str, evidence_view: Mapping[str, Any], *,
@@ -87,7 +90,10 @@ class EvidenceAnswerer:
             raise ValueError("answerer_requires_retained_evidence")
         allowed_ids = {row["evidence_id"] for row in evidence}
         return complete_json(
-            self.client, system_prompt=ANSWER_SYSTEM_PROMPT,
+            self.client, system_prompt=(
+                ANSWER_SYSTEM_PROMPT
+                + ("\n" + self.output_instruction if self.output_instruction else "")
+            ),
             payload={
                 "question": question, "answer_mode": answer_mode,
                 "evidence": evidence_view, "gaps": list(gaps),

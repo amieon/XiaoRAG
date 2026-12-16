@@ -492,6 +492,24 @@ def test_answerer_correction_and_runtime_answer_mode_gate():
     assert result["evidence_ids"] == []
 
 
+def test_answerer_optional_output_instruction_is_scoped_to_prompt():
+    response = model_response({
+        "schema_version": "chat-answer.v1", "status": "answered",
+        "answer": "短答案 [ev_a]", "evidence_ids": ["ev_a"],
+    })
+    transport = QueueTransport(response)
+    answerer = EvidenceAnswerer(
+        fake_client(transport), output_instruction="只输出最短充分答案。",
+    )
+    result = answerer.answer(
+        "问题", {"evidence": [{"evidence_id": "ev_a", "text": "正文"}]},
+        answer_mode="answered", gaps=[], budget=ModelCallBudget(),
+    )
+    assert result["answer"] == "短答案 [ev_a]"
+    system_prompt = transport.payloads[0]["messages"][0]["content"]
+    assert "只输出最短充分答案" in system_prompt
+
+
 def test_planner_and_reviewer_model_errors_become_controlled_turn_results():
     planned = make_engine(
         FakeSession([text_unit("u1", "正文")]), StubPlanner(ValueError("bad plan")),

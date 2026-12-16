@@ -135,7 +135,11 @@ def run_from_chat_result(
     stop_reason = result.get("stop_reason")
     error = None
     if status in {"answered", "partial"}:
-        mapped = "impossible" if stop_reason == "reviewer_impossible" else "answered"
+        if result.get("error"):
+            mapped = "error"
+            error = str(result["error"])
+        else:
+            mapped = "impossible" if stop_reason == "reviewer_impossible" else "answered"
     elif status == "insufficient":
         zero_eligible = _zero_eligible_reason(result)
         mapped = "error" if zero_eligible else "impossible"
@@ -156,6 +160,22 @@ def run_from_chat_result(
         "error": error,
     }
     return validate_eval_run(run, task)
+
+
+def _answer_output_instruction(task: Mapping[str, Any]) -> str:
+    kind = task["answer_spec"]["type"]
+    specific = {
+        "text": "答案主体使用最短充分的答案短语，不写背景、推理或替代解释。",
+        "integer": "答案主体只写一个整数；除题目必需单位外不写其他文字。",
+        "number": "答案主体只写数值及题目必需单位，不写计算过程。",
+        "list": "答案主体使用 JSON 数组列出全部答案项，不写解释。",
+        "claims": "逐项写简短结论，不增加无证据背景。",
+        "unanswerable": "证据不足时明确说明无法回答，不猜测答案。",
+    }[kind]
+    return (
+        "本次是结构化答案评测。在 answer_mode=answered 时，" + specific
+        + "仍须在末尾追加真实 [evidence_id] 引用；answer_mode=partial 时保持简短并说明必要缺口。"
+    )
 
 
 def _engine_for_task(
@@ -182,6 +202,9 @@ def _engine_for_task(
         ),
         answerer=EvidenceAnswerer(
             client, max_tokens=config["answer_max_tokens"], response_format=response_format,
+            output_instruction=(
+                _answer_output_instruction(task) if config.get("concise_answers") else ""
+            ),
         ),
         guardrails=guardrails, max_replan_rounds=chat["max_replan_rounds"],
         max_search_calls=chat["max_search_calls"],
