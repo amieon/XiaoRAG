@@ -54,6 +54,8 @@ class ParserConfig:
     native_min_coverage: float = 0.9
     native_bbox_tolerance: float = 4.0
     max_new_tokens: int = 4096
+    # 仅对明确 GPU OOM 的 VLM 组减半 max_pixels 后重试；0 表示禁用。
+    vlm_oom_retries: int = 2
     save_region_images: bool = True
     drop_layout_labels: tuple[str, ...] = ("reference",)
     figure_labels: tuple[str, ...] = (
@@ -96,6 +98,12 @@ class ParserConfig:
             raise ValueError("native_bbox_tolerance must be a non-negative finite number")
         if self.max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
+        if (
+            not isinstance(self.vlm_oom_retries, int)
+            or isinstance(self.vlm_oom_retries, bool)
+            or self.vlm_oom_retries < 0
+        ):
+            raise ValueError("vlm_oom_retries must be a non-negative integer")
         for name in ("cpu_workers", "gpu_workers"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
@@ -140,7 +148,8 @@ class ParserConfig:
 
     @classmethod
     def from_json(cls, path: str | Path) -> "ParserConfig":
-        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+        # Windows PowerShell 5.1 的 Set-Content -Encoding UTF8 会写 BOM。
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8-sig")))
 
 
 @dataclass

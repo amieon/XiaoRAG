@@ -1,4 +1,4 @@
-﻿{
+{
     "gate":  {
                  "risk_threshold":  0.45,
                  "max_feature_side":  384,

@@ -229,7 +229,9 @@ Office 转 PDF 后，PDFium 负责页图，MuPDF 只负责文字框；后者在�
 .venv-ocr\Scripts\python.exe scripts\offline\run_parser.py --input "待处理目录" --output "var\parsed" --config config\parser.json
 ```
 
-布局模型与 VLM 默认使用 `paddle_dynamic`，轻量 OCR 使用 `paddle_static`。Torch 仅供图像预处理，不要为了 Transformers 推理改装 CUDA 版 Torch；混合加载 Paddle 与 CUDA Torch 曾在 Windows 上引发 cuDNN DLL 冲突。原生 Paddle/SentencePiece 加载器对中文绝对路径存在兼容性问题，默认模型路径使用项目根目录下的 ASCII 相对路径，因此完整识别命令应从项目根目录执行。**项目根目录本身也应只含 ASCII 字符**：即使配置写 `models\\...`，底层仍可能通过中文当前目录生成绝对路径。项目已在中文目录时，可用 `mklink /J C:\\doc-platform "原项目路径"` 建立目录联接，再从 `C:\\doc-platform` 启动，无需复制模型或修改原文件。
+布局模型与 VLM 默认使用 `paddle_dynamic`，轻量 OCR 使用 `paddle_static`。Torch 仅供图像预处理，不要为了 Transformers 推理改装 CUDA 版 Torch；混合加载 Paddle 与 CUDA Torch 曾在 Windows 上引发 cuDNN DLL 冲突。Windows 下同进程固定先导入 CPU Torch，再导入 PaddleX／Paddle，OCR 子进程也在 PaddleOCR 前初始化 CPU Torch，避免 ModelScope 等依赖迟加载 Torch 时触发 `shm.dll`／cuDNN 冲突。原生 Paddle/SentencePiece 加载器对中文绝对路径存在兼容性问题，默认模型路径使用项目根目录下的 ASCII 相对路径，因此完整识别命令应从项目根目录执行。**项目根目录本身也应只含 ASCII 字符**：即使配置写 `models\\...`，底层仍可能通过中文当前目录生成绝对路径。项目已在中文目录时，可用 `mklink /J C:\\doc-platform "原项目路径"` 建立目录联接，再从 `C:\\doc-platform` 启动，无需复制模型或修改原文件。
+
+VLM 默认只对明确 GPU OOM 的当前识别组执行最多两次像素上限减半重试（`vlm_oom_retries=2`），正常组始终使用原配置；`routes.jsonl` 的 `vlm_execution` 记录请求值、实际值和逐次尝试，重试耗尽仍失败关闭。详见 `docs/并行与实验说明.md`。
 
 轻量 OCR 启动会依次打印 `[light-ocr] initializing`、`model initialized ...; sending READY` 和父进程收到的 `[OCR worker] READY`。`Creating model` 后的 `paddle.to_tensor` 是警告而非异常；首次静态图初始化可能需要等待。超过 `PADDLEOCR_WORKER_READY_TIMEOUT`（默认 600 秒）时，worker 会转储 Python 栈并退出，便于区分慢初始化和真实死锁。
 

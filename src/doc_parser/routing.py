@@ -114,7 +114,7 @@ def _result_text(output):
 def _route_record(block_id, query, image, output, decision, metadata, pixel_key,
                   decision_seconds, branch_seconds, engine):
     metadata = dict(metadata) if isinstance(metadata, dict) else None
-    return {
+    record = {
         "page_id": block_id[0] if isinstance(block_id, (list, tuple)) and block_id else None,
         "block_id": list(block_id) if isinstance(block_id, (list, tuple)) else block_id,
         "bbox": metadata.get("box") if metadata else None,
@@ -132,6 +132,9 @@ def _route_record(block_id, query, image, output, decision, metadata, pixel_key,
         "elapsed_seconds": decision_seconds + branch_seconds,
         "layout": metadata,
     }
+    if isinstance(output, dict) and "vlm_execution" in output:
+        record["vlm_execution"] = output["vlm_execution"]
+    return record
 
 
 def route_visual_groups(

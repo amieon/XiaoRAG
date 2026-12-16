@@ -43,6 +43,29 @@ def _cleanup_gpu_cache() -> None:
     paddle.device.cuda.empty_cache()
 
 
+def _is_vlm_oom(exc: BaseException) -> bool:
+    if not isinstance(exc, (MemoryError, RuntimeError)):
+        return False
+    message = str(exc).casefold()
+    return any(marker in message for marker in (
+        "resourceexhausted", "not enough available gpu memory",
+        "out of memory", "cuda error: out of memory",
+    ))
+
+
+def _vlm_pixel_ladder(min_pixels: int, max_pixels: int, retries: int) -> list[tuple[int, int]]:
+    """正常配置优先；只对 OOM 尝试显式减半，不在达到下限后空转。"""
+    attempts = [(min_pixels, max_pixels)]
+    for _ in range(retries):
+        previous_min, previous_max = attempts[-1]
+        next_max = max(previous_min, previous_max // 2)
+        candidate = (min(previous_min, next_max), next_max)
+        if candidate == attempts[-1]:
+            break
+        attempts.append(candidate)
+    return attempts
+
+
 def _read_response(stream: Any, timeout: float) -> dict:
     responses: queue.Queue = queue.Queue(maxsize=1)
 
@@ -104,7 +127,11 @@ class PaddleModelBackend:
         self.layout_model = None
         self.vlm_model = None
         try:
+            # Windows 下同进程的原生库加载顺序必须固定：CPU Torch 最先，
+            # 再由 PaddleX／Paddle 加载 CUDA/cuDNN。OCR 环境不得使用 CUDA Torch。
+            import torch  # noqa: F401
             import paddlex
+            import paddle  # noqa: F401
 
             layout_dir = Path(layout_model_dir) if layout_model_dir else self.root / "models" / "PP-DocLayoutV3_safetensors"
             vlm_dir = Path(vlm_model_dir) if vlm_model_dir else Path("models") / "PaddleOCR-VL-1.6"
@@ -176,17 +203,69 @@ class PaddleModelBackend:
                 for image, query in zip(group["images"], group["queries"])
             ]
             has_spotting = any(query == "Spotting:" for query in group["queries"])
-            results = list(self.vlm_model.predict(
-                items,
-                use_cache=True,
-                min_pixels=min_pixels,
-                max_pixels=max_pixels,
-                max_new_tokens=self.config.max_new_tokens,
-                skip_special_tokens=not has_spotting,
-            ))
-            if len(results) != len(items):
-                raise RuntimeError("Public VLM result count mismatch")
-            group["vlm_results"] = [public_result_dict(result) for result in results]
+            ladder = _vlm_pixel_ladder(min_pixels, max_pixels, self.config.vlm_oom_retries)
+            attempts = []
+            for attempt_index, (actual_min, actual_max) in enumerate(ladder):
+                try:
+                    results = list(self.vlm_model.predict(
+                        items,
+                        use_cache=True,
+                        min_pixels=actual_min,
+                        max_pixels=actual_max,
+                        max_new_tokens=self.config.max_new_tokens,
+                        skip_special_tokens=not has_spotting,
+                    ))
+                except (MemoryError, RuntimeError) as exc:
+                    if not _is_vlm_oom(exc):
+                        raise
+                    attempts.append({
+                        "attempt": attempt_index + 1,
+                        "min_pixels": actual_min, "max_pixels": actual_max,
+                        "status": "oom", "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    })
+                    if attempt_index + 1 == len(ladder):
+                        exc.add_note(
+                            "VLM GPU OOM exhausted the explicit pixel retry ladder: "
+                            + " -> ".join(str(list(item)) for item in ladder)
+                        )
+                        raise
+                    next_limits = ladder[attempt_index + 1]
+                    print(
+                        f"[VLM OOM] retry {attempt_index + 2}/{len(ladder)}: "
+                        f"max_pixels {actual_max} -> {next_limits[1]}",
+                        file=sys.stderr, flush=True,
+                    )
+                else:
+                    attempts.append({
+                        "attempt": attempt_index + 1,
+                        "min_pixels": actual_min, "max_pixels": actual_max,
+                        "status": "success", "error_type": None, "error": None,
+                    })
+                    if len(results) != len(items):
+                        raise RuntimeError("Public VLM result count mismatch")
+                    execution = {
+                        "requested_pixel_limits": [min_pixels, max_pixels],
+                        "actual_pixel_limits": [actual_min, actual_max],
+                        "oom_fallback": attempt_index > 0,
+                        "attempt_count": len(attempts),
+                        "attempts": attempts,
+                    }
+                    group["vlm_results"] = []
+                    for result in results:
+                        public = public_result_dict(result)
+                        public["vlm_execution"] = execution
+                        group["vlm_results"].append(public)
+                    break
+                # 必须在 except 块外清理，避免异常 traceback 持有活跃 GPU 张量。
+                try:
+                    self.cleanup_gpu_cache()
+                except BaseException as cleanup_error:
+                    print(
+                        f"[VLM OOM] cache cleanup failed before retry: "
+                        f"{type(cleanup_error).__name__}: {cleanup_error}",
+                        file=sys.stderr, flush=True,
+                    )
 
     def recognize_text(self, images: list[Any]) -> list[dict[str, Any]]:
         import numpy as np

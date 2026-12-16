@@ -76,7 +76,11 @@ class ModelBackendEncodingTests(unittest.TestCase):
                 worker = FakeWorker(b'{"event":"READY"}\n')
                 fake_paddlex = SimpleNamespace(create_model=lambda **kwargs: object())
                 with tempfile.TemporaryDirectory() as temp, \
-                        patch.dict(sys.modules, {"paddlex": fake_paddlex}), \
+                        patch.dict(sys.modules, {
+                            "torch": SimpleNamespace(),
+                            "paddlex": fake_paddlex,
+                            "paddle": SimpleNamespace(),
+                        }), \
                         patch("doc_parser.model_backend.subprocess.Popen", return_value=worker) as popen:
                     backend = PaddleModelBackend(temp, ParserConfig(
                         gpu_cache_cleanup=enabled, gpu_cache_cleanup_scope=scope,
@@ -118,6 +122,89 @@ class ModelBackendEncodingTests(unittest.TestCase):
         self.assertEqual(result[0]["result"], "中文识别结果")
         request = json.loads(worker.stdin.getvalue().decode("utf-8"))
         self.assertEqual(len(request["images"]), 1)
+
+
+class VlmOomRetryTests(unittest.TestCase):
+    @staticmethod
+    def backend(predict, *, retries=2):
+        backend = PaddleModelBackend.__new__(PaddleModelBackend)
+        backend.config = ParserConfig(vlm_oom_retries=retries)
+        backend.vlm_model = SimpleNamespace(predict=predict)
+        backend.cleanup_gpu_cache = Mock()
+        return backend
+
+    @staticmethod
+    def groups():
+        return {(1000, 2000): {
+            "images": [np.zeros((4, 6, 3), dtype=np.uint8)],
+            "queries": ["OCR:"],
+        }}
+
+    def test_successful_first_attempt_preserves_original_limits(self):
+        calls = []
+
+        def predict(items, **kwargs):
+            calls.append(kwargs)
+            return iter([{"res": {"result": "正常识别"}}])
+
+        backend = self.backend(predict)
+        groups = self.groups()
+        backend.recognize_vlm(groups)
+        self.assertEqual([call["max_pixels"] for call in calls], [2000])
+        backend.cleanup_gpu_cache.assert_not_called()
+        execution = groups[(1000, 2000)]["vlm_results"][0]["vlm_execution"]
+        self.assertFalse(execution["oom_fallback"])
+        self.assertEqual(execution["actual_pixel_limits"], [1000, 2000])
+        self.assertEqual(execution["attempt_count"], 1)
+
+    def test_oom_retries_half_and_quarter_with_auditable_execution(self):
+        calls = []
+
+        def predict(items, **kwargs):
+            calls.append(kwargs)
+            if len(calls) < 3:
+                raise MemoryError("ResourceExhausted: Not enough available GPU memory")
+            return iter([{"res": {"result": "降级后成功"}}])
+
+        backend = self.backend(predict)
+        groups = {(500, 2000): {
+            "images": [np.zeros((4, 6, 3), dtype=np.uint8)],
+            "queries": ["OCR:"],
+        }}
+        with redirect_stderr(io.StringIO()) as errors:
+            backend.recognize_vlm(groups)
+        self.assertEqual([call["max_pixels"] for call in calls], [2000, 1000, 500])
+        self.assertEqual(backend.cleanup_gpu_cache.call_count, 2)
+        execution = groups[(500, 2000)]["vlm_results"][0]["vlm_execution"]
+        self.assertTrue(execution["oom_fallback"])
+        self.assertEqual(execution["requested_pixel_limits"], [500, 2000])
+        self.assertEqual(execution["actual_pixel_limits"], [500, 500])
+        self.assertEqual(
+            [attempt["status"] for attempt in execution["attempts"]],
+            ["oom", "oom", "success"],
+        )
+        self.assertIn("max_pixels 2000 -> 1000", errors.getvalue())
+
+    def test_exhausted_oom_ladder_fails_closed(self):
+        calls = []
+
+        def predict(items, **kwargs):
+            calls.append(kwargs)
+            raise MemoryError("ResourceExhausted: Not enough available GPU memory")
+
+        backend = self.backend(predict, retries=1)
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(MemoryError, "ResourceExhausted"):
+            backend.recognize_vlm(self.groups())
+        self.assertEqual([call["max_pixels"] for call in calls], [2000, 1000])
+        backend.cleanup_gpu_cache.assert_called_once_with()
+
+    def test_non_oom_error_is_not_retried(self):
+        predict = Mock(side_effect=RuntimeError("unexpected model failure"))
+        backend = self.backend(predict)
+        with self.assertRaisesRegex(RuntimeError, "unexpected model failure"):
+            backend.recognize_vlm(self.groups())
+        self.assertEqual(predict.call_count, 1)
+        backend.cleanup_gpu_cache.assert_not_called()
 
 
 class PageRuntimeCleanupTests(unittest.TestCase):

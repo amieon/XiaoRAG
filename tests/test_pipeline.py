@@ -17,7 +17,7 @@ from doc_parser.pipeline import (
     build_regions,
     public_result_dict,
 )
-from doc_parser.routing import GateConfig, Region, VisualGate
+from doc_parser.routing import GateConfig, Region, VisualGate, route_visual_groups
 from doc_parser.model_backend import PaddleModelBackend
 
 
@@ -228,6 +228,32 @@ class PipelineTests(unittest.TestCase):
             [record["context"] for record in result.records], contexts,
         )
 
+    def test_vlm_oom_execution_is_preserved_in_route_record(self):
+        execution = {
+            "requested_pixel_limits": [1000, 2000],
+            "actual_pixel_limits": [1000, 1000],
+            "oom_fallback": True,
+            "attempt_count": 2,
+            "attempts": [],
+        }
+        image = np.zeros((4, 6, 3), dtype=np.uint8)
+        groups = {(1000, 2000): {
+            "images": [image], "queries": ["Formula Recognition:"],
+            "vlm_block_ids": [(0, 0)],
+            "region_metadata": [{"box": [0, 0, 6, 4]}],
+        }}
+
+        def recognize_vlm(vlm_groups):
+            vlm_groups[(1000, 2000)]["vlm_results"] = [{
+                "result": "x", "vlm_execution": execution,
+            }]
+
+        records = route_visual_groups(
+            groups, lambda images: [], recognize_vlm, gate=VisualGate(GateConfig()),
+        )
+        self.assertEqual(records[0]["pixel_limits"], [1000, 2000])
+        self.assertEqual(records[0]["vlm_execution"], execution)
+
     def test_config_round_trip_and_threshold_override(self):
         config = ParserConfig.from_dict({
             "gate": {"formula_overlap_threshold": 0.3},
@@ -242,6 +268,14 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(restored, config)
         with self.assertRaisesRegex(ValueError, "native_bbox_tolerance"):
             ParserConfig(native_bbox_tolerance=-1)
+        with self.assertRaisesRegex(ValueError, "vlm_oom_retries"):
+            ParserConfig(vlm_oom_retries=-1)
+
+    def test_parser_config_accepts_windows_utf8_bom(self):
+        path = self.root / "parser-bom.json"
+        path.write_bytes(b'\xef\xbb\xbf{"vlm_oom_retries": 2}')
+        config = ParserConfig.from_json(path)
+        self.assertEqual(config.vlm_oom_retries, 2)
 
 
 if __name__ == "__main__":

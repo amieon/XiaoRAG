@@ -65,6 +65,8 @@ def _cleanup_gpu_cache():
 
 
 def build_model(project: Path):
+    # 与父进程一致：CPU Torch 必须先于 PaddleOCR／PaddleX／Paddle 完成原生库初始化。
+    import torch  # noqa: F401
     from paddleocr import PaddleOCR
 
     det_name = os.environ.get("PADDLEOCR_TEXT_DET_MODEL_NAME", "PP-OCRv6_small_det")
