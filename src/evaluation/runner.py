@@ -96,6 +96,38 @@ def _context_observations(result: Mapping[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
+def _zero_eligible_reason(result: Mapping[str, Any]) -> str | None:
+    reasons = sorted({
+        gap.get("reason")
+        for context in result.get("task_contexts") or []
+        for gap in context.get("gaps") or []
+        if isinstance(gap, Mapping) and isinstance(gap.get("reason"), str)
+    })
+    if "no_permission_and_quality_eligible_candidates" in reasons:
+        return "no_permission_and_quality_eligible_candidates"
+    return None
+
+
+def _preflight_eligible_candidate(
+    session: LocalBm25TaskSession, task: Mapping[str, Any], config: Mapping[str, Any],
+) -> None:
+    documents = {row["document_id"] for row in task["documents"]}
+    qualities = set(config["accepted_quality_statuses"])
+    principals = set(config["principals"])
+    for unit in session.units_by_id.values():
+        if unit.get("document_id") not in documents:
+            continue
+        if unit.get("quality_status", "unknown") not in qualities:
+            continue
+        security = unit.get("security")
+        if not isinstance(security, Mapping):
+            continue
+        allowed = security.get("allowed_principals")
+        if isinstance(allowed, list) and principals.intersection(allowed):
+            return
+    raise ValueError(f"eval_no_permission_or_quality_eligible_candidates:{task['task_id']}")
+
+
 def run_from_chat_result(
     task: Mapping[str, Any], result: Mapping[str, Any], retrieved: list[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -105,7 +137,10 @@ def run_from_chat_result(
     if status in {"answered", "partial"}:
         mapped = "impossible" if stop_reason == "reviewer_impossible" else "answered"
     elif status == "insufficient":
-        mapped = "impossible"
+        zero_eligible = _zero_eligible_reason(result)
+        mapped = "error" if zero_eligible else "impossible"
+        if zero_eligible:
+            error = f"eval_configuration_{zero_eligible}"
     elif status == "clarify":
         mapped = "clarify"
     else:
@@ -218,6 +253,7 @@ def run_xiaorag_evaluation(
         session.reset_observations()
         turn_path = output / "turns" / f"{index:06d}-{hashlib.sha256(task['task_id'].encode()).hexdigest()[:12]}.json"
         try:
+            _preflight_eligible_candidate(session, task, frozen)
             engine = engine_factory(service=service, client=client, task=task, config=frozen)
             result = engine.run_turn(task["question"], empty_history())
             run = run_from_chat_result(task, result, session.observations)

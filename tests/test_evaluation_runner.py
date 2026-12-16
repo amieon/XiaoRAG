@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from evaluation.io import jsonl_bytes, read_json, read_jsonl
 from evaluation.runner import (
     LocalBm25TaskSession,
+    _preflight_eligible_candidate,
     prediction_without_citations,
     run_from_chat_result,
     run_xiaorag_evaluation,
@@ -58,6 +59,15 @@ def test_insufficient_is_refusal_but_runtime_failure_is_error():
     }, [])
     assert failed["status"] == "error"
     assert failed["error"] == "bad model"
+    no_candidates = run_from_chat_result(task(), {
+        "status": "insufficient", "stop_reason": "no_new_evidence_progress",
+        "answer": "当前文档证据不足。",
+        "task_contexts": [{"gaps": [{
+            "group_id": "g1", "reason": "no_permission_and_quality_eligible_candidates",
+        }]}],
+    }, [])
+    assert no_candidates["status"] == "error"
+    assert "no_permission_and_quality_eligible_candidates" in no_candidates["error"]
 
 
 def test_local_bm25_session_records_actual_returned_page_ranks():
@@ -76,13 +86,31 @@ def test_local_bm25_session_records_actual_returned_page_ranks():
     assert [(row["page_number"], row["rank"]) for row in session.observations] == [(3, 1), (5, 1)]
 
 
+def test_preflight_rejects_zero_eligible_candidates_before_model_call():
+    session = LocalBm25TaskSession.__new__(LocalBm25TaskSession)
+    session.units_by_id = {"u3": {
+        "document_id": "doc_test", "quality_status": "unknown",
+        "security": {"allowed_principals": ["group:test"]},
+    }}
+    with pytest.raises(ValueError, match="no_permission_or_quality"):
+        _preflight_eligible_candidate(session, task(), {
+            "accepted_quality_statuses": ["pass"], "principals": ["group:test"],
+        })
+    _preflight_eligible_candidate(session, task(), {
+        "accepted_quality_statuses": ["unknown"], "principals": ["group:test"],
+    })
+
+
 def test_runner_writes_real_result_shape_and_strictly_guards_resume(tmp_path):
     tasks = validate_eval_tasks([task()])
     task_manifest = {"task_set_sha256": hashlib.sha256(jsonl_bytes(tasks)).hexdigest()}
 
     class FakeSession:
         def __init__(self, index_dir):
-            self.units_by_id = {"u3": {"document_id": "doc_test"}}
+            self.units_by_id = {"u3": {
+                "document_id": "doc_test", "quality_status": "pass",
+                "security": {"allowed_principals": ["group:test"]},
+            }}
             self.observations = []
 
         def reset_observations(self):
