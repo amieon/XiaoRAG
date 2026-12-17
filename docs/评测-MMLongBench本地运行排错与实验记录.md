@@ -304,6 +304,24 @@ human_note
 
 `human_correct` 可填 `true／false／uncertain`；`human_note` 建议记录语义等价、对象抽错、证据缺失、格式差异、过度自信等原因。
 
+### 8.1 自由文本语义裁判（需要模型密钥）
+
+`score_run.py` 的 `answer_score_mean` 对自由文本只做精确匹配，正确复述也会落进 `human_review_required`。需要自动看语义正确率时，在评分之外再跑 `judge_answers.py`：
+
+```powershell
+.venv\Scripts\python.exe scripts\eval\judge_answers.py `
+  --tasks outputs\eval\mmlong-dev-30\tasks.jsonl `
+  --task-manifest outputs\eval\mmlong-dev-30\manifest.json `
+  --runs outputs\eval\mmlong-dev-30-bm25-direct-replan4096-run\runs.jsonl `
+  --output-dir outputs\eval\mmlong-dev-30-bm25-direct-replan4096-judge `
+  --judge-max-tokens 4096
+```
+
+- 与 `run_xiaorag.py` 相同，读取 `XIAORAG_LLM_API_KEY`、`XIAORAG_LLM_BASE_URL`、`XIAORAG_LLM_MODEL`；缺少密钥会在任何模型调用前报错。
+- 只对 `text`／`claims` 中确定性精确匹配未判对的运行调用裁判；`integer`／`number`／`list`／`unanswerable` 继续用确定性规则（行状态 `skipped_non_text`）。`run_error` 行不调用裁判。
+- 输出 `judge.jsonl`、`judge.csv`、`summary.json`：`semantic_accuracy_on_decided` 以“确定性精确正确 + 裁判正确 + 裁判错误”为分母，`uncertain` 与 `judge_errors` 单列；`semantic_accuracy_on_text_tasks` 把 uncertain/error 按未正确计入，保守展示。
+- 裁判按 `task_id + question + answer_spec + prediction + 模型 + 提示词版本` 缓存；中断后加 `--resume` 只重试未完成/上次出错的行。若报 `chat_model_response_content_empty:finish_reason='length'`，把 `--judge-max-tokens` 提到 `8192` 并换新目录或配合 `--resume`（缓存键含 max_tokens，会自动重判）。
+
 ## 9. 已发生的错误与修复清单
 
 | 错误／现象 | 实际原因 | 当前处理 |
