@@ -219,6 +219,11 @@ def _result(
 
 
 def score_answer(spec: Mapping[str, Any], prediction: Any, *, status: str | None = None) -> dict[str, Any]:
+    if status == "error":
+        return _result(
+            0.0, False, "run_error",
+            reason="execution_error_is_not_a_substantive_answer",
+        )
     kind = spec.get("type")
     if kind == "unanswerable":
         normalized = normalize_text(prediction)

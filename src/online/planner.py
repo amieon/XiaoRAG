@@ -168,6 +168,15 @@ class QueryPlanner:
         self.guardrails = guardrails
         self.max_tokens = max_tokens
         self.response_format = response_format
+        self.system_prompt = PLANNER_SYSTEM_PROMPT + (
+            "\n运行时硬上限（输出必须满足，不能指望事后修正）："
+            f"evidence_groups 数量 ≤ {guardrails.max_groups}；"
+            f"limits.top_k ≤ {guardrails.max_top_k}；"
+            f"limits.candidate_k ≤ {guardrails.max_candidate_k}；"
+            f"limits.context_budget_chars ≤ {guardrails.max_context_budget_chars}；"
+            f"limits.max_refill_rounds ≤ {guardrails.max_refill_rounds}。"
+            "比较任务仍必须至少两个 required 对称证据组。"
+        )
 
     def plan(
         self, question: str, history: Mapping[str, Any], *, budget: ModelCallBudget,
@@ -179,7 +188,7 @@ class QueryPlanner:
         except QueryRejectedError as exc:
             raise ValueError(str(exc)) from exc
         return complete_json(
-            self.client, system_prompt=PLANNER_SYSTEM_PROMPT,
+            self.client, system_prompt=self.system_prompt,
             payload={"latest_question": cleaned, "history": deepcopy(history)},
             validator=self.guardrails.constrain, budget=budget,
             max_tokens=self.max_tokens, response_format=self.response_format,

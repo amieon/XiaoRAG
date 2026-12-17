@@ -274,6 +274,13 @@ def test_answer_scoring_marks_non_exact_text_and_claims_for_review():
     assert claims["score"] is None
     assert claims["correct"] is None
     assert claims["needs_human_review"] is True
+    failed = score_answer(
+        answer_spec("unanswerable", None), "无法回答，因为运行失败", status="error",
+    )
+    assert failed["correct"] is False
+    assert failed["score"] == 0.0
+    assert failed["method"] == "run_error"
+    assert failed["needs_human_review"] is False
 
 
 @pytest.mark.parametrize("prediction,status,expected", [

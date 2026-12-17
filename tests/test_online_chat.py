@@ -195,6 +195,8 @@ def test_planner_accepts_generic_and_runtime_document_scope_without_model_privil
     assert '"schema_version": "query-plan.v1"' in system_prompt
     assert '"evidence_groups": [' in system_prompt
     assert '"limits": {' in system_prompt
+    assert "limits.context_budget_chars ≤ 12000" in system_prompt
+    assert "limits.top_k ≤ 20" in system_prompt
 
     inherited = make_plan("继承运行时范围")
     inherited["document_ids"] = []
