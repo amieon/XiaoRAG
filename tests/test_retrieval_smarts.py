@@ -1,0 +1,322 @@
+from __future__ import annotations
+
+from copy import deepcopy
+import hashlib
+from pathlib import Path
+import sys
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from hybrid_retrieval.search_corpus import asset_search_records
+from hybrid_retrieval.table_rows import (
+    TABLE_SEARCH_NORMALIZATION,
+    normalized_table_search_text,
+    table_row_records,
+)
+from hybrid_retrieval.tokenizer import TOKENIZER_VERSION, tokenize
+from online import EvidenceTaskService, build_query_plan
+from online.page_hints import parse_page_hints
+
+
+SECURITY = {"classification": "internal", "allowed_principals": ["group:dev"]}
+MARKUP = (
+    "Index of /paws-public/ <fcel>File Name<fcel>File Size<fcel>Date<nl>"
+    "<fcel>Parent directory/<fcel>-<fcel>-<nl>"
+    "<fcel>UniversalBot.ipynb<fcel>555<fcel>05-Jul-2019 11:09<nl>"
+    "<fcel>VariousTests.ipynb<fcel>8704<fcel>08-Jun-2019 14:33"
+)
+
+
+def test_tokenizer_emits_sub_tokens_for_domains_but_not_numbers():
+    assert TOKENIZER_VERSION == "unicode-cjk-bigram-v2"
+    assert "wiki" in tokenize("https://w.wiki/6gb")
+    assert tokenize("18.29") == ["18.29"]
+    assert tokenize("2012-13") == ["2012-13"]
+
+
+def test_table_markup_is_rewritten_into_header_value_search_text():
+    normalized = normalized_table_search_text(MARKUP)
+    assert normalized is not None
+    assert "表头：File Name | File Size | Date" in normalized
+    assert "File Size：555" in normalized
+    assert "fcel" not in normalized and "ecel" not in normalized
+    assert normalized_table_search_text("plain text") is None
+    assert normalized_table_search_text("<fcel>a<fcel>b") is None
+
+
+def test_page_hints_are_parsed_deterministically():
+    assert parse_page_hints("the orange box in page 47") == [47]
+    assert parse_page_hints("see pages 47-49") == [47, 48, 49]
+    assert parse_page_hints("第 47 页的表格") == [47]
+    assert parse_page_hints("p.98 table") == [98]
+    assert parse_page_hints("no page reference here") is None
+
+
+def _asset(search_text: str | None) -> dict:
+    return {
+        "schema_version": "retrieval-asset.v1",
+        "asset_unit_id": "native_fixed:doc1:c1:assets",
+        "unit_id": "native_fixed:doc1:c1",
+        "document_id": "doc1",
+        "parent_id": "native_fixed:doc1:p1",
+        "source_parent_id": "p1",
+        "title_path": [],
+        "clause_path": [],
+        "kind": "flat",
+        "content_kinds": ["chart"],
+        "asset_refs": [{
+            "block_id": "b1", "path": "assets/a.png",
+            "file": {"schema_version": "asset-file.v1", "path": "assets/aa/a.png",
+                     "sha256": "0" * 64, "size_bytes": 1, "mime_type": "image/png"},
+        }],
+        "quality_status": "pass",
+        "quality": {"status": "pass"},
+        "body_text": "",
+        "context_prefix": "",
+        "text_indexed": False,
+        "search_text": search_text,
+        "search_text_indexed": search_text is not None,
+        "search_text_origin": "explicit_caption" if search_text else None,
+        "search_text_sources": (
+            [{"type": "caption_metadata.caption_of", "caption_block_id": "cap",
+              "target_block_id": "b1", "text": search_text}] if search_text else []
+        ),
+        "search_text_content_hash": None,
+        "source_refs": [{"block_id": "b1", "page_number": 47}],
+        "native_refs": [],
+        "page_numbers": [47],
+        "security": deepcopy(SECURITY),
+        "provenance": {"producer": "native_fixed"},
+        "block_metadata": [{"block_id": "b1", "metadata": {"raw_label": "chart"}}],
+        "page_contexts": [],
+    }
+
+
+def test_asset_inventory_records_are_opt_in():
+    asset = _asset("图1 系统结构")
+    assert [row["search_text_origin"] for row in asset_search_records([asset])] == ["explicit_caption"]
+    records = asset_search_records([asset], include_inventory=True)
+    origins = [row["search_text_origin"] for row in records]
+    assert origins == ["explicit_caption", "asset_inventory"]
+    inventory = records[1]
+    assert inventory["unit_id"].endswith(":inventory")
+    assert inventory["body_text"] == ""
+    assert inventory["derivation"] == "derived_asset_inventory_not_original_body"
+    assert "page 47" in inventory["search_text"]
+    assert "chart" in inventory["search_text"]
+    assert "caption: 图1 系统结构" in inventory["search_text"]
+    # 无题注资产也能进清单，题注显式标记为 none。
+    uncaptioned = asset_search_records([_asset(None)], include_inventory=True)
+    assert len(uncaptioned) == 1
+    assert "caption: none" in uncaptioned[0]["search_text"]
+
+
+def _table_unit(unit_id: str = "native_fixed:doc1:c1", *, pages=(98,)) -> dict:
+    return {
+        "schema_version": "retrieval-unit.v1",
+        "unit_id": unit_id,
+        "source_chunk_id": "c1",
+        "document_id": "doc1",
+        "parent_id": "native_fixed:doc1:p1",
+        "embedding_text": MARKUP,
+        "body_text": MARKUP,
+        "context_prefix": "",
+        "title_path": [],
+        "clause_path": [],
+        "content_kinds": ["table"],
+        "asset_refs": [],
+        "quality_status": "pass",
+        "quality": {"status": "pass"},
+        "source_refs": [{"block_id": "b1", "page_number": pages[0]}],
+        "native_refs": [],
+        "page_numbers": list(pages),
+        "security": deepcopy(SECURITY),
+        "provenance": {"producer": "native_fixed"},
+        "content_hash": hashlib.sha256(MARKUP.encode("utf-8")).hexdigest(),
+        "block_metadata": [{
+            "block_id": "b1", "kind": "table", "quality_status": "pass",
+            "metadata": {"table_structure": {
+                "schema_version": "table-structure.v1",
+                "row_count": 3, "column_count": 3, "header_row_count": 1,
+                "cells": [
+                    {"row_index": 0, "col_index": 0, "row_span": 1, "col_span": 1,
+                     "text": "File Name", "is_header": True},
+                    {"row_index": 0, "col_index": 1, "row_span": 1, "col_span": 1,
+                     "text": "File Size", "is_header": True},
+                    {"row_index": 0, "col_index": 2, "row_span": 1, "col_span": 1,
+                     "text": "Date", "is_header": True},
+                    {"row_index": 1, "col_index": 0, "row_span": 1, "col_span": 1, "text": "UniversalBot.ipynb"},
+                    {"row_index": 1, "col_index": 1, "row_span": 1, "col_span": 1, "text": "555"},
+                    {"row_index": 1, "col_index": 2, "row_span": 1, "col_span": 1, "text": "05-Jul-2019"},
+                    {"row_index": 2, "col_index": 0, "row_span": 1, "col_span": 1, "text": "VariousTests.ipynb"},
+                    {"row_index": 2, "col_index": 1, "row_span": 1, "col_span": 1, "text": "8704"},
+                    {"row_index": 2, "col_index": 2, "row_span": 1, "col_span": 1, "text": "08-Jun-2019"},
+                ],
+            }},
+        }],
+    }
+
+
+def _text_unit(unit_id: str, text: str, *, pages) -> dict:
+    return {
+        "schema_version": "retrieval-unit.v1",
+        "unit_id": unit_id,
+        "document_id": "doc1",
+        "parent_id": "native_fixed:doc1:p1",
+        "embedding_text": text,
+        "body_text": text,
+        "context_prefix": "",
+        "title_path": [],
+        "clause_path": [],
+        "source_refs": [{"block_id": f"block:{unit_id}", "page_number": pages[0]}],
+        "page_numbers": list(pages),
+        "security": deepcopy(SECURITY),
+        "quality_status": "pass",
+        "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "asset_refs": [],
+    }
+
+
+class FakeSession:
+    def __init__(self, units):
+        self.units_by_id = {unit["unit_id"]: unit for unit in units}
+        self.calls = []
+
+    def search(self, query, **options):
+        self.calls.append((query, deepcopy(options)))
+        allowed = sorted(options["allowed_unit_ids"])
+        return [
+            {"unit_id": uid, "mode": "fake", "rank": rank, "score": 1.0 / rank}
+            for rank, uid in enumerate(allowed, 1)
+        ]
+
+
+def test_table_family_expansion_adds_sibling_rows_and_parent_unit():
+    unit = _table_unit()
+    rows = table_row_records([unit])
+    session = FakeSession([unit, *rows])
+    service = EvidenceTaskService(session, index_id="sha256:test")
+    result = service.build_task_context(
+        build_query_plan("最小的两个文件大小之和是多少"), principals=["group:dev"],
+    )
+    unit_ids = {row["unit_id"] for row in result["evidence"]}
+    assert unit["unit_id"] in unit_ids
+    assert {row["unit_id"] for row in rows} <= unit_ids
+
+
+def test_page_hint_filter_restricts_candidates_and_falls_back():
+    page47 = _text_unit("native_fixed:doc1:c47", "orange box url https://w.wiki/6gb", pages=(47,))
+    page80 = _text_unit("native_fixed:doc1:c80", "other page content", pages=(80,))
+    session = FakeSession([page47, page80])
+    service = EvidenceTaskService(session, index_id="sha256:test")
+    result = service.build_task_context(
+        build_query_plan("what is the web address in the orange box in page 47"),
+        principals=["group:dev"],
+    )
+    group = result["evidence_groups"][0]
+    assert group["page_hints"] == [47]
+    assert group["page_filter"]["applied"] is True
+    assert {row["unit_id"] for row in result["evidence"]} == {page47["unit_id"]}
+    # 第一次检索只在页码过滤后的候选里发生。
+    assert session.calls[0][1]["allowed_unit_ids"] == {page47["unit_id"]}
+
+
+def test_page_hint_filter_falls_back_when_no_candidate_matches():
+    page80 = _text_unit("native_fixed:doc1:c80", "only page eighty content", pages=(80,))
+    session = FakeSession([page80])
+    service = EvidenceTaskService(session, index_id="sha256:test")
+    result = service.build_task_context(
+        build_query_plan("what is on page 47"), principals=["group:dev"],
+    )
+    group = result["evidence_groups"][0]
+    assert group["page_filter"]["applied"] is False
+    assert group["page_filter"]["fallback_used"] is False
+    # 过滤后候选为空时退回全量候选，页码写错不至于直接无证据。
+    assert {row["unit_id"] for row in result["evidence"]} == {page80["unit_id"]}
+
+
+def test_asset_inventory_evidence_is_marked_derived():
+    asset = _asset(None)
+    records = asset_search_records([asset], include_inventory=True)
+    session = FakeSession(records)
+    service = EvidenceTaskService(session, index_id="sha256:test")
+    result = service.build_task_context(
+        build_query_plan("how many charts are in this report"), principals=["group:dev"],
+    )
+    evidence = result["evidence"][0]
+    assert evidence["record_type"] == "asset"
+    assert evidence["evidence_origin"] == "derived_asset_inventory_text"
+    assert evidence["derivation"] == "derived_asset_inventory_not_original_body"
+    assert evidence["body_text"] == ""
+    assert "asset inventory" in evidence["search_text"]
+
+
+def test_search_view_normalization_constant_is_stable():
+    assert TABLE_SEARCH_NORMALIZATION == "table_markup_v1"
+
+
+def test_asset_inventory_is_excluded_from_non_counting_queries():
+    from online.service import inventory_query
+
+    assert inventory_query("how many charts are in this report") is True
+    assert inventory_query("list all tables in this document") is True
+    assert inventory_query("这份报告有多少张图") is True
+    assert inventory_query("What year is the report for?") is False
+
+    text_unit = _text_unit("native_fixed:doc1:c5", "Highlights of the year 2015", pages=(3,))
+    inventory = asset_search_records([_asset(None)], include_inventory=True)[0]
+    session = FakeSession([text_unit, inventory])
+    service = EvidenceTaskService(
+        session, index_id="sha256:test",
+        routing={"asset_inventory_scope": "counting_only"},
+    )
+
+    generic = service.build_task_context(
+        build_query_plan("What year is the report for?"), principals=["group:dev"],
+    )
+    assert {row["unit_id"] for row in generic["evidence"]} == {text_unit["unit_id"]}
+    assert session.calls[0][1]["allowed_unit_ids"] == {text_unit["unit_id"]}
+
+    counting = service.build_task_context(
+        build_query_plan("how many charts are in this report"), principals=["group:dev"],
+    )
+    assert inventory["unit_id"] in {row["unit_id"] for row in counting["evidence"]}
+
+
+def test_asset_inventory_scope_can_be_forced_on_or_off():
+    text_unit = _text_unit("native_fixed:doc1:c5", "Highlights of the year 2015", pages=(3,))
+    inventory = asset_search_records([_asset(None)], include_inventory=True)[0]
+    session = FakeSession([text_unit, inventory])
+    # 默认必须保留资产清单：例如 000028 依赖第47页资产题注（Wiki Query Service code）
+    # 才能确定网址属于"橙色框"里的链接，通用查询屏蔽清单会让答案退回"证据不足"。
+    default = EvidenceTaskService(session, index_id="sha256:test")
+    result = default.build_task_context(
+        build_query_plan("What year is the report for?"), principals=["group:dev"],
+    )
+    assert inventory["unit_id"] in {row["unit_id"] for row in result["evidence"]}
+
+    always = EvidenceTaskService(
+        session, index_id="sha256:test", routing={"asset_inventory_scope": "always"},
+    )
+    result = always.build_task_context(
+        build_query_plan("What year is the report for?"), principals=["group:dev"],
+    )
+    assert inventory["unit_id"] in {row["unit_id"] for row in result["evidence"]}
+
+    never_session = FakeSession([text_unit, inventory])
+    never = EvidenceTaskService(
+        never_session, index_id="sha256:test", routing={"asset_inventory_scope": "never"},
+    )
+    result = never.build_task_context(
+        build_query_plan("how many charts are in this report"), principals=["group:dev"],
+    )
+    assert inventory["unit_id"] not in {row["unit_id"] for row in result["evidence"]}
+
+    with pytest.raises(ValueError, match="asset_inventory_scope"):
+        EvidenceTaskService(
+            FakeSession([text_unit]), index_id="sha256:test",
+            routing={"asset_inventory_scope": "sometimes"},
+        )

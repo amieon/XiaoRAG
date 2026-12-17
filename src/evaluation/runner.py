@@ -135,8 +135,14 @@ def run_from_chat_result(
     status = result.get("status")
     stop_reason = result.get("stop_reason")
     error = None
+    prediction = prediction_without_citations(result.get("answer"))
     if status in {"answered", "partial"}:
-        if result.get("error"):
+        # 重规划契约/裁判降级但仍产出答案文本时，按答案评分而不是记运行错误；
+        # 只有完全没有可用答案时才记 error，避免把"证据不足"这类可评答案丢掉。
+        degraded = result.get("degraded_from")
+        if result.get("error") and not (
+            degraded in {"replan_contract_error", "reviewer_error"} and prediction.strip()
+        ):
             mapped = "error"
             error = str(result["error"])
         else:
@@ -154,7 +160,7 @@ def run_from_chat_result(
     run = {
         "schema_version": EVAL_RUN_SCHEMA,
         "task_id": task["task_id"],
-        "prediction": prediction_without_citations(result.get("answer")),
+        "prediction": prediction,
         "status": mapped,
         "retrieved": retrieved,
         "context_evidence": _context_observations(result),

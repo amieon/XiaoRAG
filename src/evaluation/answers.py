@@ -11,7 +11,9 @@ from typing import Any, Mapping
 ANSWER_SCORE_SCHEMA = "eval-answer-score.v1"
 _CITATION_RE = re.compile(r"\[ev_[0-9a-f]{24}\]")
 _PREFIX_RE = re.compile(
-    r"^(?:the\s+answer\s+is|answer\s*[:：]?|答案是|答案为|结果\s*[:：]?)\s*",
+    r"^(?:the\s+answer\s+is|answer\s*[:：]?|答案是|答案为|结果\s*[:：]?|"
+    r"approximately|about|roughly|around|nearly|almost|"
+    r"约|大约|大概|接近)\s*[:：]?\s*",
     re.IGNORECASE,
 )
 _NUMBER_RE = re.compile(
@@ -32,7 +34,12 @@ def _strip_prediction(value: Any) -> str:
     if not isinstance(value, str):
         return ""
     text = _CITATION_RE.sub("", value).strip()
-    text = _PREFIX_RE.sub("", text).strip()
+    # 前缀可能叠加（"答案约为 18.3%"），最多剥两轮。
+    for _ in range(2):
+        stripped = _PREFIX_RE.sub("", text).strip()
+        if stripped == text:
+            break
+        text = stripped
     return text.rstrip("。；; ").strip()
 
 

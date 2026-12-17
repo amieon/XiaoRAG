@@ -24,6 +24,7 @@ from .routing import (
     detector_fields,
     page_contexts,
     route_visual_groups,
+    uncovered_native_blocks,
 )
 
 
@@ -53,6 +54,13 @@ class ParserConfig:
     min_layout_box_side: float = 6.0
     native_min_coverage: float = 0.9
     native_bbox_tolerance: float = 4.0
+    # 版面检测漏框时，为未覆盖的原生文字补兜底块（不裁图、不识别）。
+    native_fallback_blocks: bool = True
+    # 真实 PDF 也抽取原生文字层（MuPDF 子进程）；抽取失败自动降级为无原生块。
+    pdf_native_blocks: bool = True
+    # 图表区域在 VLM 结果之外再跑一次轻量 OCR，补回图例/系列名等纯文本标签。
+    chart_ocr_merge: bool = True
+    chart_ocr_merge_labels: tuple[str, ...] = ("chart",)
     max_new_tokens: int = 4096
     # 仅对明确 GPU OOM 的 VLM 组减半 max_pixels 后重试；0 表示禁用。
     vlm_oom_retries: int = 2
@@ -96,6 +104,16 @@ class ParserConfig:
             or self.native_bbox_tolerance < 0
         ):
             raise ValueError("native_bbox_tolerance must be a non-negative finite number")
+        if not isinstance(self.native_fallback_blocks, bool):
+            raise ValueError("native_fallback_blocks must be a boolean")
+        if not isinstance(self.pdf_native_blocks, bool):
+            raise ValueError("pdf_native_blocks must be a boolean")
+        if not isinstance(self.chart_ocr_merge, bool):
+            raise ValueError("chart_ocr_merge must be a boolean")
+        if not isinstance(self.chart_ocr_merge_labels, tuple) or not all(
+            isinstance(label, str) and label for label in self.chart_ocr_merge_labels
+        ):
+            raise ValueError("chart_ocr_merge_labels must be a tuple of non-empty strings")
         if self.max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
         if (
@@ -253,6 +271,23 @@ def _block_type(label: str) -> str:
     return aliases.get(normalized, normalized or "unknown")
 
 
+def _merge_missing_lines(base: str, extra: str) -> tuple[str, list[str]]:
+    """把 OCR 里未被 VLM 结果覆盖的行补到文本末尾；只做确定性包含判断。"""
+    normalized_base = "".join(base.split()).casefold()
+    added: list[str] = []
+    for line in extra.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if "".join(stripped.split()).casefold() in normalized_base:
+            continue
+        added.append(stripped)
+    if not added:
+        return base, []
+    merged = (base + "\n" + "\n".join(added)).strip() if base.strip() else "\n".join(added)
+    return merged, added
+
+
 def _crop_image(image: Any, bbox: list[float], polygon: Any = None) -> Any:
     """Crop with NumPy/Pillow only; polygon masking does not require OpenCV."""
     import numpy as np
@@ -406,6 +441,75 @@ def _layout_only_record(region: PageRegion, page_index: int) -> dict[str, Any]:
     }
 
 
+def _horizontal_overlap(first: list[float], second: list[float]) -> float:
+    return min(first[2], second[2]) - max(first[0], second[0])
+
+
+def _fallback_insertion_index(bbox: list[float], existing: list[Block]) -> int:
+    """按版面顺序找到兜底块的插入位置，不重排已有区域。
+
+    与兜底块横向重叠的块视为同栏，按纵向中心分上下；右栏顶部兜底块要落在
+    左栏之后，因此上/下都有同栏块且中间夹着其他栏块时取下一个同栏块之前。
+    没有同栏块时退回全局纵坐标顺序。
+    """
+    fallback_center = (bbox[1] + bbox[3]) / 2.0
+    above: list[int] = []
+    below: list[int] = []
+    for index, block in enumerate(existing):
+        other = block.bbox
+        if not isinstance(other, (list, tuple)) or len(other) != 4:
+            continue
+        if _horizontal_overlap(bbox, [float(value) for value in other]) <= 0:
+            continue
+        center = (float(other[1]) + float(other[3])) / 2.0
+        if center <= fallback_center:
+            above.append(index)
+        else:
+            below.append(index)
+    if above and below:
+        after = max(above) + 1
+        before = min(below)
+        return before if after < before else after
+    if above:
+        return max(above) + 1
+    if below:
+        return min(below)
+    for index, block in enumerate(existing):
+        other = block.bbox
+        if not isinstance(other, (list, tuple)) or len(other) != 4:
+            continue
+        center = (float(other[1]) + float(other[3])) / 2.0
+        if center > fallback_center:
+            return index
+    return len(existing)
+
+
+def _merge_fallback_blocks(
+    blocks: list[Block], fallback_blocks: list[Block],
+) -> list[Block]:
+    """把兜底块插回版面顺序并连续重编号 reading_order。"""
+    if not fallback_blocks:
+        return blocks
+    existing = sorted(blocks, key=lambda item: item.reading_order or 0)
+    slots: dict[int, list[Block]] = {}
+    for block in fallback_blocks:
+        position = _fallback_insertion_index(
+            [float(value) for value in block.bbox], existing,
+        )
+        slots.setdefault(position, []).append(block)
+    def fallback_key(block: Block) -> tuple[float, float, float, float, str]:
+        x0, y0, x1, y1 = (float(value) for value in block.bbox)
+        return (y0, x0, y1, x1, block.block_id)
+    ordered: list[Block] = []
+    for position in range(len(existing) + 1):
+        ordered.extend(sorted(slots.get(position, []), key=fallback_key))
+        if position < len(existing):
+            ordered.append(existing[position])
+    for order, block in enumerate(ordered):
+        block.reading_order = order
+    return ordered
+
+
 def render_markdown(page: Page, config: ParserConfig) -> str:
     """Deterministic human-facing export; DocumentIR remains the primary output."""
     chunks: list[str] = []
@@ -511,6 +615,25 @@ class RegionPipeline:
         if output is not None:
             output.mkdir(parents=True, exist_ok=True)
         page_id = f"{document_id}_p{page_no:04d}"
+        # 图表补一次轻量 OCR：VLM 常把图例/系列名漏掉，导致表格行没有归属。
+        chart_merged: dict[tuple[int, int], list[str]] = {}
+        if self.config.chart_ocr_merge:
+            targets = [
+                region for region in regions
+                if region.label in self.config.chart_ocr_merge_labels
+            ]
+            if targets:
+                ocr_outputs = recognize_text([region.image for region in targets])
+                for region, ocr_output in zip(targets, ocr_outputs):
+                    key = (page_index, region.index)
+                    base_text = str(outputs.get(key, {}).get("result") or "").strip()
+                    extra_text = str((ocr_output or {}).get("result") or "")
+                    _, added = _merge_missing_lines(base_text, extra_text)
+                    if added:
+                        chart_merged[key] = added
+                        outputs.setdefault(key, {})["result"] = _merge_missing_lines(
+                            base_text, extra_text,
+                        )[0]
         region_texts = [
             str(outputs.get((page_index, region.index), {}).get("result") or "").strip()
             for region in regions
@@ -554,6 +677,8 @@ class RegionPipeline:
             }
             block_type = _block_type(region.label)
             block_text = str(result.get("result") or "").strip()
+            if key in chart_merged:
+                metadata["chart_ocr_merged_lines"] = list(chart_merged[key])
             if block_type == "table":
                 # 表格识别文本可能是 HTML、OTSL 或管道表；无法解析时保留原文并显式标记。
                 structure = parse_table_text(block_text)
@@ -579,6 +704,72 @@ class RegionPipeline:
                 ),
                 metadata=metadata,
             ))
+        # 版面检测漏框兜底：未被任何区域覆盖的原生文字直接成块，不裁图、不识别。
+        # 原生块和版面框边界常有几像素偏差（标题上沿），同页 OCR 已识别出的
+        # 文字不能再以兜底块重复入库，否则索引里同一段文字出现两次且切块更碎。
+        fallback_blocks: list[Block] = []
+        skipped_duplicate_fallbacks = 0
+        if self.config.native_fallback_blocks and native_blocks:
+            region_metadata = [region.metadata for region in regions]
+            block_text_compact = "".join(
+                "".join(str(block.text or "").split()).casefold()
+                for block in blocks
+            )
+            for offset, native in enumerate(uncovered_native_blocks(
+                region_metadata, native_blocks, self.config.native_min_coverage,
+                bbox_tolerance=self.config.native_bbox_tolerance,
+            )):
+                text = str(native.get("text") or "").strip()
+                if not text:
+                    continue
+                compact = "".join(text.split()).casefold()
+                if len(compact) >= 6 and compact in block_text_compact:
+                    skipped_duplicate_fallbacks += 1
+                    continue
+                bbox = [float(value) for value in native["bbox"]]
+                fallback_blocks.append(Block(
+                    block_id=f"{page_id}_n{offset:04d}",
+                    page_id=page_id,
+                    block_type="paragraph",
+                    bbox=bbox,
+                    polygon=None,
+                    text=text,
+                    reading_order=len(regions) + offset,
+                    confidence=1.0,
+                    source=SourceRef(
+                        engine="native_text",
+                        raw_page=page_no,
+                        raw_block_id=str(native.get("block_id") or offset),
+                        raw_path=source_path,
+                        extra={"pipeline": PIPELINE_VERSION, "native_fallback": True},
+                    ),
+                    metadata={
+                        "raw_label": "native_text_fallback",
+                        "query": None,
+                        "engine": "native_text",
+                        "route_reason": ["native_text_not_covered_by_layout"],
+                        "risk_score": None,
+                        "gate": None,
+                        "line_scores": None,
+                        "line_boxes": None,
+                        "native_block_ids": [native.get("block_id")],
+                        "native_ids": (
+                            [native["native_id"]] if native.get("native_id") else []
+                        ),
+                        "native_structures": (
+                            [native["native_structure"]]
+                            if isinstance(native.get("native_structure"), dict) else []
+                        ),
+                        "list_structures": (
+                            [native["list_structure"]]
+                            if isinstance(native.get("list_structure"), dict) else []
+                        ),
+                        "layout": {"native_fallback": True, "box": bbox},
+                        "asset_path": None,
+                        "context": "",
+                    },
+                ))
+            blocks = _merge_fallback_blocks(blocks, fallback_blocks)
         page = Page(
             page_id=page_id,
             page_no=page_no,
@@ -595,6 +786,9 @@ class RegionPipeline:
             metadata={
                 "pipeline": PIPELINE_VERSION,
                 "layout_region_count": len(regions),
+                "native_fallback_block_count": len(fallback_blocks),
+                "native_fallback_duplicate_skipped_count": skipped_duplicate_fallbacks,
+                "native_fallback_block_ids": [block.block_id for block in fallback_blocks],
                 "reading_order": upstream_reading_order_metadata(
                     regions, page_id=page_id,
                 ),

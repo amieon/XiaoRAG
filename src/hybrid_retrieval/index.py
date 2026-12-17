@@ -145,7 +145,11 @@ def build_index(export_dir: str | Path, output: str | Path) -> dict[str, Any]:
         "asset_unit_count": len(assets), "searchable_asset_count": len(asset_search),
         "asset_file_count": asset_manifest["asset_file_count"],
         "search_record_count": len(records),
-        "asset_search_text_policy": "explicit_caption_only",
+        "asset_search_text_policy": (
+            "explicit_caption_and_asset_inventory"
+            if any(record.get("search_text_origin") == "asset_inventory" for record in asset_search)
+            else "explicit_caption_only"
+        ),
         "table_row_count": len(table_rows),
         "table_row_policy": "derived_from_table_structure_rows_only",
         "sparse_algorithm": "bm25", "tokenizer": bm25["tokenizer"],

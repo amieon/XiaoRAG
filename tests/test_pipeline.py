@@ -172,6 +172,181 @@ class PipelineTests(unittest.TestCase):
             result.page.blocks[0].metadata["native_structures"][0]["heading_level"], 2,
         )
 
+    def test_chart_region_merges_missing_ocr_lines(self):
+        backend = FakeBackend([
+            {"label": "chart", "coordinate": [0, 0, 120, 60]},
+        ])
+        result = RegionPipeline(backend).parse_image(
+            self.image_path, document_id="doc_chart", page_no=1,
+        )
+        block = result.page.blocks[0]
+        self.assertIn("vlm-text", block.text)
+        self.assertIn("light-0", block.text)
+        self.assertEqual(block.metadata["chart_ocr_merged_lines"], ["light-0"])
+
+    def test_chart_ocr_merge_can_be_disabled(self):
+        backend = FakeBackend([
+            {"label": "chart", "coordinate": [0, 0, 120, 60]},
+        ])
+        result = RegionPipeline(
+            backend, ParserConfig(chart_ocr_merge=False),
+        ).parse_image(self.image_path, document_id="doc_chart_off", page_no=1)
+        block = result.page.blocks[0]
+        self.assertNotIn("light-0", block.text)
+        self.assertNotIn("chart_ocr_merged_lines", block.metadata)
+
+    def test_uncovered_native_text_becomes_fallback_block(self):
+        backend = FakeBackend([
+            {"label": "text", "coordinate": [0, 0, 55, 40]},
+        ])
+        result = RegionPipeline(backend).parse_image(
+            self.image_path,
+            document_id="doc_fallback",
+            page_no=1,
+            native_blocks=[
+                {"block_id": "native-1", "text": "原生文本", "bbox": [1, 1, 54, 39]},
+                {
+                    "block_id": "native-2",
+                    "text": "Law of good Gestalt. Elements of objects tend to be",
+                    "bbox": [1, 60, 120, 80],
+                },
+            ],
+        )
+        texts = [block.text for block in result.page.blocks]
+        self.assertIn("Law of good Gestalt. Elements of objects tend to be", texts)
+        fallback = [
+            block for block in result.page.blocks
+            if block.metadata.get("raw_label") == "native_text_fallback"
+        ]
+        self.assertEqual(len(fallback), 1)
+        self.assertEqual(fallback[0].source.engine, "native_text")
+        self.assertEqual(
+            fallback[0].metadata["route_reason"], ["native_text_not_covered_by_layout"],
+        )
+        self.assertEqual(fallback[0].metadata["native_block_ids"], ["native-2"])
+        self.assertEqual(result.page.metadata["native_fallback_block_count"], 1)
+        # 兜底块不裁图、不识别：识别器不应被额外调用。
+        self.assertEqual(backend.text_calls, [])
+        self.assertEqual(backend.vlm_queries, [])
+
+    def test_native_fallback_inserted_in_reading_order(self):
+        backend = FakeBackend([
+            {"label": "text", "coordinate": [0, 0, 150, 20]},
+            {"label": "text", "coordinate": [0, 65, 150, 95]},
+        ])
+        result = RegionPipeline(backend).parse_image(
+            self.image_path,
+            document_id="doc_fallback_order",
+            page_no=1,
+            native_blocks=[
+                {
+                    "block_id": "native-mid",
+                    "text": "middle native line",
+                    "bbox": [5, 30, 150, 50],
+                },
+            ],
+        )
+        self.assertEqual(
+            [block.block_id.rsplit("_", 1)[-1] for block in result.page.blocks],
+            ["b0000", "n0000", "b0001"],
+        )
+        self.assertEqual(result.page.blocks[1].text, "middle native line")
+        self.assertEqual(
+            [block.reading_order for block in result.page.blocks], [0, 1, 2],
+        )
+
+    def test_native_fallback_in_column_keeps_column_order(self):
+        backend = FakeBackend([
+            {"label": "text", "coordinate": [0, 0, 70, 40]},
+            {"label": "text", "coordinate": [0, 60, 70, 95]},
+            {"label": "text", "coordinate": [85, 0, 155, 40]},
+            {"label": "text", "coordinate": [85, 60, 155, 95]},
+        ])
+        result = RegionPipeline(backend).parse_image(
+            self.image_path,
+            document_id="doc_fallback_column",
+            page_no=1,
+            native_blocks=[
+                {
+                    "block_id": "native-right-mid",
+                    "text": "right column middle",
+                    "bbox": [85, 42, 155, 58],
+                },
+            ],
+        )
+        self.assertEqual(
+            [block.block_id.rsplit("_", 1)[-1] for block in result.page.blocks],
+            ["b0000", "b0001", "b0002", "n0000", "b0003"],
+        )
+        self.assertEqual(result.page.blocks[3].text, "right column middle")
+        self.assertEqual(
+            [block.reading_order for block in result.page.blocks], [0, 1, 2, 3, 4],
+        )
+
+    def test_native_fallback_at_top_of_right_column_follows_left_column(self):
+        backend = FakeBackend([
+            {"label": "text", "coordinate": [0, 0, 70, 40]},
+            {"label": "text", "coordinate": [0, 60, 70, 95]},
+            {"label": "text", "coordinate": [85, 60, 155, 95]},
+        ])
+        result = RegionPipeline(backend).parse_image(
+            self.image_path,
+            document_id="doc_fallback_column_top",
+            page_no=1,
+            native_blocks=[
+                {
+                    "block_id": "native-right-top",
+                    "text": "right column top",
+                    "bbox": [85, 42, 155, 52],
+                },
+            ],
+        )
+        self.assertEqual(
+            [block.block_id.rsplit("_", 1)[-1] for block in result.page.blocks],
+            ["b0000", "b0001", "n0000", "b0002"],
+        )
+        self.assertEqual(result.page.blocks[2].text, "right column top")
+
+    def test_native_fallback_skips_text_already_recognized_by_layout(self):
+        backend = FakeBackend([
+            {"label": "text", "coordinate": [0, 0, 55, 40]},
+        ])
+        result = RegionPipeline(backend).parse_image(
+            self.image_path,
+            document_id="doc_fallback_dup",
+            page_no=1,
+            native_blocks=[
+                # 原生块比版面框高出 20 像素，覆盖度不足 0.9，但文字已被 OCR 读出。
+                {"block_id": "native-dup", "text": "Light-0", "bbox": [1, 1, 54, 60]},
+            ],
+        )
+        fallback = [
+            block for block in result.page.blocks
+            if block.metadata.get("raw_label") == "native_text_fallback"
+        ]
+        self.assertEqual(fallback, [])
+        self.assertEqual(result.page.metadata["native_fallback_block_count"], 0)
+        self.assertEqual(result.page.metadata["native_fallback_duplicate_skipped_count"], 1)
+
+    def test_native_fallback_can_be_disabled(self):
+        backend = FakeBackend([
+            {"label": "text", "coordinate": [0, 0, 55, 40]},
+        ])
+        result = RegionPipeline(
+            backend, ParserConfig(native_fallback_blocks=False),
+        ).parse_image(
+            self.image_path,
+            document_id="doc_no_fallback",
+            page_no=1,
+            native_blocks=[
+                {"block_id": "native-2", "text": "未覆盖文本", "bbox": [1, 60, 120, 80]},
+            ],
+        )
+        self.assertEqual(result.page.metadata["native_fallback_block_count"], 0)
+        self.assertEqual(
+            [block.metadata.get("raw_label") for block in result.page.blocks], ["text"],
+        )
+
     def test_build_regions_applies_native_bbox_tolerance_from_config(self):
         image = np.full((1000, 1200, 3), 255, dtype=np.uint8)
         layout = {"boxes": [{

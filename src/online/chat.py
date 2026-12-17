@@ -148,6 +148,7 @@ class AdaptiveChatEngine:
         search_used = 0
         stop_reason = "replan_budget_exhausted"
         latest_review: dict[str, Any] | None = None
+        degraded_from: str | None = None
 
         for outer_round in range(self.max_replan_rounds + 1):
             try:
@@ -157,6 +158,7 @@ class AdaptiveChatEngine:
                     )
             except (ValueError, RuntimeError) as exc:
                 stop_reason = "replan_contract_error"
+                degraded_from = stop_reason
                 result["error"] = str(exc)
                 break
 
@@ -199,6 +201,7 @@ class AdaptiveChatEngine:
                 )
             except (ValueError, RuntimeError) as exc:
                 stop_reason = "reviewer_error"
+                degraded_from = stop_reason
                 result["error"] = str(exc)
                 break
             reviews.append(review)
@@ -262,6 +265,9 @@ class AdaptiveChatEngine:
                 "status": answer["status"], "answer": answer["answer"],
                 "evidence_ids": answer["evidence_ids"],
             })
+            if degraded_from is not None:
+                # 循环降级（重规划契约/裁判失败）但仍产出答案：调用方可据此按答案评分。
+                result["degraded_from"] = degraded_from
         except (ValueError, RuntimeError) as exc:
             result.update({
                 "status": "partial",

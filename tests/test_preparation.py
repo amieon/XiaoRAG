@@ -54,7 +54,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(blocks[0]["native_structure_match"], "ambiguous_exact_text")
         self.assertEqual(blocks[0]["native_structure_candidate_ids"], ["p1", "p2"])
 
-    def test_pdf_creates_page_package_without_trusting_text_layer(self):
+    def test_pdf_page_package_uses_text_layer_by_default_and_can_ignore_it(self):
         try:
             import fitz
         except ImportError:
@@ -71,9 +71,19 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(manifest["page_count"], 1)
             package_path = root / "out" / manifest["pages"][0]["package"]
             package = json.loads(package_path.read_text(encoding="utf-8"))
-            self.assertEqual(package["native_blocks"], [])
+            self.assertTrue(package["native_blocks"][0]["text"].startswith("Embedded PDF"))
+            self.assertEqual(package["policy"]["pdf_text_layer_policy"], "use")
             self.assertEqual(package["image"]["coordinate_system"], "pixel_top_left")
             self.assertTrue((root / "out" / package["image"]["path"]).is_file())
+
+            ignored = prepare_document(
+                source, root / "out-ignored", dpi=144, pdf_native_blocks=False,
+            )
+            ignored_package = json.loads(
+                (root / "out-ignored" / ignored["pages"][0]["package"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(ignored_package["native_blocks"], [])
+            self.assertEqual(ignored_package["policy"]["pdf_text_layer_policy"], "ignore")
 
     def test_page_limit_is_checked_before_pdf_rendering(self):
         try:

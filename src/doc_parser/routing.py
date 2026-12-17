@@ -277,3 +277,53 @@ def attach_native_text(
                 if isinstance(block.get("list_structure"), dict)
             ]
 
+
+def uncovered_native_blocks(
+    metadata, native_blocks, minimum_coverage=0.9, *, bbox_tolerance=4.0,
+):
+    """返回没有被任何版面区域覆盖的原生文字块。
+
+    版面检测漏框时，这些块的文字既不会进入 OCR，也不会进入 native_text 通道，
+    整行/整页文字就此丢失（实测 doc02 p11 漏掉一行标题、doc03 多页整页丢失）。
+    调用方据此补"原生兜底块"，兜底块不裁图、不识别，直接使用原生文字。
+    """
+    if isinstance(bbox_tolerance, bool) or not isinstance(bbox_tolerance, (int, float)):
+        raise ValueError("native bbox_tolerance must be a non-negative finite number")
+    if not math.isfinite(bbox_tolerance) or bbox_tolerance < 0:
+        raise ValueError("native bbox_tolerance must be a non-negative finite number")
+    boxes = []
+    for item in metadata or []:
+        box = item.get("box") if isinstance(item, Mapping) else None
+        if box and len(box) == 4:
+            boxes.append(tuple(float(value) for value in box))
+    uncovered = []
+    for block in native_blocks or []:
+        native_box = block.get("bbox")
+        text = str(block.get("text") or "").strip()
+        if not text or not isinstance(native_box, (list, tuple)) or len(native_box) != 4:
+            continue
+        native_area = max(0.0, float(native_box[2]) - float(native_box[0])) * max(
+            0.0, float(native_box[3]) - float(native_box[1]))
+        if native_area <= 0:
+            continue
+        covered = False
+        for box in boxes:
+            tolerant_box = (
+                box[0] - bbox_tolerance, box[1] - bbox_tolerance,
+                box[2] + bbox_tolerance, box[3] + bbox_tolerance,
+            )
+            overlap = max(
+                0.0,
+                min(tolerant_box[2], float(native_box[2]))
+                - max(tolerant_box[0], float(native_box[0])),
+            ) * max(
+                0.0,
+                min(tolerant_box[3], float(native_box[3]))
+                - max(tolerant_box[1], float(native_box[1])),
+            )
+            if overlap / native_area >= minimum_coverage:
+                covered = True
+                break
+        if not covered:
+            uncovered.append(block)
+    return uncovered

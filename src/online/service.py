@@ -12,12 +12,14 @@ from __future__ import annotations
 from collections import Counter
 from copy import deepcopy
 import hashlib
+import re
 from typing import Any, Iterable, Mapping
 from uuid import uuid4
 
 from hybrid_retrieval.reranking import rerank_rrf_hits
 
 from .conflicts import detect_conflicts
+from .page_hints import parse_page_hints
 from .planning import validate_query_plan
 
 
@@ -48,6 +50,31 @@ _RETRIEVAL_FIELDS = (
     "bm25_rank", "bm25_score", "bm25_contribution", "matched_tokens",
     "rerank_rank", "rerank_score", "rerank_model",
 )
+# 资产清单记录（页码/类型/题注）只在计数或资产枚举类查询里参与竞争，
+# 否则几百条派生记录会把普通正文单元挤出 top-k。
+_COUNTING_QUERY = re.compile(
+    r"(how\s+many|number\s+of|\bcount\b|counting|total\s+number|"
+    r"多少|数量|几[个张份页]|总共有)",
+    re.IGNORECASE,
+)
+_ASSET_QUERY = re.compile(
+    r"(chart|table|figure|photo|image|map|图表|图片|照片)",
+    re.IGNORECASE,
+)
+_ENUMERATION_QUERY = re.compile(
+    r"(\b(all|list|every|each|which|what)\b|所有|列出|哪些|每个)",
+    re.IGNORECASE,
+)
+ASSET_INVENTORY_SCOPES = {"counting_only", "always", "never"}
+
+
+def inventory_query(query: str) -> bool:
+    """判断查询是否需要资产清单（计数题或资产枚举题）。"""
+    if not isinstance(query, str) or not query.strip():
+        return False
+    if _COUNTING_QUERY.search(query):
+        return True
+    return bool(_ASSET_QUERY.search(query) and _ENUMERATION_QUERY.search(query))
 
 
 def _evidence_id(index_id: str, hit: Mapping[str, Any], text: str) -> str:
@@ -152,7 +179,26 @@ class EvidenceTaskService:
             raise ValueError("routing_parent_expansion_neighbors_must_be_nonnegative_integer")
         self.routing_parent_expansion = parent_expansion
         self.routing_expansion_neighbors = neighbors
+        table_family = config.get("table_family_expansion", True)
+        if type(table_family) is not bool:
+            raise ValueError("routing_table_family_expansion_must_be_boolean")
+        table_family_max_rows = config.get("table_family_max_rows", 40)
+        if type(table_family_max_rows) is not int or table_family_max_rows < 1:
+            raise ValueError("routing_table_family_max_rows_must_be_positive_integer")
+        page_hint_filter = config.get("page_hint_filter", True)
+        if type(page_hint_filter) is not bool:
+            raise ValueError("routing_page_hint_filter_must_be_boolean")
+        self.table_family_expansion = table_family
+        self.table_family_max_rows = table_family_max_rows
+        self.page_hint_filter = page_hint_filter
+        inventory_scope = config.get("asset_inventory_scope", "always")
+        if inventory_scope not in ASSET_INVENTORY_SCOPES:
+            raise ValueError(
+                "routing_asset_inventory_scope_must_be_counting_only_always_or_never"
+            )
+        self.asset_inventory_scope = inventory_scope
         self._sibling_cache: dict[str, dict[str, list[str]]] = {}
+        self._inventory_cache: dict[str, set[str]] = {}
 
     @staticmethod
     def _normalize_sessions(session, evidence_source: str) -> dict[str, Any]:
@@ -289,6 +335,7 @@ class EvidenceTaskService:
         is_asset = hit.get("record_type") == "asset"
         is_table_row = hit.get("record_type") == "table_row"
         is_fact = source == "facts"
+        is_asset_inventory = False
         if is_fact:
             if (
                 hit.get("fact_id") != unit_id
@@ -346,8 +393,11 @@ class EvidenceTaskService:
         elif is_asset:
             caption = hit.get("search_text")
             assets = hit.get("asset_refs")
-            if not isinstance(caption, str) or not caption.strip() or hit.get("search_text_origin") != "explicit_caption":
-                return None, "asset_explicit_caption_missing"
+            origin = hit.get("search_text_origin")
+            if origin not in {"explicit_caption", "asset_inventory"}:
+                return None, "asset_search_text_origin_invalid"
+            if not isinstance(caption, str) or not caption.strip():
+                return None, "asset_search_text_missing"
             if not isinstance(assets, list) or not any(
                 isinstance(ref, dict) and isinstance(ref.get("file"), dict)
                 and ref["file"].get("path") and ref["file"].get("sha256")
@@ -355,7 +405,9 @@ class EvidenceTaskService:
             ):
                 return None, "asset_materialized_file_missing"
             text = caption.strip()
-            body = hit.get("body_text", "")
+            is_asset_inventory = origin == "asset_inventory"
+            # 资产清单是派生视图，不带原文正文，避免被当成逐字引用。
+            body = "" if is_asset_inventory else hit.get("body_text", "")
             if not isinstance(body, str):
                 return None, "asset_body_text_invalid"
         else:
@@ -378,7 +430,13 @@ class EvidenceTaskService:
             ),
             "evidence_origin": (
                 "derived_fact_text" if is_fact
-                else ("derived_table_row_text" if is_table_row else "original_document_text")
+                else (
+                    "derived_table_row_text" if is_table_row
+                    else (
+                        "derived_asset_inventory_text" if is_asset_inventory
+                        else "original_document_text"
+                    )
+                )
             ),
             "body_text": body,
             "context_prefix": hit.get("context_prefix", ""),
@@ -392,7 +450,10 @@ class EvidenceTaskService:
             "search_text": hit.get("search_text") if is_asset else None,
             "search_text_origin": hit.get("search_text_origin") if is_asset else None,
             "search_text_sources": deepcopy(hit.get("search_text_sources") or []) if is_asset else [],
-            "derivation": hit.get("derivation") if (is_fact or is_table_row) else None,
+            "derivation": (
+                hit.get("derivation")
+                if (is_fact or is_table_row or is_asset_inventory) else None
+            ),
             "table_row": deepcopy(hit.get("table_row")) if is_table_row else None,
             "source_evidence_ids": deepcopy(hit.get("source_evidence_ids") or []) if is_fact else [],
             "source_unit_ids": (
@@ -486,6 +547,57 @@ class EvidenceTaskService:
         reasons = unit.get("split_reasons") or []
         atomic = {"atomic_structural_unit", "atomic_list_item", "atomic_ir_block"}
         return not any(reason in atomic for reason in reasons if isinstance(reason, str))
+
+    def _inventory_unit_ids(self, source: str) -> set[str]:
+        """派生资产清单记录的 unit_id 集合（按来源缓存）。"""
+        cached = self._inventory_cache.get(source)
+        if cached is not None:
+            return cached
+        ids = {
+            unit_id for unit_id, unit in self.sessions[source].units_by_id.items()
+            if isinstance(unit, Mapping)
+            and unit.get("search_text_origin") == "asset_inventory"
+        }
+        self._inventory_cache[source] = ids
+        return ids
+
+    def _unit_pages(self, source: str, unit_id: str) -> set[int]:
+        unit = self.sessions[source].units_by_id.get(unit_id)
+        if not isinstance(unit, Mapping):
+            return set()
+        pages = unit.get("page_numbers")
+        if not isinstance(pages, list):
+            return set()
+        return {page for page in pages if type(page) is int}
+
+    def _table_family_ids(self, source: str, hit: Mapping[str, Any]) -> list[str]:
+        """同一张表的全部行记录 + 承载该表的父单元。
+
+        只命中表头行时，模型看不到数据行就无法做最值/求和这类整表比较；
+        行记录与父单元仍要过同一套门禁（权限、质量、文档与章节范围）。
+        """
+        unit_id = hit.get("unit_id")
+        catalog = self.sessions[source].units_by_id
+        record = catalog.get(unit_id) if isinstance(unit_id, str) else None
+        if not isinstance(record, Mapping) or record.get("schema_version") != "retrieval-table-row.v1":
+            return []
+        source_unit_id = record.get("source_unit_id")
+        block_id = record.get("source_block_id")
+        if not isinstance(source_unit_id, str) or not source_unit_id:
+            return []
+        ids: list[str] = []
+        for other_id, other in catalog.items():
+            if other.get("schema_version") != "retrieval-table-row.v1":
+                continue
+            if other.get("source_unit_id") != source_unit_id:
+                continue
+            if block_id is not None and other.get("source_block_id") != block_id:
+                continue
+            ids.append(other_id)
+        ids = sorted(set(ids))[: self.table_family_max_rows]
+        if source_unit_id in catalog:
+            ids.append(source_unit_id)
+        return ids
 
     def _expansion_candidates(
         self, plan: Mapping[str, Any], group: Mapping[str, Any], principals: set[str],
@@ -654,6 +766,8 @@ class EvidenceTaskService:
                 "eligible_counts": {}, "unscoped_eligible": {}, "sources_used": [],
                 "scope_paths": [], "scope_fallback_used": False,
                 "scope_fallback_reason": None,
+                "page_hints": None, "page_filter_applied": False,
+                "page_filter_fallback_used": False,
             }
             for group in groups
         }
@@ -663,7 +777,7 @@ class EvidenceTaskService:
 
         def execute(
             group: dict[str, Any], source: str, round_no: int, queries: list[str],
-            candidate_k: int, scoped: bool = True,
+            candidate_k: int, scoped: bool = True, page_filter: bool = True,
         ) -> None:
             state = states[group["group_id"]]
             if any(not self._covered(
@@ -684,13 +798,42 @@ class EvidenceTaskService:
             if not allowed:
                 return
             for query in queries:
+                hints = (
+                    parse_page_hints(query)
+                    if (self.page_hint_filter and page_filter) else None
+                )
+                query_allowed = allowed
+                if hints:
+                    filtered = {
+                        unit_id for unit_id in allowed
+                        if self._unit_pages(source, unit_id) & set(hints)
+                    }
+                    if filtered:
+                        query_allowed = filtered
+                        state["page_hints"] = hints
+                        state["page_filter_applied"] = True
+                inventory_allowed = self.asset_inventory_scope == "always" or (
+                    self.asset_inventory_scope == "counting_only" and inventory_query(query)
+                )
+                if not inventory_allowed:
+                    inventory_ids = self._inventory_unit_ids(source)
+                    if inventory_ids:
+                        narrowed = {
+                            unit_id for unit_id in query_allowed
+                            if unit_id not in inventory_ids
+                        }
+                        # 全是清单记录时保留原候选，避免把唯一可用证据过滤掉。
+                        if narrowed:
+                            query_allowed = narrowed
                 hits = self._search(
-                    query, limits=plan["limits"], allowed=allowed,
+                    query, limits=plan["limits"], allowed=query_allowed,
                     candidate_k=candidate_k, source=source,
                 )
                 before = len(state["evidence"])
+                processed_unit_ids: set[str] = set()
                 for hit in hits:
                     evidence, rejection = self._accept(hit, allowed, source)
+                    processed_unit_ids.add(hit.get("unit_id"))
                     if rejection is not None:
                         state["rejected"][rejection] += 1
                         continue
@@ -698,9 +841,28 @@ class EvidenceTaskService:
                         item["unit_id"] for item in state["evidence"].values()
                     }:
                         state["evidence"][evidence["evidence_id"]] = evidence
+                    if not self.table_family_expansion or evidence.get("record_type") != "table_row":
+                        continue
+                    # 命中表头行时把同表行与父单元一并纳入，避免只看到表头。
+                    for family_id in self._table_family_ids(source, hit):
+                        if family_id in processed_unit_ids or family_id not in allowed:
+                            continue
+                        processed_unit_ids.add(family_id)
+                        family_evidence, family_rejection = self._accept(
+                            {"unit_id": family_id}, allowed, source,
+                        )
+                        if family_rejection is not None:
+                            state["rejected"][family_rejection] += 1
+                            continue
+                        if family_evidence["unit_id"] not in {
+                            item["unit_id"] for item in state["evidence"].values()
+                        }:
+                            state["evidence"][family_evidence["evidence_id"]] = family_evidence
                 state["attempts"].append({
                     "round": round_no, "source": source, "scoped": scoped,
                     "query": query, "candidate_k": candidate_k, "hit_count": len(hits),
+                    "page_hints": hints, "allowed_count": len(query_allowed),
+                    "asset_inventory_allowed": inventory_allowed,
                     "accepted_new_count": len(state["evidence"]) - before,
                 })
                 state["refill_rounds"] = max(state["refill_rounds"], round_no)
@@ -742,6 +904,29 @@ class EvidenceTaskService:
                     group, decisions[group["group_id"]]["source"], round_no, queries,
                     base_k * (2 ** round_no),
                 )
+
+        # 页码线索回退：带页码过滤仍没覆盖时，退回不带过滤的检索，避免页码写错直接判无证据。
+        if self.page_hint_filter:
+            for group in groups:
+                if not group["required"]:
+                    continue
+                group_id = group["group_id"]
+                state = states[group_id]
+                if not state["page_filter_applied"] or state["dependency_blocked"]:
+                    continue
+                if self._covered(group, state["evidence"].values()):
+                    continue
+                state["page_filter_fallback_used"] = True
+                for round_no in range(0, max_refill + 1):
+                    if self._covered(group, state["evidence"].values()):
+                        break
+                    queries = [group["query"]] if round_no <= 1 else group["refill_queries"]
+                    if not queries:
+                        continue
+                    execute(
+                        group, decisions[group_id]["source"], round_no, queries,
+                        base_k * (2 ** round_no), scoped=False, page_filter=False,
+                    )
 
         # 章节范围回退：范围把候选全排除时退回全局，只在同一来源内重试。
         for group in groups:
@@ -983,6 +1168,11 @@ class EvidenceTaskService:
                     },
                 },
                 "expanded_evidence_ids": expansion_added[group_id],
+                "page_hints": state["page_hints"],
+                "page_filter": {
+                    "applied": state["page_filter_applied"],
+                    "fallback_used": state["page_filter_fallback_used"],
+                },
             })
 
         evidence_rows = []

@@ -6,6 +6,8 @@ from copy import deepcopy
 import hashlib
 from typing import Any, Iterable
 
+from .table_rows import TABLE_SEARCH_NORMALIZATION, normalized_table_search_text
+
 
 UNIT_SCHEMA = "retrieval-unit.v1"
 PARENT_SCHEMA = "retrieval-parent.v1"
@@ -302,13 +304,19 @@ def adapt_structural_chunks(
         })
 
     retrieval_units = []
+    normalized_search_unit_count = 0
     for child in indexable_children:
         embedding_text = _required_string(child, "text")
         body = child.get("body_text")
         if not isinstance(body, str):
             raise ValueError("child_body_text_requires_string")
         metadata = child.get("metadata") or {}
-        retrieval_units.append({
+        # 检索视图归一化：表格标记改写成"表头：值"，body_text 保持逐字原文不变。
+        normalized_search_text = normalized_table_search_text(embedding_text)
+        if normalized_search_text is not None:
+            embedding_text = normalized_search_text
+            normalized_search_unit_count += 1
+        unit = {
             "schema_version": UNIT_SCHEMA,
             "unit_id": namespaced(child["chunk_id"]),
             "source_chunk_id": child["chunk_id"],
@@ -329,7 +337,10 @@ def adapt_structural_chunks(
             "security": deepcopy(policy),
             "provenance": _provenance(child, producer),
             "content_hash": _text_hash(embedding_text),
-        })
+        }
+        if normalized_search_text is not None:
+            unit["search_text_normalization"] = TABLE_SEARCH_NORMALIZATION
+        retrieval_units.append(unit)
     asset_units = []
     caption_bindings = _explicit_caption_bindings(children)
     indexable_child_ids = {item["chunk_id"] for item in indexable_children}
@@ -379,6 +390,7 @@ def adapt_structural_chunks(
             "asset_unit_count": len(asset_units),
             "nontext_asset_unit_count": sum(not item["text_indexed"] for item in asset_units),
             "caption_searchable_asset_unit_count": sum(item["search_text_indexed"] for item in asset_units),
+            "search_view_normalized_unit_count": normalized_search_unit_count,
             "text_rewritten": False, "security_source": "explicit_policy",
         },
     }

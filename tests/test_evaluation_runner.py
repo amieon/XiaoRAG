@@ -206,3 +206,23 @@ def test_runner_writes_real_result_shape_and_strictly_guards_resume(tmp_path):
                 client=object(), config={**config, "principals": ["group:other"]}, resume=True,
                 engine_factory=lambda **kwargs: FakeEngine(),
             )
+
+
+def test_degraded_loop_with_answer_is_scored_instead_of_counted_as_error():
+    degraded = run_from_chat_result(task(), {
+        "status": "partial", "stop_reason": "replan_contract_error",
+        "error": "comparison_requires_at_least_two_required_symmetric_evidence_groups",
+        "degraded_from": "replan_contract_error",
+        "answer": "证据不足，无法确定 [ev_a]", "task_contexts": [],
+    }, [])
+    assert degraded["status"] == "answered"
+    assert degraded["error"] is None
+    assert degraded["prediction"] == "证据不足，无法确定"
+
+    degraded_empty = run_from_chat_result(task(), {
+        "status": "partial", "stop_reason": "reviewer_error",
+        "error": "chat_model_response_content_empty", "degraded_from": "reviewer_error",
+        "answer": "  ", "task_contexts": [],
+    }, [])
+    assert degraded_empty["status"] == "error"
+    assert degraded_empty["error"] == "chat_model_response_content_empty"

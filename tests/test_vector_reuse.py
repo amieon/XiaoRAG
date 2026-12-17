@@ -148,7 +148,10 @@ def test_batch_export_passes_exported_documents_as_reuse_sources(tmp_path, monke
 
     seen: list[tuple[str, tuple[Path, ...]]] = []
 
-    def fake_export(raw, chunks, *, security, producer, output, source_dir, embedder=None, reuse_dirs=()):
+    def fake_export(
+        raw, chunks, *, security, producer, output, source_dir, embedder=None,
+        reuse_dirs=(), include_asset_inventory=False,
+    ):
         seen.append((output.name, tuple(reuse_dirs)))
         output.mkdir(parents=True, exist_ok=True)
         return {"document_id": output.name, "unit_count": 1, "parent_count": 1, "asset_unit_count": 0}

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import zipfile
 
 from .archive_security import iter_archive_documents_safely
@@ -552,7 +553,8 @@ def _render_image(path: Path, pages_dir: Path, max_pages: int | None = None) -> 
 
 
 def prepare_document(source: str | Path, output: str | Path, *, dpi: int = 150,
-                     office_converter: str | None = None, max_pages: int | None = None) -> dict:
+                     office_converter: str | None = None, max_pages: int | None = None,
+                     pdf_native_blocks: bool = True) -> dict:
     """预处理单个文档，或以惰性 BFS 展开并处理压缩包成员。"""
     source_path = Path(source).resolve()
     kind = detect_format(source_path)
@@ -560,15 +562,18 @@ def prepare_document(source: str | Path, output: str | Path, *, dpi: int = 150,
         return _prepare_archive(
             source_path, output, kind=kind, dpi=dpi,
             office_converter=office_converter, max_pages=max_pages,
+            pdf_native_blocks=pdf_native_blocks,
         )
     return _prepare_leaf(
         source_path, output, dpi=dpi,
         office_converter=office_converter, max_pages=max_pages,
+        pdf_native_blocks=pdf_native_blocks,
     )
 
 
 def _prepare_archive(source: Path, output: str | Path, *, kind: str, dpi: int,
-                     office_converter: str | None, max_pages: int | None) -> dict:
+                     office_converter: str | None, max_pages: int | None,
+                     pdf_native_blocks: bool = True) -> dict:
     output = Path(output).resolve()
     if output.exists() and any(output.iterdir()):
         raise ValueError("Output directory must be empty; use a new job directory")
@@ -610,6 +615,7 @@ def _prepare_archive(source: Path, output: str | Path, *, kind: str, dpi: int,
                     item.path, child_output, dpi=dpi, office_converter=office_converter,
                     max_pages=remaining_pages, document_key=document_key,
                     source_name=item.source_path, archive_path=item.archive_path,
+                    pdf_native_blocks=pdf_native_blocks,
                 )
                 if remaining_pages is not None:
                     remaining_pages -= child["page_count"]
@@ -640,7 +646,7 @@ def _prepare_archive(source: Path, output: str | Path, *, kind: str, dpi: int,
 def _prepare_leaf(source: str | Path, output: str | Path, *, dpi: int = 150,
                   office_converter: str | None = None, max_pages: int | None = None,
                   document_key: str | None = None, source_name: str | None = None,
-                  archive_path: str | None = None) -> dict:
+                  archive_path: str | None = None, pdf_native_blocks: bool = True) -> dict:
     """Create native artifacts and stable page packages for one non-archive file."""
     source, output = Path(source).resolve(), Path(output).resolve()
     if not source.is_file():
@@ -675,27 +681,59 @@ def _prepare_leaf(source: str | Path, output: str | Path, *, dpi: int = 150,
                         pdf_for_pages, output / "pages", dpi, max_pages=max_pages,
                     )
                     scale = dpi / 72.0
-                    office_native_blocks = (
-                        _office_visible_blocks_isolated(
-                            pdf_for_pages,
-                            [page["page_no"] for page in rendered],
-                            scale,
+                    page_numbers = [page["page_no"] for page in rendered]
+                    extraction: dict[str, Any] | None = None
+                    if office_generated:
+                        office_native_blocks = _office_visible_blocks_isolated(
+                            pdf_for_pages, page_numbers, scale,
                             source_path=source_name or str(source),
                             artifact_dir=output / "native",
                         )
-                        if office_generated else {}
-                    )
-                    if office_generated:
-                        manifest["native_text_extraction"] = {
+                        extraction = {
                             "engine": "MuPDF",
                             "isolation": "subprocess",
                             "report": "native/mupdf-worker.json",
                             "diagnostic_log": "native/mupdf-worker.log",
                         }
+                    elif kind == "pdf" and pdf_native_blocks:
+                        # 原生 PDF 文字层比 OCR 更准，且能补回版面检测漏框的整段文字；
+                        # 抽取失败只降级为"无原生块"，不阻断解析。
+                        try:
+                            office_native_blocks = _office_visible_blocks_isolated(
+                                pdf_for_pages, page_numbers, scale,
+                                source_path=source_name or str(source),
+                                artifact_dir=output / "native",
+                            )
+                            extraction = {
+                                "engine": "MuPDF",
+                                "isolation": "subprocess",
+                                "scope": "pdf_text_layer",
+                                "status": "success",
+                                "report": "native/mupdf-worker.json",
+                                "diagnostic_log": "native/mupdf-worker.log",
+                                "block_count": sum(
+                                    len(blocks) for blocks in office_native_blocks.values()
+                                ),
+                            }
+                        except (NativeProcessError, RuntimeError, OSError) as exc:
+                            office_native_blocks = {}
+                            extraction = {
+                                "engine": "MuPDF",
+                                "isolation": "subprocess",
+                                "scope": "pdf_text_layer",
+                                "status": "failed",
+                                "error": str(exc)[:500],
+                            }
+                    else:
+                        office_native_blocks = {}
+                    if extraction is not None:
+                        manifest["native_text_extraction"] = extraction
                     for page in rendered:
                         native_blocks = (_attach_docx_native_structure(
                             office_native_blocks.get(page["page_no"], []), native,
-                        ) if office_generated else [])
+                        ) if office_generated else list(
+                            office_native_blocks.get(page["page_no"], [])
+                        ))
                         page_no = page["page_no"]
                         page_id = f"p{page_no:04d}"
                         relative_image = page["path"].relative_to(output).as_posix()
@@ -710,7 +748,10 @@ def _prepare_leaf(source: str | Path, output: str | Path, *, dpi: int = 150,
                                                      "preferred_engine": "paddleocr_vl"}],
                                    "policy": {"native_text_preferred": True,
                                               "native_skip_requires_bbox_overlap": 0.9,
-                                              "pdf_text_layer_policy": "ignore" if kind == "pdf" else None,
+                                              "pdf_text_layer_policy": (
+                                                  "use" if (kind == "pdf" and native_blocks) else
+                                                  ("ignore" if kind == "pdf" else None)
+                                              ),
                                               "visual_fallback": True}}
                         page_dir = output / "page_packages" / f"{page_no:04d}"
                         _write_json(page_dir / "page.json", package)

@@ -16,9 +16,13 @@ from .tasks import validate_eval_tasks
 
 JUDGE_SCHEMA = "eval-answer-judge.v1"
 JUDGE_SUMMARY_SCHEMA = "eval-answer-judge-summary.v1"
-JUDGE_PROMPT_VERSION = "answer-judge-v1"
+JUDGE_PROMPT_VERSION = "answer-judge-v2"
 JUDGE_VERDICTS = ("correct", "incorrect", "uncertain")
 TEXT_LIKE_ANSWER_TYPES = {"text", "claims"}
+# 列表答案在确定性匹配失败时交语义裁判（条目常带解释或翻译）。
+JUDGE_ALWAYS_TYPES = {"text", "claims", "list"}
+# 数值答案只在确定性解析失败时交裁判，避免放宽数值判定口径。
+JUDGE_ON_PARSE_FAILURE_TYPES = {"number", "integer"}
 JUDGE_RESULT_KEYS = {"extracted_answer", "verdict", "reason"}
 
 JUDGE_SYSTEM_PROMPT = """You are a strict grading judge for open-ended question answering.
@@ -31,8 +35,10 @@ Grading rules:
 4. Mark "uncertain" if the prediction presents both the gold answer and a different alternative as co-equal answers, or is too ambiguous to decide.
 5. Ignore citation markers such as [ev_...] and ignore whether citations are correct; judge only the textual answer.
 6. For answer_type "claims", the gold answer is a list of required claims; mark "correct" only if the prediction entails all required claims, otherwise "incorrect".
-7. extracted_answer must be a short quote or paraphrase of the prediction's core answer (empty string if none).
-8. reason must be one or two concise sentences explaining the verdict.
+7. For answer_type "list", the gold answer is a list of items; mark "correct" if the prediction contains every gold item (allowing translation, added explanation, and merged or extra items from the same source), unless it contradicts a gold item.
+8. For answer_type "number" or "integer", extract the numeric answer from the prediction; mark "correct" if it matches the gold value within ordinary rounding (for example 18.3 vs 18.29), otherwise "incorrect".
+9. extracted_answer must be a short quote or paraphrase of the prediction's core answer (empty string if none).
+10. reason must be one or two concise sentences explaining the verdict.
 
 Return ONLY a JSON object with exactly these keys:
 {"extracted_answer": string, "verdict": "correct" | "incorrect" | "uncertain", "reason": string}
@@ -79,8 +85,18 @@ def _judge_payload(task: Mapping[str, Any], prediction: str) -> dict[str, Any]:
         "answer_type": spec["type"],
         "gold_answer": _gold_answer(task),
         "aliases": list(spec.get("aliases", [])),
+        "unit": spec.get("unit", ""),
         "prediction": prediction,
     }
+
+
+def _judgeable(answer_type: str, answer_row: Mapping[str, Any]) -> bool:
+    """哪些答案需要语义裁判：自由文本/claims、列表，以及解析失败的数值。"""
+    if answer_type in JUDGE_ALWAYS_TYPES:
+        return True
+    if answer_type in JUDGE_ON_PARSE_FAILURE_TYPES:
+        return str(answer_row.get("method") or "").endswith("parse_failed")
+    return False
 
 
 def judge_cache_key(
@@ -189,7 +205,7 @@ def judge_evaluation(
             result["status"] = "run_error"
             results.append(result)
             continue
-        if answer_type not in TEXT_LIKE_ANSWER_TYPES:
+        if not _judgeable(answer_type, row["answer"]):
             result["status"] = "skipped_non_text"
             results.append(result)
             continue
@@ -299,6 +315,12 @@ def _summarize(
     judge_errors = sum(row["status"] == "error" for row in rows)
     decided = deterministic_correct + judge_correct + judge_incorrect
     correct = deterministic_correct + judge_correct
+    # text 口径只数 text 题自己的正确数；不能把整数/数值/列表题的正确数算进分子。
+    text_like_correct = sum(row.get("correct") is True for row in text_like_rows)
+    judged_types = sorted({
+        row["answer_type"] for row in rows
+        if row["status"] in {"judged", "deterministic_correct"}
+    })
     return {
         "schema_version": JUDGE_SUMMARY_SCHEMA,
         "judge_model": judge_model,
@@ -313,6 +335,10 @@ def _summarize(
             for row in rows
         ),
         "non_text_tasks": sum(row["answer_type"] not in TEXT_LIKE_ANSWER_TYPES for row in rows),
+        "judge_scoped_tasks": sum(
+            row["status"] in {"judged", "deterministic_correct"} for row in rows
+        ),
+        "judged_answer_types": judged_types,
         "deterministic_exact_correct": deterministic_correct,
         "judge_correct": judge_correct,
         "judge_incorrect": judge_incorrect,
@@ -320,7 +346,10 @@ def _summarize(
         "judge_errors": judge_errors,
         "semantic_decided": decided,
         "semantic_accuracy_on_decided": (correct / decided) if decided else None,
-        "semantic_accuracy_on_text_tasks": (correct / len(text_like_rows)) if text_like_rows else None,
+        "text_like_correct": text_like_correct,
+        "semantic_accuracy_on_text_tasks": (
+            (text_like_correct / len(text_like_rows)) if text_like_rows else None
+        ),
         "judge_incorrect_rate_on_decided": (judge_incorrect / decided) if decided else None,
         "api_calls_this_run": api_calls,
         "cached_judgements": cached_judgements,

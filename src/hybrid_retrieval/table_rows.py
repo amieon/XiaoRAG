@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import hashlib
+import re
 from typing import Any, Iterable, Mapping, Sequence
 
 
@@ -19,6 +20,55 @@ TABLE_ROW_SCHEMA = "retrieval-table-row.v1"
 TABLE_ROW_ORIGIN = "table_row_cells"
 TABLE_ROW_DERIVATION = "derived_table_row_not_original_body"
 TABLE_STRUCTURE_SCHEMA = "table-structure.v1"
+TABLE_SEARCH_NORMALIZATION = "table_markup_v1"
+_TABLE_MARKUP_RE = re.compile(r"<(?:fcel|ecel|nl)>")
+_TABLE_CELL_SPLIT_RE = re.compile(r"<fcel>|<ecel>")
+
+
+def normalized_table_search_text(text: str) -> str | None:
+    """把 `<fcel>/<ecel>/<nl>` 表格标记改写成"表头：值"检索视图。
+
+    只用于检索文本（embedding_text），不改写 body_text，也不改变表格结构。
+    标记本身会变成 `fcel`/`ecel`/`nl` 之类的噪声 token，稀释 BM25 分数；
+    改写后与行级记录同一口径，父单元与行记录可以互相命中。
+    """
+    if not isinstance(text, str) or not _TABLE_MARKUP_RE.search(text):
+        return None
+    prefixes: list[str] = []
+    rows: list[list[str]] = []
+    for raw_row in text.split("<nl>"):
+        if not raw_row.strip():
+            continue
+        segments = _TABLE_CELL_SPLIT_RE.split(raw_row)
+        if not _TABLE_MARKUP_RE.search(raw_row):
+            prefixes.append(raw_row.strip())
+            continue
+        if not raw_row.lstrip().startswith(("<fcel>", "<ecel>")):
+            # 首个标记之前是同块正文（例如表格上方的图题），保留为前缀。
+            prefixes.append(segments[0].strip())
+            segments = segments[1:]
+        elif segments and not segments[0].strip():
+            # 行首就是标记时，split 会留下一个空前导段，不能当成第一列。
+            segments = segments[1:]
+        rows.append([segment.strip() for segment in segments])
+    if len(rows) < 2:
+        return None
+    headers = rows[0]
+    lines = [prefix for prefix in prefixes if prefix]
+    header_cells = [cell for cell in headers if cell]
+    if header_cells:
+        lines.append("表头：" + " | ".join(header_cells))
+    for row in rows[1:]:
+        parts: list[str] = []
+        for index, value in enumerate(row):
+            if not value:
+                continue
+            label = headers[index] if index < len(headers) and headers[index] else f"第{index + 1}列"
+            parts.append(f"{label}：{value}")
+        if parts:
+            lines.append("；".join(parts))
+    normalized = "\n".join(lines).strip()
+    return normalized or None
 
 
 def _text_hash(text: str) -> str:

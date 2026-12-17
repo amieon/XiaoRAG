@@ -54,6 +54,7 @@ def _read_chunks(path: Path) -> tuple[bytes, list[dict]]:
 def _export_chunks(
     raw: bytes, chunks: list[dict], *, security: dict, producer: str, output: Path,
     source_dir: Path, embedder=None, reuse_dirs: tuple[Path, ...] = (),
+    include_asset_inventory: bool = False,
 ) -> dict:
     result = adapt_structural_chunks(chunks, security=security, producer=producer)
     if not result["retrieval_units"] and not result["asset_units"]:
@@ -86,7 +87,9 @@ def _export_chunks(
     assets = result["asset_units"]
     # 派生检索视图在导出层一次性完成：图题代理与表格行都是检索单元的确定性派生，
     # 索引层只装配，不再重算。
-    asset_search, table_rows = derive_search_views(units, assets)
+    asset_search, table_rows = derive_search_views(
+        units, assets, include_inventory=include_asset_inventory,
+    )
     records = search_records(units, asset_search, table_rows)
     vectorization = {}
     # 纯资产且无题注的文档没有可编码文本；即使调用者提供了嵌入模型，也不能对空列表
@@ -111,6 +114,7 @@ def _export_chunks(
         "unit_count": len(result["retrieval_units"]), "parent_count": len(result["parents"]),
         "asset_unit_count": len(result["asset_units"]),
         "asset_search_count": len(asset_search),
+        "asset_inventory_performed": bool(include_asset_inventory),
         "table_row_count": len(table_rows),
         "search_record_count": len(records),
         "bm25_performed": bm25 is not None,
@@ -137,6 +141,7 @@ def _passed_integrity(chunks_path: Path) -> bool:
 def _export_batch(
     input_root: Path, security: dict, producer: str, output: Path, *,
     embedder=None, reuse_dirs: tuple[Path, ...] = (),
+    include_asset_inventory: bool = False,
 ) -> dict:
     input_root = input_root.resolve()
     output = output.resolve()
@@ -175,6 +180,7 @@ def _export_batch(
                 source_dir=chunks_path.parent, embedder=embedder,
                 # 本批次已导出的文档目录一并作为复用来源，跨文档相同正文只编码一次。
                 reuse_dirs=(*reuse_dirs, *exports),
+                include_asset_inventory=include_asset_inventory,
             )
         except ValueError as exc:
             if str(exc) != "no_nonempty_retrieval_units":
@@ -229,6 +235,10 @@ def main() -> None:
         "--reuse-vectors", action="append", default=[], type=Path, metavar="DIR",
         help="可重复；已有的导出目录或版本库根，命中内容寻址向量则复用而不重新编码",
     )
+    parser.add_argument(
+        "--asset-inventory", action="store_true",
+        help="额外导出资产清单检索记录（页码/类型/题注），供计数类问题使用",
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--batch-size", type=int, default=16)
     args = parser.parse_args()
@@ -260,6 +270,7 @@ def main() -> None:
             result = _export_batch(
                 args.input, security, args.producer, args.output,
                 embedder=embedder, reuse_dirs=reuse_dirs,
+                include_asset_inventory=args.asset_inventory,
             )
             merged = result["merge"]
             summary = {
@@ -286,6 +297,7 @@ def main() -> None:
             manifest = _export_chunks(
                 raw, chunks, security=security, producer=args.producer, output=args.output,
                 source_dir=args.input.parent, embedder=embedder, reuse_dirs=reuse_dirs,
+                include_asset_inventory=args.asset_inventory,
             )
             summary = {
                 "document_id": manifest["document_id"], "producer": manifest["producer"],

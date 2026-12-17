@@ -251,6 +251,7 @@ def run_document(
     _progress(f"preparing {source.name}")
     prepared = prepare_document(
         source, output_root, dpi=dpi, office_converter=office_converter, max_pages=max_pages,
+        pdf_native_blocks=config.pdf_native_blocks,
     )
     _progress(f"prepared {source.name}: visual_pages={prepared.get('page_count', 0)}")
     document_id = document_key_for_source(source)

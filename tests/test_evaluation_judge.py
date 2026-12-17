@@ -252,3 +252,58 @@ def test_judge_cache_key_changes_with_prediction_or_model():
     assert first == judge_cache_key(task, "a", judge_model="m1", base_url="http://x/v1/")
     assert first != judge_cache_key(task, "b", judge_model="m1", base_url="http://x/v1")
     assert first != judge_cache_key(task, "a", judge_model="m2", base_url="http://x/v1")
+
+
+def test_judge_covers_lists_and_unparsable_numbers():
+    tasks = [
+        _task("t-list", _spec("list", ["White", "10%"])),
+        _task("t-number", _spec("number", 18.29, unit="percent")),
+        _task("t-int-ok", _spec("integer", 8)),
+    ]
+    for task in tasks:
+        validate_eval_task(task)
+    runs = [
+        _run("t-list", "[\"Whites — 下降 10 个百分点\", \"10%\"]"),
+        _run("t-number", "about 18.3 percent of the whole population"),
+        _run("t-int-ok", "8"),
+    ]
+    client, calls = _client({"t-list": "correct", "t-number": "correct"})
+    rows, summary = judge_evaluation(
+        tasks, runs, client=client, judge_model="judge-test",
+        base_url="http://example.invalid/v1",
+    )
+    by_id = {row["task_id"]: row for row in rows}
+    # 列表答案在确定性匹配失败时交语义裁判。
+    assert by_id["t-list"]["status"] == "judged"
+    assert by_id["t-list"]["verdict"] == "correct"
+    # 数值答案只在确定性解析失败时交裁判。
+    assert by_id["t-number"]["status"] == "judged"
+    # 能确定性判定的整数仍然不调模型。
+    assert by_id["t-int-ok"]["status"] == "skipped_non_text"
+    assert [call["task_id"] for call in calls] == ["t-list", "t-number"]
+    assert calls[0]["answer_type"] == "list"
+    assert summary["judged_answer_types"] == ["list", "number"]
+    assert summary["judge_scoped_tasks"] == 2
+
+
+def test_text_accuracy_does_not_count_non_text_correct_answers():
+    tasks = [
+        _task("t-text", _spec("text", "HTML")),
+        _task("t-number", _spec("number", 18.29, unit="percent")),
+    ]
+    for task in tasks:
+        validate_eval_task(task)
+    runs = [
+        _run("t-text", "ages 18-29"),
+        _run("t-number", "about 18.3 percent of the whole population"),
+    ]
+    client, _ = _client({"t-text": "incorrect", "t-number": "correct"})
+    _, summary = judge_evaluation(
+        tasks, runs, client=client, judge_model="judge-test",
+        base_url="http://example.invalid/v1",
+    )
+    # 非 text 题判对不能抬高 text 口径：分子分母都只数 text 题。
+    assert summary["text_like_tasks"] == 1
+    assert summary["text_like_correct"] == 0
+    assert summary["semantic_accuracy_on_text_tasks"] == 0.0
+    assert summary["semantic_accuracy_on_decided"] == pytest.approx(1 / 2)

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from .assets import copy_materialized_assets
 from .bm25 import build_bm25, load_bm25, save_bm25
@@ -22,6 +22,8 @@ from .tokenizer import TOKENIZER_VERSION
 
 
 ASSET_SEARCH_SCHEMA = "retrieval-asset-search.v1"
+ASSET_INVENTORY_ORIGIN = "asset_inventory"
+ASSET_INVENTORY_DERIVATION = "derived_asset_inventory_not_original_body"
 CORPUS_SCHEMA = "search-corpus.v1"
 UNITS_FILE = "retrieval-units.jsonl"
 FACTS_FILE = "retrieval-facts.jsonl"
@@ -65,8 +67,56 @@ def write_jsonl(path: str | Path, records: Sequence[dict[str, Any]]) -> None:
     ), encoding="utf-8")
 
 
-def asset_search_records(assets: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """图题是带来源的文本代理，不改写图片空 body_text，也不编码无题注图片。"""
+def _asset_block_ids(asset: Mapping[str, Any]) -> list[str]:
+    ids: list[str] = []
+    for ref in asset.get("asset_refs") or []:
+        if isinstance(ref, dict) and isinstance(ref.get("block_id"), str) and ref["block_id"]:
+            if ref["block_id"] not in ids:
+                ids.append(ref["block_id"])
+    return ids
+
+
+def _asset_labels(asset: Mapping[str, Any]) -> list[str]:
+    labels: list[str] = []
+    for kind in asset.get("content_kinds") or []:
+        if isinstance(kind, str) and kind and kind not in labels:
+            labels.append(kind)
+    for entry in asset.get("block_metadata") or []:
+        if not isinstance(entry, dict):
+            continue
+        metadata = entry.get("metadata")
+        raw = metadata.get("raw_label") if isinstance(metadata, dict) else None
+        if isinstance(raw, str) and raw and raw not in labels:
+            labels.append(raw)
+    return labels
+
+
+def asset_inventory_text(asset: Mapping[str, Any], caption: str | None) -> str:
+    """资产清单检索文本：只由页码、类型标签与显式题注拼出，不描述图片内容。
+
+    计数类问题（"全文有多少张图/表/照片"）需要一份可检索的资产清单；
+    清单本身是派生视图，不是原文，回答器不得把它当逐字引用。
+    """
+    pages = [page for page in asset.get("page_numbers") or [] if type(page) is int]
+    if pages:
+        page_text = "page " + ",".join(str(page) for page in sorted(set(pages)))
+    else:
+        page_text = "page unknown"
+    labels = _asset_labels(asset)
+    type_text = " ".join(labels) if labels else "unknown"
+    caption_text = caption.strip() if isinstance(caption, str) and caption.strip() else "none"
+    return f"asset inventory: {page_text}; type {type_text}; caption: {caption_text}"
+
+
+def asset_search_records(
+    assets: Sequence[dict[str, Any]], *, include_inventory: bool = False,
+) -> list[dict[str, Any]]:
+    """图题与资产清单都是带来源的文本代理，不改写图片空 body_text。
+
+    `include_inventory` 默认关闭：仓库既有约定是不给无题注图片编码任何文本。
+    计数类问题需要"全文有多少图/表/照片"时由导出方显式开启清单记录；
+    清单只含页码、类型标签与显式题注，不描述图片内容，并标记为派生视图。
+    """
     result = []
     for asset in assets:
         if asset.get("schema_version") != "retrieval-asset.v1":
@@ -76,35 +126,69 @@ def asset_search_records(assets: Sequence[dict[str, Any]]) -> list[dict[str, Any
             raise ValueError("corpus_asset_unit_id_required")
         if not isinstance(asset.get("asset_refs"), list) or not asset["asset_refs"]:
             raise ValueError("corpus_asset_refs_required")
+        context = asset.get("context_prefix", "")
+        if not isinstance(context, str):
+            raise ValueError("corpus_asset_context_prefix_requires_string")
         search_text = asset.get("search_text")
         if search_text is None:
             if asset.get("search_text_indexed") is True:
                 raise ValueError("corpus_asset_search_text_missing")
+        else:
+            if not isinstance(search_text, str) or not search_text.strip():
+                raise ValueError("corpus_asset_search_text_must_be_nonempty")
+            sources = asset.get("search_text_sources")
+            if asset.get("search_text_origin") != "explicit_caption" or not isinstance(sources, list) or not sources:
+                raise ValueError("corpus_asset_search_text_requires_explicit_caption_provenance")
+            if any(not isinstance(source, dict) or not source.get("caption_block_id") for source in sources):
+                raise ValueError("corpus_asset_caption_source_invalid")
+            embedding_text = context + ("\n\n" if context else "") + search_text.strip()
+            result.append({
+                "schema_version": ASSET_SEARCH_SCHEMA,
+                "unit_id": asset_id + ":caption",
+                "asset_unit_id": asset_id,
+                "source_unit_id": asset.get("unit_id"),
+                "document_id": asset.get("document_id"),
+                "parent_id": asset.get("parent_id"),
+                "source_parent_id": asset.get("source_parent_id"),
+                "embedding_text": embedding_text,
+                "body_text": asset.get("body_text", ""),
+                "search_text": search_text.strip(),
+                "search_text_origin": "explicit_caption",
+                "search_text_sources": sources,
+                "title_path": asset.get("title_path", []),
+                "clause_path": asset.get("clause_path", []),
+                "source_refs": asset.get("source_refs", []),
+                "page_numbers": asset.get("page_numbers", []),
+                "security": asset.get("security"),
+                "asset_refs": asset["asset_refs"],
+                "content_kinds": asset.get("content_kinds", []),
+                "quality_status": asset.get("quality_status", "unknown"),
+                "quality": asset.get("quality"),
+                "page_contexts": asset.get("page_contexts", []),
+                # 与 units／表格行一样按 embedding_text 计算，供内容寻址向量绑定与索引装配复核。
+                "content_hash": text_content_hash(embedding_text),
+            })
+        if not include_inventory:
             continue
-        if not isinstance(search_text, str) or not search_text.strip():
-            raise ValueError("corpus_asset_search_text_must_be_nonempty")
-        sources = asset.get("search_text_sources")
-        if asset.get("search_text_origin") != "explicit_caption" or not isinstance(sources, list) or not sources:
-            raise ValueError("corpus_asset_search_text_requires_explicit_caption_provenance")
-        if any(not isinstance(source, dict) or not source.get("caption_block_id") for source in sources):
-            raise ValueError("corpus_asset_caption_source_invalid")
-        context = asset.get("context_prefix", "")
-        if not isinstance(context, str):
-            raise ValueError("corpus_asset_context_prefix_requires_string")
-        embedding_text = context + ("\n\n" if context else "") + search_text.strip()
+        inventory_text = asset_inventory_text(asset, search_text if isinstance(search_text, str) else None)
+        inventory_embedding = inventory_text
         result.append({
             "schema_version": ASSET_SEARCH_SCHEMA,
-            "unit_id": asset_id + ":caption",
+            "unit_id": asset_id + ":inventory",
             "asset_unit_id": asset_id,
             "source_unit_id": asset.get("unit_id"),
             "document_id": asset.get("document_id"),
             "parent_id": asset.get("parent_id"),
             "source_parent_id": asset.get("source_parent_id"),
-            "embedding_text": embedding_text,
-            "body_text": asset.get("body_text", ""),
-            "search_text": search_text.strip(),
-            "search_text_origin": "explicit_caption",
-            "search_text_sources": sources,
+            "embedding_text": inventory_embedding,
+            "body_text": "",
+            "search_text": inventory_text,
+            "search_text_origin": ASSET_INVENTORY_ORIGIN,
+            "search_text_sources": [
+                {"type": ASSET_INVENTORY_ORIGIN, "block_id": block_id}
+                for block_id in _asset_block_ids(asset)
+            ],
+            "derivation": ASSET_INVENTORY_DERIVATION,
             "title_path": asset.get("title_path", []),
             "clause_path": asset.get("clause_path", []),
             "source_refs": asset.get("source_refs", []),
@@ -115,17 +199,20 @@ def asset_search_records(assets: Sequence[dict[str, Any]]) -> list[dict[str, Any
             "quality_status": asset.get("quality_status", "unknown"),
             "quality": asset.get("quality"),
             "page_contexts": asset.get("page_contexts", []),
-            # 与 units／表格行一样按 embedding_text 计算，供内容寻址向量绑定与索引装配复核。
-            "content_hash": text_content_hash(embedding_text),
+            "content_hash": text_content_hash(inventory_embedding),
         })
     return result
 
 
 def derive_search_views(
     units: Sequence[dict[str, Any]], assets: Sequence[dict[str, Any]] | None = None,
+    *, include_inventory: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """由检索单元与资产记录派生图题代理与表格行记录；两者都是纯函数派生。"""
-    return asset_search_records(list(assets or [])), table_row_records(units)
+    return (
+        asset_search_records(list(assets or []), include_inventory=include_inventory),
+        table_row_records(units),
+    )
 
 
 def search_records(
@@ -247,6 +334,7 @@ def prepare_search_corpus(
     asset_root: str | Path | None = None,
     units_file: str = UNITS_FILE,
     reuse_dirs: Sequence[str | Path] = (),
+    include_asset_inventory: bool = False,
 ) -> dict[str, Any]:
     """把检索单元加工成可建索引的语料目录；导出脚本与测试共用同一入口。
 
@@ -260,7 +348,9 @@ def prepare_search_corpus(
         if asset_root is None:
             raise ValueError("corpus_asset_root_required_for_materialized_files")
         copy_materialized_assets(assets, asset_root, output)
-    asset_search, table_rows = derive_search_views(units, assets)
+    asset_search, table_rows = derive_search_views(
+        units, assets, include_inventory=include_asset_inventory,
+    )
     records = search_records(units, asset_search, table_rows)
     vectorization: dict[str, Any] = {}
     vectorization_performed = embedder is not None and bool(records)
@@ -277,6 +367,7 @@ def prepare_search_corpus(
         "schema_version": CORPUS_SCHEMA,
         "unit_count": len(units), "parent_count": len(parents),
         "asset_unit_count": len(assets), "asset_search_count": len(asset_search),
+        "asset_inventory_performed": bool(include_asset_inventory),
         "table_row_count": len(table_rows), "search_record_count": len(records),
         "bm25_performed": bm25 is not None,
         "embedding_field": "embedding_text",
