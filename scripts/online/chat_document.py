@@ -204,6 +204,7 @@ def main() -> int:
             service=service, principals=set(args.principal), planner=planner,
             reviewer=EvidenceReviewer(
                 client, max_tokens=args.reviewer_max_tokens, response_format=response_format,
+                guardrails=guardrails,
             ),
             answerer=EvidenceAnswerer(
                 client, max_tokens=args.answer_max_tokens, response_format=response_format,

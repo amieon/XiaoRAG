@@ -21,6 +21,7 @@ from document_identity import DOCUMENT_IDENTITY_SCHEME, document_key_for_source
 from .cdc import split_cdc
 from .model import normalize_document, unique_refs
 from .prepare import prepare_document
+from .visual_context import attach_visual_context
 
 
 CLAUSE_RE = re.compile(r"^第\s*([0-9一二三四五六七八九十百千万零〇两]+)\s*条(?:\s|$|[：:，,。])")
@@ -612,6 +613,10 @@ def chunk_document(
             children.append(child)
         parents.append(parent)
 
+    # 纯图/表块只有表头与数字时，检索词常在图题里；补同页紧邻上方的题注／标题，
+    # 写入 context_prefix（随之进入 text、embedding_text 与 BM25）。
+    visual_context_count = attach_visual_context(children)
+
     blocks = normalize_document(ir)
     expected = {ref["block_id"] for ref in unique_refs(prepared["blocks"])}
     represented = {ref["block_id"] for parent in parents for ref in parent["source_refs"]}
@@ -634,6 +639,7 @@ def chunk_document(
         "represented_source_body_block_count": len(expected & represented),
         "missing_source_block_count": len(missing), "parent_count": len(parents),
         "child_count": len(children),
+        "visual_context_child_count": visual_context_count,
         "proposed_cross_page_table_count": len(prepared["proposed_relations"]),
         "proposed_cross_page_paragraph_count": len(prepared["proposed_paragraph_relations"]),
         "cross_page_auto_accepted_count": sum(

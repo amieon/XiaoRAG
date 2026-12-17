@@ -32,6 +32,7 @@ src/doc_chunking/
   relations.py            # 保守生成跨页表格 proposed 候选，不自动接受或合并
   cross_page_paragraphs.py # 跨页段落续接候选：确定性多信号打分与 high／medium／none 分档
   engine.py               # 章节树 groups → parent/child，CDC 映射原块及列表条款约束
+  visual_context.py       # 纯图/表块补同页相邻图题、表题或最近标题，写入 context_prefix
   validation.py           # 父子关系、正文切片、来源与字符区间硬校验
   config.json             # 前处理、格式通道、CDC 尺寸与跨页自动接受策略
 src/knowledge_extraction/

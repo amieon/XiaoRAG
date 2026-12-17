@@ -692,6 +692,44 @@ def integrated_engine(transport, **options):
     )
 
 
+def test_reviewer_requires_complete_comparison_and_replan_uses_runtime_budget():
+    guardrails = PlanGuardrails(
+        max_top_k=20, max_candidate_k=50, max_context_budget_chars=20000,
+    )
+    transport = QueueTransport(model_response({
+        "schema_version": "evidence-review.v1",
+        "status": "need_more",
+        "reason": "只看到 18-29 一个子群体的增幅，缺少完整对比表",
+        "clarification": "",
+        "query": "完整对比表",
+        "task_type": "generic",
+        "document_ids": [],
+        "new_evidence_groups": [{
+            "group_id": "g1", "query": "完整对比表", "required": True,
+            "document_ids": [], "depends_on": [],
+            "min_evidence_count": 1, "min_document_count": 1, "refill_queries": [],
+        }],
+        "limits": {
+            "top_k": 10, "candidate_k": 50, "rrf_k": 60,
+            "dense_weight": 1.0, "bm25_weight": 1.0,
+            "max_refill_rounds": 2, "context_budget_chars": 12000,
+        },
+    }))
+    reviewer = EvidenceReviewer(fake_client(transport), guardrails=guardrails)
+    result = reviewer.review(
+        "哪个子群体增幅最大？", [], {"evidence": [], "conflicts": []}, [],
+        budget=ModelCallBudget(max_calls=3, max_tokens=30000),
+    )
+    prompt = transport.payloads[0]["messages"][0]["content"]
+    assert "比较完整性" in prompt
+    assert "不得以“已见证据中的最大值”判 ready" in prompt
+    assert "top_k=20" in prompt and "context_budget_chars=20000" in prompt
+    assert result["status"] == "need_more"
+    assert result["limits"]["top_k"] == 20
+    assert result["limits"]["context_budget_chars"] == 20000
+    assert result["limits"]["candidate_k"] == 50
+
+
 def test_real_planner_reviewer_answerer_classes_run_as_one_controlled_turn():
     transport = IntegrationTransport()
     result = integrated_engine(transport).run_turn("集成问题", {"summary": "", "recent_turns": []})

@@ -112,8 +112,8 @@ run_parser
 切块已完成时，导出检索单元。以下变量仅为示例，输出目录必须是新的空目录：
 
 ```powershell
-$buildRoot = "var\mmlong-dev-30-build-v9-adaptive"
-$retrievalDir = Join-Path $buildRoot "retrieval-final"
+$buildRoot = "var\mmlong-dev-30-build-v10-visual"
+$retrievalDir = Join-Path $buildRoot "retrieval"
 $indexDir = Join-Path $buildRoot "unit-index"
 ```
 
@@ -201,12 +201,12 @@ $env:XIAORAG_LLM_API_KEY = $env:DEEPSEEK_API_KEY
   --direct-plan `
   --max-replan-rounds 1 `
   --max-refill-rounds 2 `
-  --max-top-k 10 `
+  --max-top-k 20 `
   --max-candidate-k 50 `
-  --max-context-budget-chars 12000 `
-  --evidence-view-chars 12000 `
-  --max-model-tokens 60000 `
-  --reviewer-max-tokens 4096 `
+  --max-context-budget-chars 20000 `
+  --evidence-view-chars 20000 `
+  --max-model-tokens 160000 `
+  --reviewer-max-tokens 8192 `
   --answer-max-tokens 1600 `
   --concise-answers
 ```
@@ -214,10 +214,11 @@ $env:XIAORAG_LLM_API_KEY = $env:DEEPSEEK_API_KEY
 参数含义：
 
 - `--accept-quality unknown`：显式允许未标质量的导出单元进入本次实验，不把它们改标为 `pass`；混合质量状态需重复传 `--accept-quality`。
-- `--direct-plan`：首计划不调用规划 LLM，固定为单组 semantic 检索。
+- `--direct-plan`：首计划不调用规划 LLM，固定为单组 semantic 检索；`top_k` 直接用 `--max-top-k`（不再写死 10）。
+- `--max-top-k 20`／`--max-context-budget-chars 20000`／`--evidence-view-chars 20000`：图题补上下文后的小表格块仍排在 12–18 名，三者要一起放大；Reviewer 的 `need_more` 补检固定按运行时上限执行。token 总预算也随之从 60000 提到 160000：20k 上下文下 Reviewer 两轮复核加回答单题已实测消耗 67k（80k 仍会在回答前触发 `model_token_budget_exceeded_before_call`）。
+- 索引需用带视觉上下文的切块重建（`context_prefix` 里多了同页相邻的图题／表题／最近标题）；旧索引没有这段文字，放大预算也不会把金标表块拉上来。
 - `--max-replan-rounds 1`：允许 Reviewer 在缺证据时生成并执行一次新计划；设为 0 曾导致正确补检请求被截断。
-- `--max-model-tokens 60000`：每题全部模型调用的累计预算，不是单次上下文长度。
-- `--reviewer-max-tokens 4096`：Reviewer 单次输出上限；`1600` 曾在复杂 review 上出现 `finish_reason='length'`。
+- `--reviewer-max-tokens 8192`：Reviewer 单次输出上限；`1600` 曾在复杂 review 上出现 `finish_reason='length'`，`4096` 在 `deepseek-flash` 开思考时也会被 reasoning 吃光、返回空 `content`（`chat_model_response_content_empty:finish_reason='length'`），所以留到 8192。
 - `--answer-max-tokens 1600`：Answerer 单次输出上限。
 - `--concise-answers`：启用按答案类型区分的简洁输出。
 
@@ -236,12 +237,12 @@ $env:XIAORAG_LLM_API_KEY = $env:DEEPSEEK_API_KEY
   --direct-plan `
   --max-replan-rounds 1 `
   --max-refill-rounds 2 `
-  --max-top-k 10 `
+  --max-top-k 20 `
   --max-candidate-k 50 `
-  --max-context-budget-chars 12000 `
-  --evidence-view-chars 12000 `
-  --max-model-tokens 60000 `
-  --reviewer-max-tokens 4096 `
+  --max-context-budget-chars 20000 `
+  --evidence-view-chars 20000 `
+  --max-model-tokens 160000 `
+  --reviewer-max-tokens 8192 `
   --answer-max-tokens 1600 `
   --concise-answers
 ```

@@ -113,6 +113,19 @@ def test_direct_planner_builds_valid_bounded_plan_without_model_call():
     assert plan["limits"]["max_refill_rounds"] == 1
 
 
+def test_direct_planner_uses_runtime_max_top_k_without_hardcoded_ten():
+    planner = DirectQueryPlanner(
+        object(), task(), PlanGuardrails(
+            max_top_k=20, max_candidate_k=50,
+            max_context_budget_chars=20000, max_refill_rounds=2,
+        ),
+    )
+    plan = planner.plan("问题", {}, budget=None)
+    assert plan["limits"]["top_k"] == 20
+    assert plan["limits"]["candidate_k"] == 50
+    assert plan["limits"]["context_budget_chars"] == 20000
+
+
 def test_concise_answer_instruction_uses_type_but_not_gold_value():
     instruction = _answer_output_instruction(task())
     assert "最短充分" in instruction

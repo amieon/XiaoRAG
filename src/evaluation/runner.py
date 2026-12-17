@@ -191,7 +191,8 @@ class DirectQueryPlanner:
         self.guardrails = guardrails
 
     def plan(self, question: str, history: Mapping[str, Any], *, budget: Any) -> dict[str, Any]:
-        top_k = min(10, self.guardrails.max_top_k)
+        # 直接基线不调用规划模型，直接用满运行时允许的检索预算（不再写死 top_k=10）。
+        top_k = min(self.guardrails.max_top_k, self.guardrails.max_candidate_k)
         candidate_k = min(max(top_k, 50), self.guardrails.max_candidate_k)
         plan = build_query_plan(
             question, task_type="semantic",
@@ -230,6 +231,7 @@ def _engine_for_task(
         planner=planner,
         reviewer=EvidenceReviewer(
             client, max_tokens=config["reviewer_max_tokens"], response_format=response_format,
+            guardrails=guardrails,
         ),
         answerer=EvidenceAnswerer(
             client, max_tokens=config["answer_max_tokens"], response_format=response_format,

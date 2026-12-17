@@ -259,6 +259,7 @@ record_type=fact 的内容是源知识单元的派生事实而非逐字原文；
 status 只能是 ready、need_more、clarify、impossible：
 ready=可以回答；need_more=仍需新文档证据；clarify=必须先向用户澄清；impossible=在现有范围内无法继续。
 reason 必填。need_more 时必须给独立 query 和 new_evidence_groups，task_type 可用 generic。
+比较完整性：问题要求最大、最小、最多、最高、最早、排名、唯一候选或完整比较（包括 which/who/most/best/least/first 等表述）时，ready 前必须确认证据覆盖了全部需要比较的候选对象或完整对比表／清单；只看到某一个或部分候选的数值，不得以“已见证据中的最大值”判 ready，应判 need_more 并要求补检完整对比表或全部候选对象。
 新组是新计划内部的证据需求，不得依赖旧计划 group_id；不得重复已有查询，不得根据检索分数判断正确性。
 ready、impossible 不需要 new_evidence_groups；clarify 必须给 clarification。
 不要输出自然语言答案、principals、凭证、索引路径、decision 或额外字段。只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。
@@ -315,19 +316,26 @@ need_more 时严格采用以下字段形状，查询文字和证据组按实际�
 class EvidenceReviewer:
     def __init__(
         self, client: OpenAICompatibleChatClient, *, max_tokens: int = 2400,
-        response_format: bool = True,
+        response_format: bool = True, guardrails: PlanGuardrails | None = None,
     ) -> None:
         self.client = client
         self.max_tokens = max_tokens
         self.response_format = response_format
+        self.guardrails = guardrails
+        self.system_prompt = REVIEWER_SYSTEM_PROMPT + (
+            "\n运行时检索预算（need_more 补检会按此执行，仍须输出 limits 字段）："
+            f"top_k={guardrails.max_top_k}，candidate_k={guardrails.max_candidate_k}，"
+            f"context_budget_chars={guardrails.max_context_budget_chars}。"
+            if guardrails is not None else ""
+        )
 
     def review(
         self, question: str, contexts: Sequence[Mapping[str, Any]],
         evidence_view: Mapping[str, Any], previous_reviews: Sequence[Mapping[str, Any]],
         *, budget: ModelCallBudget,
     ) -> dict[str, Any]:
-        return complete_json(
-            self.client, system_prompt=REVIEWER_SYSTEM_PROMPT,
+        review = complete_json(
+            self.client, system_prompt=self.system_prompt,
             payload={
                 "question": question,
                 "contexts": context_review_view(contexts),
@@ -337,6 +345,21 @@ class EvidenceReviewer:
             validator=validate_evidence_review, budget=budget,
             max_tokens=self.max_tokens, response_format=self.response_format,
         )
+        if self.guardrails is not None and review["status"] == "need_more":
+            # 补检是为了找回上一轮漏掉的证据；固定用满运行时检索预算，
+            # 避免模型沿用提示词示例里的 top_k=10 / context=12000 再次漏检。
+            limits = dict(review.get("limits") or {})
+            top_k = self.guardrails.max_top_k
+            limits.update({
+                "top_k": top_k,
+                "candidate_k": min(
+                    max(top_k, limits.get("candidate_k") or 0, 50),
+                    self.guardrails.max_candidate_k,
+                ),
+                "context_budget_chars": self.guardrails.max_context_budget_chars,
+            })
+            review["limits"] = limits
+        return review
 
 
 def plan_from_review(review: Mapping[str, Any], original_question: str) -> dict[str, Any]:
