@@ -156,6 +156,7 @@ scripts/
     run_xiaorag.py                # 本地 BM25 真实检索／在线回答，逐题生成 eval-run.v1
     score_run.py                  # 离线答案／Page Recall 评分，输出逐题与分桶汇总
     # 协议、指标口径、运行记录示例与当前边界见 docs/评测-统一任务与页级证据.md
+    # MMLong 实跑命令、排错历史、提示词位置与当前遗留问题见 docs/评测-MMLongBench本地运行排错与实验记录.md
 config/
   parser.json             # 路由、识别和并行参数
   knowledge_extraction.json # 通用提取器选择、按需上下文与 queue 预算，默认规则模式

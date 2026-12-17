@@ -175,7 +175,10 @@ def _answer_output_instruction(task: Mapping[str, Any]) -> str:
     }[kind]
     return (
         "本次是结构化答案评测。在 answer_mode=answered 时，" + specific
-        + "仍须在末尾追加真实 [evidence_id] 引用；answer_mode=partial 时保持简短并说明必要缺口。"
+        + "仍须追加真实 [evidence_id] 引用。"
+        "answer_mode=partial 时必须以“证据不足，无法确定”开头并简短说明缺口；"
+        "若问题要求最大、最高、排名或完整比较，而证据未覆盖全部必要比较对象，"
+        "不得给出确定答案、名次或唯一候选，也不得把当前唯一可见候选当成第一名。"
     )
 
 

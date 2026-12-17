@@ -116,6 +116,7 @@ def test_direct_planner_builds_valid_bounded_plan_without_model_call():
 def test_concise_answer_instruction_uses_type_but_not_gold_value():
     instruction = _answer_output_instruction(task())
     assert "最短充分" in instruction
+    assert "不得给出确定答案、名次或唯一候选" in instruction
     assert "HTML" not in instruction
     assert "HyperText" not in instruction
 
