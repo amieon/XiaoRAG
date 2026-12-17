@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from evaluation.io import jsonl_bytes, read_json, read_jsonl
 from evaluation.runner import (
+    DirectQueryPlanner,
     LocalBm25TaskSession,
     _answer_output_instruction,
     _preflight_eligible_candidate,
@@ -21,6 +22,7 @@ from evaluation.runner import (
     run_xiaorag_evaluation,
 )
 from evaluation.tasks import validate_eval_tasks
+from online import PlanGuardrails
 from test_evaluation_foundation import task
 
 
@@ -92,6 +94,23 @@ def test_local_bm25_session_records_actual_returned_page_ranks():
     assert result == hits
     assert search.call_args.kwargs["top_k"] == 20
     assert [(row["page_number"], row["rank"]) for row in session.observations] == [(3, 1), (5, 1)]
+
+
+def test_direct_planner_builds_valid_bounded_plan_without_model_call():
+    planner = DirectQueryPlanner(
+        object(), task(), PlanGuardrails(
+            max_top_k=10, max_candidate_k=50,
+            max_context_budget_chars=8000, max_refill_rounds=1,
+        ),
+    )
+    plan = planner.plan("问题", {}, budget=None)
+    assert plan["task_type"] == "semantic"
+    assert plan["document_ids"] == ["doc_test"]
+    assert len(plan["evidence_groups"]) == 1
+    assert plan["limits"]["top_k"] == 10
+    assert plan["limits"]["candidate_k"] == 50
+    assert plan["limits"]["context_budget_chars"] == 8000
+    assert plan["limits"]["max_refill_rounds"] == 1
 
 
 def test_concise_answer_instruction_uses_type_but_not_gold_value():

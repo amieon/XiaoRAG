@@ -14,6 +14,7 @@ from online import (
     EvidenceTaskService,
     PlanGuardrails,
     QueryPlanner,
+    build_query_plan,
     fingerprint_index,
 )
 
@@ -178,6 +179,29 @@ def _answer_output_instruction(task: Mapping[str, Any]) -> str:
     )
 
 
+class DirectQueryPlanner:
+    """显式评测基线：首计划不调用 LLM，只建立单组语义检索。"""
+
+    def __init__(self, client: Any, task: Mapping[str, Any], guardrails: PlanGuardrails) -> None:
+        self.client = client
+        self.task = task
+        self.guardrails = guardrails
+
+    def plan(self, question: str, history: Mapping[str, Any], *, budget: Any) -> dict[str, Any]:
+        top_k = min(10, self.guardrails.max_top_k)
+        candidate_k = min(max(top_k, 50), self.guardrails.max_candidate_k)
+        plan = build_query_plan(
+            question, task_type="semantic",
+            document_ids=[row["document_id"] for row in self.task["documents"]],
+            limits={
+                "top_k": top_k, "candidate_k": candidate_k,
+                "max_refill_rounds": self.guardrails.max_refill_rounds,
+                "context_budget_chars": self.guardrails.max_context_budget_chars,
+            },
+        )
+        return self.guardrails.constrain(plan)
+
+
 def _engine_for_task(
     *, service: EvidenceTaskService, client: Any, task: Mapping[str, Any], config: Mapping[str, Any],
 ) -> AdaptiveChatEngine:
@@ -191,12 +215,16 @@ def _engine_for_task(
     )
     response_format = config["response_format"]
     chat = config["chat"]
-    return AdaptiveChatEngine(
-        service=service, principals=set(config["principals"]),
-        planner=QueryPlanner(
+    planner = (
+        DirectQueryPlanner(client, task, guardrails) if config.get("direct_plan")
+        else QueryPlanner(
             client, guardrails=guardrails, max_tokens=config["planner_max_tokens"],
             response_format=response_format,
-        ),
+        )
+    )
+    return AdaptiveChatEngine(
+        service=service, principals=set(config["principals"]),
+        planner=planner,
         reviewer=EvidenceReviewer(
             client, max_tokens=config["reviewer_max_tokens"], response_format=response_format,
         ),
