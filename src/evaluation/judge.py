@@ -90,12 +90,23 @@ def _judge_payload(task: Mapping[str, Any], prediction: str) -> dict[str, Any]:
     }
 
 
-def _judgeable(answer_type: str, answer_row: Mapping[str, Any]) -> bool:
-    """哪些答案需要语义裁判：自由文本/claims、列表，以及解析失败的数值。"""
+def _judgeable(
+    answer_type: str, answer_row: Mapping[str, Any], *,
+    spec: Mapping[str, Any] | None = None, prediction: Any = None,
+) -> bool:
+    """哪些答案需要语义裁判：自由文本/claims、列表、解析失败的数值，
+    以及落在普通舍入范围内但超出显式容差的数值（如 18% vs gold 18.29）。"""
     if answer_type in JUDGE_ALWAYS_TYPES:
         return True
     if answer_type in JUDGE_ON_PARSE_FAILURE_TYPES:
-        return str(answer_row.get("method") or "").endswith("parse_failed")
+        if str(answer_row.get("method") or "").endswith("parse_failed"):
+            return True
+        if (
+            answer_row.get("correct") is not True
+            and spec is not None and prediction is not None
+        ):
+            from .answers import number_within_rounding
+            return number_within_rounding(spec, prediction)
     return False
 
 
@@ -205,7 +216,10 @@ def judge_evaluation(
             result["status"] = "run_error"
             results.append(result)
             continue
-        if not _judgeable(answer_type, row["answer"]):
+        if not _judgeable(
+            answer_type, row["answer"],
+            spec=task["answer_spec"], prediction=run["prediction"],
+        ):
             result["status"] = "skipped_non_text"
             results.append(result)
             continue

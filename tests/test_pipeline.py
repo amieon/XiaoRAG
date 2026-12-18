@@ -100,8 +100,9 @@ class PipelineTests(unittest.TestCase):
             output_dir=output,
         )
         self.assertEqual(len(backend.text_calls), 1)
-        self.assertEqual(backend.vlm_queries, ["Formula Recognition:"])
-        self.assertEqual([block.text for block in result.page.blocks], ["light-0", "E=mc^2", ""])
+        # image/figure 区域不再跳过识别：回落 "OCR:" 走 VLM，图内文字进入正文
+        self.assertEqual(backend.vlm_queries, ["Formula Recognition:", "OCR:"])
+        self.assertEqual([block.text for block in result.page.blocks], ["light-0", "E=mc^2", "vlm-text"])
         self.assertEqual(
             [block.block_type for block in result.page.blocks],
             ["paragraph", "formula", "figure"],
@@ -109,9 +110,12 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result.page.blocks[0].confidence, 0.85)
         self.assertEqual(result.page.blocks[0].source.engine, "paddleocr")
         self.assertEqual(result.page.blocks[1].source.engine, "paddleocr_vl")
-        self.assertEqual(result.page.blocks[2].source.engine, "layout_detection")
-        self.assertEqual(result.page.blocks[2].confidence, 0.88)
+        self.assertEqual(result.page.blocks[2].source.engine, "paddleocr_vl")
+        # VLM 结果没有行级置信度，不再回落到 layout score
+        self.assertIsNone(result.page.blocks[2].confidence)
         self.assertTrue((output / "page.md").is_file())
+        # 图块识别文本必须写入 Markdown 导出，不能再被 figure 分支吞掉
+        self.assertIn("vlm-text", (output / "page.md").read_text(encoding="utf-8"))
         self.assertTrue((output / "layout.json").is_file())
         self.assertEqual(len(list((output / "assets").glob("*.png"))), 3)
         document = DocumentIR(document_id="doc_test", pages=[result.page])

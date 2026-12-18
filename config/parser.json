@@ -15,14 +15,42 @@
   "max_new_tokens": 4096,
   "vlm_oom_retries": 2,
   "save_region_images": true,
-  "drop_layout_labels": ["reference"],
-  "figure_labels": ["image", "header_image", "footer_image", "figure"],
-  "markdown_ignore_labels": ["number", "footnote", "header", "header_image", "footer", "footer_image", "aside_text"],
-  "ocr_pixel_limits": [112896, 1003520],
-  "table_pixel_limits": [112896, 1003520],
-  "formula_pixel_limits": [112896, 1003520],
-  "chart_pixel_limits": [112896, 1003520],
-  "seal_pixel_limits": [112896, 1003520],
+  "drop_layout_labels": [
+    "reference"
+  ],
+  "figure_labels": [
+    "header_image",
+    "footer_image"
+  ],
+  "markdown_ignore_labels": [
+    "number",
+    "footnote",
+    "header",
+    "header_image",
+    "footer",
+    "footer_image",
+    "aside_text"
+  ],
+  "ocr_pixel_limits": [
+    112896,
+    1003520
+  ],
+  "table_pixel_limits": [
+    112896,
+    1003520
+  ],
+  "formula_pixel_limits": [
+    112896,
+    1003520
+  ],
+  "chart_pixel_limits": [
+    112896,
+    1003520
+  ],
+  "seal_pixel_limits": [
+    112896,
+    1003520
+  ],
   "cpu_workers": 0,
   "gpu_workers": 0,
   "max_gpu_workers": 4,

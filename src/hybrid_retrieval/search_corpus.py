@@ -91,19 +91,89 @@ def _asset_labels(asset: Mapping[str, Any]) -> list[str]:
     return labels
 
 
-def asset_inventory_text(asset: Mapping[str, Any], caption: str | None) -> str:
+VISUAL_ASSET_KINDS = ("image", "chart", "table", "figure", "seal")
+CAPTION_BLOCK_KINDS = frozenset({
+    "caption", "figure_title", "table_title", "figure_caption", "table_caption",
+    "image_title", "image_caption", "chart_title", "chart_caption",
+})
+
+
+def _entry_labels(entry: Mapping[str, Any]) -> set[str]:
+    metadata = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+    values = (entry.get("kind"), entry.get("native_kind"), metadata.get("raw_label"))
+    return {str(value).lower() for value in values if isinstance(value, str) and value}
+
+
+def visual_asset_entries(asset: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """从资产块的 block_metadata／asset_refs 里挑出真正的视觉资产块。
+
+    资产单元是按 child chunk 生成的，文本块也带页面截图，所以旧清单会把
+    正文块一起算成资产。这里只保留 image/chart/table/figure/seal 块，
+    并解析每个块自己的页码；一张图一个清单条目，不再按 chunk 合并计数。
+    """
+    refs: dict[str, dict[str, Any]] = {}
+    for ref in asset.get("asset_refs") or []:
+        if isinstance(ref, dict) and isinstance(ref.get("block_id"), str):
+            refs.setdefault(ref["block_id"], ref)
+    block_meta: dict[str, Mapping[str, Any]] = {}
+    for entry in asset.get("block_metadata") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("block_id"), str):
+            block_meta[entry["block_id"]] = entry
+    page_by_block: dict[str, int] = {}
+    for ref in asset.get("source_refs") or []:
+        if (
+            isinstance(ref, dict) and isinstance(ref.get("block_id"), str)
+            and type(ref.get("page_number")) is int
+        ):
+            page_by_block.setdefault(ref["block_id"], ref["page_number"])
+    fallback_pages = [p for p in asset.get("page_numbers") or [] if type(p) is int]
+    entries: list[dict[str, Any]] = []
+    for block_id, ref in refs.items():
+        labels = _entry_labels(block_meta.get(block_id, {}))
+        if isinstance(ref.get("kind"), str):
+            labels.add(ref["kind"].lower())
+        kind = next((label for label in VISUAL_ASSET_KINDS if label in labels), None)
+        if kind is None:
+            continue
+        page = page_by_block.get(block_id)
+        if page is None and len(set(fallback_pages)) == 1:
+            page = fallback_pages[0]
+        entries.append({"block_id": block_id, "kind": kind, "page_number": page})
+    return entries
+
+
+def _inventory_caption(asset: Mapping[str, Any], caption: str | None) -> str | None:
+    if isinstance(caption, str) and caption.strip():
+        return caption.strip()
+    for item in asset.get("inline_captions") or []:
+        if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip():
+            return item["text"].strip()
+    # 章节标题路径/上下文前缀不是题注：不能拿 title_path 冒充"图题"写进清单。
+    return None
+
+
+def asset_inventory_text(
+    asset: Mapping[str, Any], caption: str | None, *,
+    page_number: int | None = None, asset_kind: str | None = None,
+) -> str:
     """资产清单检索文本：只由页码、类型标签与显式题注拼出，不描述图片内容。
 
     计数类问题（"全文有多少张图/表/照片"）需要一份可检索的资产清单；
     清单本身是派生视图，不是原文，回答器不得把它当逐字引用。
     """
-    pages = [page for page in asset.get("page_numbers") or [] if type(page) is int]
-    if pages:
-        page_text = "page " + ",".join(str(page) for page in sorted(set(pages)))
+    if type(page_number) is int:
+        page_text = f"page {page_number}"
     else:
-        page_text = "page unknown"
-    labels = _asset_labels(asset)
-    type_text = " ".join(labels) if labels else "unknown"
+        pages = [page for page in asset.get("page_numbers") or [] if type(page) is int]
+        page_text = (
+            "page " + ",".join(str(page) for page in sorted(set(pages)))
+            if pages else "page unknown"
+        )
+    if isinstance(asset_kind, str) and asset_kind:
+        type_text = asset_kind
+    else:
+        labels = [label for label in _asset_labels(asset) if label in VISUAL_ASSET_KINDS]
+        type_text = " ".join(labels) if labels else "unknown"
     caption_text = caption.strip() if isinstance(caption, str) and caption.strip() else "none"
     return f"asset inventory: {page_text}; type {type_text}; caption: {caption_text}"
 
@@ -170,37 +240,56 @@ def asset_search_records(
             })
         if not include_inventory:
             continue
-        inventory_text = asset_inventory_text(asset, search_text if isinstance(search_text, str) else None)
-        inventory_embedding = inventory_text
-        result.append({
-            "schema_version": ASSET_SEARCH_SCHEMA,
-            "unit_id": asset_id + ":inventory",
-            "asset_unit_id": asset_id,
-            "source_unit_id": asset.get("unit_id"),
-            "document_id": asset.get("document_id"),
-            "parent_id": asset.get("parent_id"),
-            "source_parent_id": asset.get("source_parent_id"),
-            "embedding_text": inventory_embedding,
-            "body_text": "",
-            "search_text": inventory_text,
-            "search_text_origin": ASSET_INVENTORY_ORIGIN,
-            "search_text_sources": [
-                {"type": ASSET_INVENTORY_ORIGIN, "block_id": block_id}
-                for block_id in _asset_block_ids(asset)
-            ],
-            "derivation": ASSET_INVENTORY_DERIVATION,
-            "title_path": asset.get("title_path", []),
-            "clause_path": asset.get("clause_path", []),
-            "source_refs": asset.get("source_refs", []),
-            "page_numbers": asset.get("page_numbers", []),
-            "security": asset.get("security"),
-            "asset_refs": asset["asset_refs"],
-            "content_kinds": asset.get("content_kinds", []),
-            "quality_status": asset.get("quality_status", "unknown"),
-            "quality": asset.get("quality"),
-            "page_contexts": asset.get("page_contexts", []),
-            "content_hash": text_content_hash(inventory_embedding),
-        })
+        inventory_caption = _inventory_caption(
+            asset, search_text if isinstance(search_text, str) else None,
+        )
+        visual_entries = visual_asset_entries(asset)
+        for entry_index, entry in enumerate(visual_entries):
+            block_id = entry["block_id"]
+            page = entry["page_number"]
+            kind = entry["kind"]
+            inventory_text = asset_inventory_text(
+                asset, inventory_caption, page_number=page, asset_kind=kind,
+            )
+            inventory_embedding = inventory_text
+            unit_id = (
+                asset_id + ":inventory" if len(visual_entries) == 1
+                else f"{asset_id}:inventory:{block_id}"
+            )
+            result.append({
+                "schema_version": ASSET_SEARCH_SCHEMA,
+                "unit_id": unit_id,
+                "asset_unit_id": asset_id,
+                "source_unit_id": asset.get("unit_id"),
+                "document_id": asset.get("document_id"),
+                "parent_id": asset.get("parent_id"),
+                "source_parent_id": asset.get("source_parent_id"),
+                "embedding_text": inventory_embedding,
+                "body_text": "",
+                "search_text": inventory_text,
+                "search_text_origin": ASSET_INVENTORY_ORIGIN,
+                "search_text_sources": [
+                    {"type": ASSET_INVENTORY_ORIGIN, "block_id": block_id}
+                ],
+                "derivation": ASSET_INVENTORY_DERIVATION,
+                "inventory_block_id": block_id,
+                "inventory_asset_kind": kind,
+                "inventory_page_number": page,
+                "title_path": asset.get("title_path", []),
+                "clause_path": asset.get("clause_path", []),
+                "source_refs": [
+                    ref for ref in asset.get("source_refs", [])
+                    if not isinstance(ref, dict) or ref.get("block_id") in (None, block_id)
+                ] or asset.get("source_refs", []),
+                "page_numbers": [page] if type(page) is int else asset.get("page_numbers", []),
+                "security": asset.get("security"),
+                "asset_refs": asset["asset_refs"],
+                "content_kinds": [kind],
+                "quality_status": asset.get("quality_status", "unknown"),
+                "quality": asset.get("quality"),
+                "page_contexts": asset.get("page_contexts", []),
+                "content_hash": text_content_hash(inventory_embedding),
+            })
     return result
 
 

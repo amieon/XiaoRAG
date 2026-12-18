@@ -866,3 +866,54 @@ def test_chat_cli_restores_existing_session_without_creating_another(
         assert namespace["main"]() == 0
     assert "会话 resume-me" in capsys.readouterr().out
     assert list((tmp_path / "sessions").glob("*.jsonl")) == [tmp_path / "sessions" / "resume-me.jsonl"]
+
+
+def test_reviewer_empty_or_length_response_retries_with_smaller_view():
+    units = [text_unit(f"u{i}", f"证据{i}" + "正文" * 300) for i in range(4)]
+    session = FakeSession(units)
+    reviewer = StubReviewer(
+        ValueError("chat_model_response_content_empty:finish_reason='length'"),
+        review(),
+    )
+    answerer = StubAnswerer()
+    engine = make_engine(
+        session, StubPlanner(make_plan()), reviewer, answerer,
+        evidence_view_chars=12000,
+    )
+    result = engine.run_turn("问题", {})
+    assert result["status"] == "answered" and result["stop_reason"] == "ready"
+    assert result["reviewer_retry_count"] == 1
+    assert len(reviewer.calls) == 2
+    assert reviewer.calls[1][2] < reviewer.calls[0][2] or reviewer.calls[0][2] == len(units)
+    assert answerer.calls[0][1] == "answered"
+
+
+def test_answerer_empty_or_length_response_retries_with_smaller_view():
+    units = [text_unit(f"u{i}", f"证据{i}" + "正文" * 300) for i in range(4)]
+    session = FakeSession(units)
+
+    class FlakyAnswerer:
+        def __init__(self):
+            self.calls = []
+
+        def answer(self, question, evidence_view, *, answer_mode, gaps, budget):
+            self.calls.append((question, answer_mode, deepcopy(evidence_view)))
+            if len(self.calls) == 1:
+                raise ValueError("chat_model_response_content_empty:finish_reason='length'")
+            evidence_id = evidence_view["evidence"][0]["evidence_id"]
+            return {
+                "schema_version": "chat-answer.v1", "status": answer_mode,
+                "answer": f"依据文档回答 [{evidence_id}]", "evidence_ids": [evidence_id],
+            }
+
+    answerer = FlakyAnswerer()
+    engine = make_engine(
+        session, StubPlanner(make_plan()), StubReviewer(review()), answerer,
+        evidence_view_chars=12000,
+    )
+    result = engine.run_turn("问题", {})
+    assert result["status"] == "answered" and result["stop_reason"] == "ready"
+    assert result["answer_retry_count"] == 1
+    assert "error" not in result
+    assert len(answerer.calls) == 2
+    assert answerer.calls[0][1] == answerer.calls[1][1] == "answered"

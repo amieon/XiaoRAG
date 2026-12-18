@@ -51,6 +51,42 @@ def _read_chunks(path: Path) -> tuple[bytes, list[dict]]:
     return raw, chunks
 
 
+def _asset_manifest_without_visual_noise(
+    input_manifest: dict, asset_manifest: dict, self_check: dict, chunks: list[dict],
+) -> bool:
+    """导出清单允许比上游少，但只能少「被视觉噪声规则剔除的 child」名下的资产。
+
+    噪声 child 的块如果同时被正常 child 引用（同图多块），不做部分删减，直接判失败，
+    避免把仍被检索单元引用的资产从清单里悄悄抹掉。
+    """
+    excluded_child_ids = set(self_check.get("excluded_visual_noise_child_ids") or [])
+    if not excluded_child_ids:
+        return False
+    noise_block_ids = {
+        block_id
+        for chunk in chunks
+        if chunk.get("chunk_id") in excluded_child_ids
+        for block_id in chunk.get("source_block_ids") or []
+    }
+    if not noise_block_ids:
+        return False
+    kept_files = []
+    for item in input_manifest.get("files", []):
+        block_ids = item.get("source_block_ids", [])
+        remaining = [block_id for block_id in block_ids if block_id not in noise_block_ids]
+        if not remaining:
+            continue
+        if len(remaining) != len(block_ids):
+            return False
+        kept_files.append(item)
+    expected = {
+        "schema_version": input_manifest.get("schema_version"),
+        "asset_file_count": len(kept_files),
+        "files": kept_files,
+    }
+    return expected == asset_manifest
+
+
 def _export_chunks(
     raw: bytes, chunks: list[dict], *, security: dict, producer: str, output: Path,
     source_dir: Path, embedder=None, reuse_dirs: tuple[Path, ...] = (),
@@ -75,7 +111,9 @@ def _export_chunks(
     # materialize_assets 已把文件复制到导出目录；再按导出后的记录复核一次，
     # 确保清单指向的是自包含副本，而不是上游目录。
     asset_manifest = copy_materialized_assets(result["asset_units"], output, output)
-    if asset_manifest != input_asset_manifest:
+    if asset_manifest != input_asset_manifest and not _asset_manifest_without_visual_noise(
+        input_asset_manifest, asset_manifest, result["self_check"], chunks,
+    ):
         raise ValueError("exported_asset_manifest_mismatch")
     snapshot = source_metadata["source_snapshot"]
     snapshot_target = output / snapshot["path"]

@@ -307,3 +307,28 @@ def test_text_accuracy_does_not_count_non_text_correct_answers():
     assert summary["text_like_correct"] == 0
     assert summary["semantic_accuracy_on_text_tasks"] == 0.0
     assert summary["semantic_accuracy_on_decided"] == pytest.approx(1 / 2)
+
+
+def test_judge_covers_rounding_boundary_numbers_but_not_far_ones():
+    spec = _spec("number", 18.29, unit="percent")
+    spec["relative_tolerance"] = 0.01
+    tasks = [
+        _task("t-round", spec),
+        _task("t-far", _spec("number", 18.29, unit="percent")),
+    ]
+    runs = [
+        _run("t-round", "约18%"),
+        _run("t-far", "5%"),
+    ]
+    client, calls = _client({"t-round": "correct"})
+    rows, _ = judge_evaluation(
+        tasks, runs, client=client, judge_model="judge-test",
+        base_url="http://example.invalid/v1",
+    )
+    by_id = {row["task_id"]: row for row in rows}
+    # 18% 与 gold 18.29 超出 1% 显式容差，但属于保留整数的普通舍入 → 交裁判。
+    assert by_id["t-round"]["status"] == "judged"
+    assert by_id["t-round"]["verdict"] == "correct"
+    # 差得远的数值不调模型，维持确定性判错。
+    assert by_id["t-far"]["status"] == "skipped_non_text"
+    assert [call["task_id"] for call in calls] == ["t-round"]

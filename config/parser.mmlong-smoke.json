@@ -1,63 +1,61 @@
-﻿{
-    "gate":  {
-                 "risk_threshold":  0.45,
-                 "max_feature_side":  384,
-                 "min_visual_contrast":  0.15,
-                 "min_crop_side":  12,
-                 "formula_overlap_threshold":  0.15,
-                 "orientation_angle_threshold":  15.0,
-                 "math_score_threshold":  0.45
-             },
-    "crop_context_chars":  300,
-    "min_layout_box_side":  6.0,
-    "native_min_coverage":  0.9,
-    "native_bbox_tolerance":  4.0,
-    "max_new_tokens":  4096,
-    "save_region_images":  true,
-    "drop_layout_labels":  [
-                               "reference"
-                           ],
-    "figure_labels":  [
-                          "image",
-                          "header_image",
-                          "footer_image",
-                          "figure"
-                      ],
-    "markdown_ignore_labels":  [
-                                   "number",
-                                   "footnote",
-                                   "header",
-                                   "header_image",
-                                   "footer",
-                                   "footer_image",
-                                   "aside_text"
-                               ],
-    "ocr_pixel_limits":  [
-                             112896,
-                             501760
-                         ],
-    "table_pixel_limits":  [
-                               112896,
-                               501760
-                           ],
-    "formula_pixel_limits":  [
-                                 112896,
-                                 501760
-                             ],
-    "chart_pixel_limits":  [
-                               112896,
-                               501760
-                           ],
-    "seal_pixel_limits":  [
-                              112896,
-                              501760
-                          ],
-    "cpu_workers":  0,
-    "gpu_workers":  0,
-    "max_gpu_workers":  4,
-    "gpu_free_margin_mb":  4096,
-    "gpu_worker_floor_mb":  2048,
-    "gpu_cache_cleanup":  true,
-    "gpu_cache_cleanup_scope":  "both",
-    "gpu_memory_trace":  true
+{
+  "gate": {
+    "risk_threshold": 0.45,
+    "max_feature_side": 384,
+    "min_visual_contrast": 0.15,
+    "min_crop_side": 12,
+    "formula_overlap_threshold": 0.15,
+    "orientation_angle_threshold": 15.0,
+    "math_score_threshold": 0.45
+  },
+  "crop_context_chars": 300,
+  "min_layout_box_side": 6.0,
+  "native_min_coverage": 0.9,
+  "native_bbox_tolerance": 4.0,
+  "max_new_tokens": 4096,
+  "save_region_images": true,
+  "drop_layout_labels": [
+    "reference"
+  ],
+  "figure_labels": [
+    "header_image",
+    "footer_image"
+  ],
+  "markdown_ignore_labels": [
+    "number",
+    "footnote",
+    "header",
+    "header_image",
+    "footer",
+    "footer_image",
+    "aside_text"
+  ],
+  "ocr_pixel_limits": [
+    112896,
+    501760
+  ],
+  "table_pixel_limits": [
+    112896,
+    501760
+  ],
+  "formula_pixel_limits": [
+    112896,
+    501760
+  ],
+  "chart_pixel_limits": [
+    112896,
+    501760
+  ],
+  "seal_pixel_limits": [
+    112896,
+    501760
+  ],
+  "cpu_workers": 0,
+  "gpu_workers": 0,
+  "max_gpu_workers": 4,
+  "gpu_free_margin_mb": 4096,
+  "gpu_worker_floor_mb": 2048,
+  "gpu_cache_cleanup": true,
+  "gpu_cache_cleanup_scope": "both",
+  "gpu_memory_trace": true
 }

@@ -216,3 +216,34 @@ def test_cli_round_trip_does_not_modify_document_ir(tmp_path):
     assert tree["schema_version"] == "chapter-tree.v1"
     assert groups["groups"][0]["source_block_ids"] == ["b0", "b1"]
     assert source.read_bytes() == before
+
+
+def test_multiline_heading_title_is_joined_not_truncated():
+    blocks = [
+        block("b0", "The Centres of\nIndian Space Programme", kind="heading"),
+        block("b1", "CHANDIGARH", kind="heading"),
+        block("b2", "正文内容。"),
+    ]
+    tree = build_chapter_tree(blocks, document_id="multiline")
+    assert tree["nodes"][1]["title"] == "The Centres of Indian Space Programme"
+    assert tree["nodes"][2]["title"] == "CHANDIGARH"
+
+
+def test_table_of_contents_heading_does_not_become_section_title_path():
+    blocks = [
+        block("b0", "Contents", kind="heading"),
+        block("b1", "Mission Profile 4\nHighlights 5"),
+        block("b2", "Highlights", kind="heading"),
+        block("b3", "正文内容。"),
+    ]
+    tree = build_chapter_tree(blocks, document_id="toc")
+    decisions = {item["block_id"]: item for item in tree["block_decisions"]}
+    assert decisions["b0"]["is_heading"] is False
+    assert any(
+        warning.get("type") == "toc_heading_treated_as_body"
+        for warning in tree["warnings"]
+    )
+    groups = chapter_groups_document(tree, blocks)
+    titles = {block["block_id"]: group["title_path"] for group in groups["groups"] for block in group["blocks"]}
+    assert "Contents" not in titles.get("b1", [])
+    assert titles["b3"] == ["Highlights"]

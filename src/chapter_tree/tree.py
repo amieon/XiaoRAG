@@ -18,6 +18,8 @@ TRUSTED_NATIVE_SOURCES = frozenset({
 })
 HEADING_ROLES = {"heading", "document_title"}
 TERMINAL_PUNCTUATION = ("。", "！", "？", "；", ".", "!", "?", ";")
+# 目录标题不是正文章节：其下全是目录行，不应成为后续/自身块的 title_path。
+TOC_HEADING_TITLES = frozenset({"contents", "table of contents", "目录", "目 录"})
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,16 @@ class _Node:
 
 def _first_line(text: str) -> str:
     return text.strip().splitlines()[0].strip() if text.strip() else ""
+
+
+def _heading_title(text: str) -> str:
+    """标题节点的完整文本：跨行标题（版面把一行拆成两行）用空格合并，不能只留首行。
+
+    例："The Centres of\nIndian Space Programme" 的标题应是完整两行，
+    否则 title_path 只剩 "The Centres of"，下游按 title_path 检索/作答直接错。
+    """
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    return " ".join(lines)
 
 
 def _native_evidence(block: dict[str, Any]) -> list[dict[str, Any]]:
@@ -128,6 +140,10 @@ def _upstream_heading(
     native = _native_evidence(block)
     prediction = (predictions or {}).get(block_id)
     native_kind = str(block.get("native_kind") or block.get("kind") or "")
+    raw_text = block.get("text")
+    if isinstance(raw_text, str) and " ".join(raw_text.split()).casefold() in TOC_HEADING_TITLES:
+        warnings.append({"type": "toc_heading_treated_as_body", "block_id": block_id})
+        return None
 
     if config.heading_mode == "native":
         if not native:
@@ -304,7 +320,7 @@ def build_chapter_tree(
         node = _Node(
             section_id=f"{document_id}:sec{len(nodes):05d}",
             parent_id=parent.section_id,
-            title=_first_line(block.get("text", "")),
+            title=_heading_title(block.get("text", "")),
             level=level,
             kind=heading["kind"],
             order=len(nodes),

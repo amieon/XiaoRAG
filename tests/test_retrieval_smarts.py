@@ -181,16 +181,22 @@ def _text_unit(unit_id: str, text: str, *, pages) -> dict:
 
 
 class FakeSession:
-    def __init__(self, units):
+    def __init__(self, units, responder=None):
         self.units_by_id = {unit["unit_id"]: unit for unit in units}
+        self.responder = responder
         self.calls = []
 
     def search(self, query, **options):
         self.calls.append((query, deepcopy(options)))
-        allowed = sorted(options["allowed_unit_ids"])
+        allowed = options["allowed_unit_ids"]
+        ids = (
+            self.responder(query, options)
+            if self.responder is not None else sorted(allowed)
+        )
+        ids = [uid for uid in ids if uid in allowed]
         return [
             {"unit_id": uid, "mode": "fake", "rank": rank, "score": 1.0 / rank}
-            for rank, uid in enumerate(allowed, 1)
+            for rank, uid in enumerate(ids, 1)
         ]
 
 
@@ -320,3 +326,146 @@ def test_asset_inventory_scope_can_be_forced_on_or_off():
             FakeSession([text_unit]), index_id="sha256:test",
             routing={"asset_inventory_scope": "sometimes"},
         )
+
+
+def _asset_variant(index: int) -> dict:
+    asset = _asset(None)
+    suffix = f"c{index}"
+    asset["asset_unit_id"] = f"native_fixed:doc1:{suffix}:assets"
+    asset["unit_id"] = f"native_fixed:doc1:{suffix}"
+    asset["asset_refs"][0]["block_id"] = f"b{index}"
+    asset["source_refs"] = [{"block_id": f"b{index}", "page_number": 40 + index}]
+    asset["page_numbers"] = [40 + index]
+    asset["block_metadata"] = [{"block_id": f"b{index}", "metadata": {"raw_label": "image"}}]
+    return asset
+
+
+def test_full_scan_enumerates_complete_asset_inventory_for_counting_queries():
+    records = asset_search_records([_asset_variant(i) for i in range(3)], include_inventory=True)
+    assert len(records) == 3
+    # 检索只返回一条，full_scan 仍须补全全部清单记录（确定性全量，不靠 top_k）。
+    session = FakeSession(records, responder=lambda query, options: [records[0]["unit_id"]])
+    service = EvidenceTaskService(session, index_id="sha256:test")
+    result = service.build_task_context(
+        build_query_plan("how many charts are in this report"), principals=["group:dev"],
+    )
+    evidence = result["evidence"]
+    assert {row["unit_id"] for row in evidence} == {row["unit_id"] for row in records}
+    assert any(row["retrieval"].get("mode") == "full_scan" for row in evidence)
+    attempts = result["evidence_groups"][0]["search_attempts"]
+    assert attempts[0]["full_scan"] == {"applied": True, "record_count": 3, "truncated": False}
+
+
+def test_full_scan_can_be_disabled_by_routing_config():
+    records = asset_search_records([_asset_variant(i) for i in range(3)], include_inventory=True)
+    session = FakeSession(records, responder=lambda query, options: [records[0]["unit_id"]])
+    service = EvidenceTaskService(
+        session, index_id="sha256:test", routing={"full_scan": "off"},
+    )
+    result = service.build_task_context(
+        build_query_plan("how many charts are in this report"), principals=["group:dev"],
+    )
+    assert {row["unit_id"] for row in result["evidence"]} == {records[0]["unit_id"]}
+    with pytest.raises(ValueError, match="full_scan"):
+        EvidenceTaskService(session, index_id="sha256:test", routing={"full_scan": "sometimes"})
+
+
+def test_inventory_query_ignores_superlative_number_of_and_non_enumerative_what_which():
+    from online.service import inventory_query
+
+    # 最值比较里的 "least/most number of" 不是计数题（000024 / 000018）。
+    assert inventory_query(
+        "which mission includes the launch of least number of satellites?"
+    ) is False
+    assert inventory_query(
+        "which continent has the most number of registered participant?"
+    ) is False
+    # "What does the map show?" / "in the chart" 是问图内容，不是枚举资产（000020 / 000015）。
+    assert inventory_query("What does the map in the report shows?") is False
+    assert inventory_query(
+        "What range does red color represents in the chart that tracks the West Nile Virus?"
+    ) is False
+    assert inventory_query(
+        "Among all charts in this report, how many compare the general public with Latinos?"
+    ) is True
+    assert inventory_query(
+        "How many charts and tables in this report are sourced from annual totals?"
+    ) is True
+
+
+def test_full_scan_asset_inventory_keeps_priority_while_section_scan_yields_to_bm25():
+    from online.service import EvidenceTaskService
+
+    records = asset_search_records([_asset_variant(i) for i in range(3)], include_inventory=True)
+    text = _text_unit("native_fixed:doc1:c9", "正文证据" * 2000, pages=(9,))
+    session = FakeSession(
+        [text, *records],
+        responder=lambda query, options: [text["unit_id"], records[0]["unit_id"]],
+    )
+    service = EvidenceTaskService(session, index_id="sha256:test")
+    result = service.build_task_context(
+        build_query_plan(
+            "how many charts are in this report",
+            limits={
+                "top_k": 10, "candidate_k": 10, "max_refill_rounds": 0,
+                "context_budget_chars": 12000,
+            },
+        ),
+        principals=["group:dev"],
+    )
+    # 预算被正文耗尽时，紧凑的资产清单仍须全部保留在上下文里。
+    retained = {row["unit_id"] for row in result["evidence"]}
+    assert {row["unit_id"] for row in records} <= retained
+    inventory_rows = [
+        row for row in result["evidence"]
+        if row["retrieval"].get("full_scan_kind") == "asset_inventory"
+    ]
+    assert {row["retrieval"].get("mode") for row in inventory_rows} == {"full_scan"}
+    assert all("rank" not in row["retrieval"] for row in inventory_rows)
+
+    # 非视觉计数题的章节全量记录排在正常 BM25 命中之后，不挤掉相关正文。
+    section = _text_unit("native_fixed:doc1:c1", "第一节" * 1500, pages=(1,))
+    hit = _text_unit("native_fixed:doc1:c2", "命中的正文", pages=(2,))
+    session = FakeSession(
+        [section, hit], responder=lambda query, options: [hit["unit_id"]],
+    )
+    service = EvidenceTaskService(session, index_id="sha256:test")
+    result = service.build_task_context(
+        build_query_plan(
+            "how many chapters are in this report",
+            limits={
+                "top_k": 10, "candidate_k": 10, "max_refill_rounds": 0,
+                "context_budget_chars": 2000,
+            },
+        ),
+        principals=["group:dev"],
+    )
+    assert result["evidence"][0]["unit_id"] == hit["unit_id"]
+    assert result["evidence"][0]["retrieval"].get("mode") != "full_scan"
+    assert any(
+        row["retrieval"].get("full_scan_kind") == "section_unit"
+        for row in result["evidence"]
+    ) is False
+
+
+def test_visual_noise_filter_drops_corrupted_ocr_but_keeps_real_visual_text():
+    from hybrid_retrieval.adapter import _visual_noise_reason
+
+    def child(text, kinds=("image",), with_asset=True):
+        return {
+            "body_text": text, "content_kinds": list(kinds),
+            "asset_refs": [{"block_id": "b1"}] if with_asset else [],
+            "metadata": {},
+        }
+
+    assert _visual_noise_reason(child("◇ ◇ ◇ ◇")) == "visual_noise_no_alphanumeric"
+    assert _visual_noise_reason(child("←→")) == "visual_noise_trivial_text"
+    assert _visual_noise_reason(child("1m 1.5m 1.5m 1.5m")) == "visual_noise_no_word"
+    assert _visual_noise_reason(child("/\n\n^\n\n1\n\n🏆\n\nL\n\nSARAL\n\n1\n\n🌙\n\nD\n\nCommercial")) == "visual_noise_single_char_tokens"
+    assert _visual_noise_reason(child("Semi-cryogenic Cold Flow Test facility at IPRC")) is None
+    # 无 OCR 文本的纯照片是合法视觉资产（机构外观照），不能按噪声过滤。
+    assert _visual_noise_reason(child("")) is None
+    # 混合了 vision_footnote 的图表块不按纯视觉噪声处理。
+    assert _visual_noise_reason(child("←→", kinds=("chart", "vision_footnote"))) is None
+    # 没有资产引用的正文块永不误删。
+    assert _visual_noise_reason(child("←→", with_asset=False)) is None

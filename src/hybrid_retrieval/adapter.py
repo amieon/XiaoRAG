@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from copy import deepcopy
 import hashlib
+import re
 from typing import Any, Iterable
 
 from .table_rows import TABLE_SEARCH_NORMALIZATION, normalized_table_search_text
@@ -142,6 +143,79 @@ def _entry_text(child: dict[str, Any], block_id: str) -> str:
     return ""
 
 
+CAPTION_KINDS = frozenset({
+    "caption", "figure_title", "table_title", "figure_caption", "table_caption",
+    "image_title", "image_caption", "chart_title", "chart_caption",
+})
+# 纯视觉 child 的损坏 OCR：重复符号、单个字符、无字母数字等。
+# 只对 content_kinds 全为视觉块且带资产引用的 child 生效，避免误伤正文 OCR。
+_VISUAL_NOISE_KINDS = frozenset({"image", "figure", "chart", "seal"})
+_WORD_RE = re.compile(r"[^\W\d_]{2,}", re.UNICODE)
+
+
+def _visual_noise_reason(child: dict[str, Any]) -> str | None:
+    """返回纯视觉噪声 child 的原因；合法图内 OCR 返回 None。"""
+    if not child.get("asset_refs"):
+        return None
+    metadata = child.get("metadata") if isinstance(child.get("metadata"), dict) else {}
+    kinds = child.get("content_kinds") or metadata.get("block_kinds") or []
+    kind_set = {str(kind).lower() for kind in kinds if isinstance(kind, str) and kind}
+    if not kind_set or not kind_set <= _VISUAL_NOISE_KINDS:
+        return None
+    body = child.get("body_text")
+    text = body if isinstance(body, str) else ""
+    if not text.strip():
+        # 无图内文字的纯照片（如机构外观照）是合法资产，不能当噪声删掉。
+        return None
+    compact = "".join(text.split())
+    if len(compact) <= 2:
+        return "visual_noise_trivial_text"
+    alnum = sum(ch.isalnum() for ch in compact)
+    if alnum == 0:
+        return "visual_noise_no_alphanumeric"
+    if len(compact) <= 120 and alnum / len(compact) < 0.2:
+        return "visual_noise_low_alphanumeric"
+    tokens = text.split()
+    if len(compact) <= 300 and len(tokens) >= 3 and (
+        sum(1 for token in tokens if len(token) == 1) / len(tokens) >= 0.6
+    ):
+        return "visual_noise_single_char_tokens"
+    if _WORD_RE.search(text) is None:
+        return "visual_noise_no_word"
+    return None
+
+
+def _inline_captions(child: dict[str, Any]) -> list[dict[str, str]]:
+    """同一 child 内的显式题注块（figure_title/table_title 等）及文本。
+
+    题注常与图/表被切进同一个 child；显式 caption_of 关系缺失时，
+    资产单元仍应能拿到这段题注作为清单 caption。
+    """
+    metadata = child.get("metadata") if isinstance(child.get("metadata"), dict) else {}
+    texts = {
+        part.get("logical_block_id"): part.get("text")
+        for part in metadata.get("body_parts") or []
+        if isinstance(part, dict) and isinstance(part.get("logical_block_id"), str)
+    }
+    captions: list[dict[str, str]] = []
+    for entry in metadata.get("block_metadata") or []:
+        if not isinstance(entry, dict):
+            continue
+        block_meta = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+        labels = {
+            str(value).lower()
+            for value in (entry.get("kind"), entry.get("native_kind"), block_meta.get("raw_label"))
+            if isinstance(value, str) and value
+        }
+        if not labels & CAPTION_KINDS:
+            continue
+        block_id = entry.get("block_id")
+        text = texts.get(block_id)
+        if isinstance(block_id, str) and isinstance(text, str) and text.strip():
+            captions.append({"block_id": block_id, "text": text.strip()[:300]})
+    return captions
+
+
 def _explicit_caption_bindings(children: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """返回 asset child → 显式图题；任何歧义或缺失都不按位置补猜。"""
     by_block: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -261,12 +335,19 @@ def adapt_structural_chunks(
     # 先按原始 parent/child 完整校验成员关系，再构造可索引视图；不改写源 chunks。
     indexable_children = []
     excluded_empty_child_ids = []
+    excluded_visual_noise_child_ids = []
+    visual_noise_reasons: dict[str, str] = {}
     for child in children:
         text = child.get("text")
         if not isinstance(text, str):
             _required_string(child, "text")
         if not text.strip():
             excluded_empty_child_ids.append(child["chunk_id"])
+            continue
+        noise_reason = _visual_noise_reason(child)
+        if noise_reason is not None:
+            excluded_visual_noise_child_ids.append(child["chunk_id"])
+            visual_noise_reasons[child["chunk_id"]] = noise_reason
             continue
         indexable_children.append(child)
     indexable_parent_ids = {child["parent_id"] for child in indexable_children}
@@ -344,7 +425,10 @@ def adapt_structural_chunks(
     asset_units = []
     caption_bindings = _explicit_caption_bindings(children)
     indexable_child_ids = {item["chunk_id"] for item in indexable_children}
+    noise_child_ids = set(excluded_visual_noise_child_ids)
     for child in children:
+        if child["chunk_id"] in noise_child_ids:
+            continue
         content = _content_fields(child)
         if not content["asset_refs"]:
             continue
@@ -370,6 +454,7 @@ def adapt_structural_chunks(
             "search_text_origin": "explicit_caption" if captions else None,
             "search_text_sources": deepcopy(captions),
             "search_text_content_hash": _text_hash(search_text) if search_text is not None else None,
+            "inline_captions": _inline_captions(child),
             **_source_fields(child),
             "security": deepcopy(policy),
             "provenance": _provenance(child, producer),
@@ -387,6 +472,9 @@ def adapt_structural_chunks(
             "excluded_empty_child_ids": excluded_empty_child_ids,
             "excluded_empty_parent_count": len(excluded_empty_parent_ids),
             "excluded_empty_parent_ids": excluded_empty_parent_ids,
+            "excluded_visual_noise_child_count": len(excluded_visual_noise_child_ids),
+            "excluded_visual_noise_child_ids": excluded_visual_noise_child_ids,
+            "excluded_visual_noise_reasons": visual_noise_reasons,
             "asset_unit_count": len(asset_units),
             "nontext_asset_unit_count": sum(not item["text_indexed"] for item in asset_units),
             "caption_searchable_asset_unit_count": sum(item["search_text_indexed"] for item in asset_units),

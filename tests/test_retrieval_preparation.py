@@ -385,3 +385,65 @@ def test_pure_asset_document_exports_merges_and_publishes_without_text_vectors(t
     assert versioned_asset["source_unit_id"] == asset["unit_id"]
     assert versioned_asset["source_asset_unit_id"] == asset["asset_unit_id"]
     assert versioned_asset["asset_refs"] == asset["asset_refs"]
+
+
+def test_export_allows_asset_manifest_difference_only_from_visual_noise_children(tmp_path):
+    import importlib.util
+
+    source = tmp_path / "chunks.jsonl"
+    records = chunks()
+    records[0]["child_ids"] = ["doc1:p00001:c0001", "doc1:p00001:c0002"]
+    records[1]["content_kinds"] = ["image"]
+    records[1]["asset_refs"] = [{
+        "block_id": "b0", "kind": "image", "path": "assets/figure-1.png", "source_field": "asset_path",
+    }]
+    noise = deepcopy(records[1])
+    noise["chunk_id"] = "doc1:p00001:c0002"
+    noise["body_text"] = "○ [ ]"
+    noise["text"] = "第一章 > 第一条\n\n○ [ ]"
+    noise["source_block_ids"] = ["b1"]
+    noise["asset_refs"] = [{
+        "block_id": "b1", "kind": "image", "path": "assets/figure-2.png", "source_field": "asset_path",
+    }]
+    records.append(noise)
+    source.write_text(
+        "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records),
+        encoding="utf-8",
+    )
+    attach_original(source, tmp_path / "原件.txt", "固定原件，两张图片仅保留资产引用")
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets/figure-1.png").write_bytes(b"real-image-bytes")
+    (tmp_path / "assets/figure-2.png").write_bytes(b"noise-image-bytes")
+
+    spec = importlib.util.spec_from_file_location(
+        "noise_export", ROOT / "scripts" / "offline" / "export_retrieval_units.py",
+    )
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+
+    output = tmp_path / "noise-export"
+    manifest = exporter._export_chunks(
+        source.read_bytes(),
+        [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines()],
+        security=SECURITY, producer="chapter_tree", output=output, source_dir=tmp_path,
+    )
+    # 噪声 child 连同它的资产单元一起剔除，其余资产不受影响。
+    assert manifest["asset_unit_count"] == 1
+    assert manifest["asset_file_count"] == 1
+    assert manifest["self_check"]["excluded_visual_noise_child_count"] == 1
+    assert manifest["self_check"]["excluded_visual_noise_child_ids"] == ["doc1:p00001:c0002"]
+
+    # 同一资产文件同时被正常 child 引用时，不能借噪声剔除把清单条目一起抹掉。
+    input_manifest = {
+        "schema_version": "asset-manifest.v1", "asset_file_count": 1,
+        "files": [{"path": "assets/shared.png", "source_block_ids": ["b0", "b1"]}],
+    }
+    asset_manifest = {"schema_version": "asset-manifest.v1", "asset_file_count": 0, "files": []}
+    self_check = {"excluded_visual_noise_child_ids": ["doc1:p00001:c0002"]}
+    chunks_for_check = [
+        {"chunk_id": "doc1:p00001:c0001", "source_block_ids": ["b0"]},
+        {"chunk_id": "doc1:p00001:c0002", "source_block_ids": ["b1"]},
+    ]
+    assert not exporter._asset_manifest_without_visual_noise(
+        input_manifest, asset_manifest, self_check, chunks_for_check,
+    )

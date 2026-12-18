@@ -66,9 +66,15 @@ class ParserConfig:
     vlm_oom_retries: int = 2
     save_region_images: bool = True
     drop_layout_labels: tuple[str, ...] = ("reference",)
+    # 仅装饰性页眉/页脚图跳过识别；正文里的 image/figure 区域必须走 OCR/VLM
+    # 抽取图内文字（否则整块 layout_only、正文为空，图内信息在检索中彻底不可见）。
     figure_labels: tuple[str, ...] = (
-        "image", "header_image", "footer_image", "figure",
+        "header_image", "footer_image",
     )
+    # 可选：对指定版面标签改用详细描述提示词（默认关闭，保持 OCR/Chart Recognition 原行为）。
+    # 用于 image/figure 等粗粒度"图"区域需要读出坐标轴、图例、颜色映射、表格列关系的场景。
+    detailed_visual_labels: tuple[str, ...] = ()
+    detailed_visual_prompt: str = ""
     markdown_ignore_labels: tuple[str, ...] = (
         "number", "footnote", "header", "header_image", "footer",
         "footer_image", "aside_text",
@@ -114,6 +120,12 @@ class ParserConfig:
             isinstance(label, str) and label for label in self.chart_ocr_merge_labels
         ):
             raise ValueError("chart_ocr_merge_labels must be a tuple of non-empty strings")
+        if not isinstance(self.detailed_visual_labels, tuple) or not all(
+            isinstance(label, str) and label for label in self.detailed_visual_labels
+        ):
+            raise ValueError("detailed_visual_labels must be a tuple of non-empty strings")
+        if not isinstance(self.detailed_visual_prompt, str):
+            raise ValueError("detailed_visual_prompt must be a string")
         if self.max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
         if (
@@ -157,6 +169,7 @@ class ParserConfig:
         data.pop("reading_order", None)
         for key in (
             "drop_layout_labels", "figure_labels", "markdown_ignore_labels",
+            "detailed_visual_labels",
             "ocr_pixel_limits", "table_pixel_limits", "formula_pixel_limits",
             "chart_pixel_limits", "seal_pixel_limits",
         ):
@@ -229,6 +242,15 @@ def public_result_dict(result: Any) -> dict[str, Any]:
             break
         data = dict(nested)
     return data
+
+
+def region_query(label: str, config: ParserConfig) -> str | None:
+    """图区域识别查询词：跳过装饰图，按需给粗粒度视觉区域详细描述提示词。"""
+    if label in config.figure_labels:
+        return None
+    if config.detailed_visual_prompt and label in config.detailed_visual_labels:
+        return config.detailed_visual_prompt
+    return prompt_for_label(label)
 
 
 def prompt_for_label(label: str) -> str | None:
@@ -366,7 +388,7 @@ def build_regions(
     regions: list[PageRegion] = []
     for index, (block, metadata) in enumerate(zip(blocks, contexts)):
         label = block["label"]
-        query = None if label in config.figure_labels else prompt_for_label(label)
+        query = region_query(label, config)
         regions.append(PageRegion(
             index=index,
             label=label,
@@ -522,6 +544,10 @@ def render_markdown(page: Page, config: ParserConfig) -> str:
             asset = block.metadata.get("asset_path")
             if asset:
                 chunks.append(f"![{raw_label}]({asset})")
+            # 图内 OCR/VLM 文本是图区域的识别结果，必须进入可检索正文，
+            # 不能再因为 block_type=figure 被整段丢掉。
+            if text:
+                chunks.append(text)
             continue
         if not text:
             continue

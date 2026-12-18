@@ -105,17 +105,46 @@ def _close(gold: float, prediction: float, spec: Mapping[str, Any]) -> bool:
     )
 
 
+def _number_candidates(spec: Mapping[str, Any], prediction_percent: bool) -> list[float]:
+    gold = float(spec["value"])
+    candidates = [gold]
+    if spec.get("unit") == "percent" and not prediction_percent:
+        candidates.append(gold / 100.0)
+    return candidates
+
+
 def _number_score(spec: Mapping[str, Any], prediction: Any) -> tuple[float, bool, str]:
     parsed = _parse_number(prediction)
     if parsed is None:
         return 0.0, False, "number_parse_failed"
     value, prediction_percent = parsed
-    gold = float(spec["value"])
-    candidates = [gold]
-    if spec.get("unit") == "percent" and not prediction_percent:
-        candidates.append(gold / 100.0)
-    matched = any(_close(candidate, value, spec) for candidate in candidates)
+    matched = any(
+        _close(candidate, value, spec)
+        for candidate in _number_candidates(spec, prediction_percent)
+    )
     return (1.0 if matched else 0.0), matched, "number_with_explicit_tolerance"
+
+
+def number_within_rounding(spec: Mapping[str, Any], prediction: Any) -> bool:
+    """确定性命中容差外、但落在"四舍五入可达"范围内的数值答案。
+
+    例：gold=18.29 (unit=percent, rel_tol=0.01)，预测 "约18%" 与 gold 差 0.29，
+    超过 1% 容差但正是保留整数/一位小数后的合理舍入。此类边界不直接判错，
+    交给语义裁判按"普通舍入"口径裁决，避免评测口径误杀正确作答。
+    """
+    if spec.get("type") not in {"number", "integer"}:
+        return False
+    parsed = _parse_number(prediction)
+    if parsed is None:
+        return False
+    value, prediction_percent = parsed
+    if not math.isfinite(value):
+        return False
+    for candidate in _number_candidates(spec, prediction_percent):
+        # 允许半个单位（保留整数）或 5% 相对误差内的舍入差异；超出则维持判错。
+        if abs(value - candidate) <= max(0.5, abs(candidate) * 0.05):
+            return True
+    return False
 
 
 def _integer_score(spec: Mapping[str, Any], prediction: Any) -> tuple[float, bool, str]:

@@ -120,6 +120,8 @@ PLANNER_SYSTEM_PROMPT = (
 只描述需要从文档获取的证据，不描述计算、写作或其他工具步骤。
 历史摘要只用于理解对话，不是事实证据。不要输出 principals、凭证、索引路径或额外字段。
 所有证据组必须真实必要，不为了凑数拆分。
+检索查询语言必须跟随文档/问题语言：英文问题用英文检索词，中文问题用中文检索词，不要把中文疑问词混进英文查询。
+计数或枚举类问题（how many／多少／列出全部/all charts 等）的查询要保留被数对象与计数词（如 how many charts／all tables／how many organisations），运行时会据此执行确定性全量扫描。
 可选字段 evidence_source（knowledge_units／facts／auto）用于指定该组从哪类索引取证据；不确定时写 auto，由运行时按任务类型路由。表格任务不得写 facts，比较任务的各组必须写同一个值。
 可选字段 title_paths 是章节范围：数组的数组，每条路径是标题层级序列（如 [["第一章","1.2 范围"]]），命中时包含该章节及其全部子章节。
 只在问题明确指向某个章节时填写；不确定就留空，范围过窄时运行时会回退到全局。
@@ -260,6 +262,11 @@ status 只能是 ready、need_more、clarify、impossible：
 ready=可以回答；need_more=仍需新文档证据；clarify=必须先向用户澄清；impossible=在现有范围内无法继续。
 reason 必填。need_more 时必须给独立 query 和 new_evidence_groups，task_type 可用 generic。
 比较完整性：问题要求最大、最小、最多、最高、最早、排名、唯一候选或完整比较（包括 which/who/most/best/least/first 等表述）时，ready 前必须确认证据覆盖了全部需要比较的候选对象或完整对比表／清单；只看到某一个或部分候选的数值，不得以“已见证据中的最大值”判 ready，应判 need_more 并要求补检完整对比表或全部候选对象。
+补检查询语言必须跟随文档语言：英文文档用英文查询词，中文文档用中文查询词。
+补检查询必须紧扣原问题的对象、指标与比较维度：不得把原问题的指标替换成文档里相近的其他指标，也不得把问题改写为另一个统计口径；ready 时证据必须直接对应原问题的对象、指标和时间范围。
+clarify 只在问题缺少无法从证据恢复的关键指代（如未指明对象且证据无法唯一确定）时使用。问题表述有字面多义但其中一种最自然、能由现有证据支撑时，按最自然口径直接作答并在 reason 说明所采口径，不得要求用户澄清。
+问题要求取某个具体取值（URL、编号、日期、名称等）时，只要证据中已出现与问题描述直接对应的取值（例如同页唯一的短链接），即可判 ready；不得仅因同页某条 asset 记录没有图题或 OCR 文本而判 need_more。
+计数或枚举类问题（how many／多少／列出全部）若证据里仍有 retrieval_mode=full_scan 的全量枚举记录（record_type=asset 的资产清单，或 full_scan_kind 为 visual_unit／section_unit 的全量单元），应直接依据这些全量记录统计，不得在清单之外追加“逐条属性注记必须齐全”之类的要求；仅在清单明显缺页或确属其他口径时才判 need_more，且补检查询需保留 how many／all 与被数对象。
 新组是新计划内部的证据需求，不得依赖旧计划 group_id；不得重复已有查询，不得根据检索分数判断正确性。
 ready、impossible 不需要 new_evidence_groups；clarify 必须给 clarification。
 不要输出自然语言答案、principals、凭证、索引路径、decision 或额外字段。只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。

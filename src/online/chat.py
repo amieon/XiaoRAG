@@ -75,6 +75,12 @@ class AdaptiveChatEngine:
         }
 
     @staticmethod
+    def _retryable_model_response_error(exc: BaseException) -> bool:
+        """模型空响应／推理截断属瞬时失败：缩小证据视图重试一次，不让整轮直接降级。"""
+        message = str(exc).casefold()
+        return "chat_model_response_content_empty" in message or "finish_reason='length'" in message
+
+    @staticmethod
     def _gap_text(contexts: list[Mapping[str, Any]]) -> str:
         if not contexts:
             return "尚未形成可执行证据计划。"
@@ -149,6 +155,7 @@ class AdaptiveChatEngine:
         stop_reason = "replan_budget_exhausted"
         latest_review: dict[str, Any] | None = None
         degraded_from: str | None = None
+        view_chars = self.evidence_view_chars
 
         for outer_round in range(self.max_replan_rounds + 1):
             try:
@@ -194,16 +201,31 @@ class AdaptiveChatEngine:
                 stop_reason = "forbidden"
                 break
 
-            evidence_view = evidence_prompt_view(contexts, max_chars=self.evidence_view_chars)
+            evidence_view = evidence_prompt_view(contexts, max_chars=view_chars)
             try:
                 review = self.reviewer.review(
                     question, contexts, evidence_view, reviews, budget=budget,
                 )
             except (ValueError, RuntimeError) as exc:
-                stop_reason = "reviewer_error"
-                degraded_from = stop_reason
-                result["error"] = str(exc)
-                break
+                if not self._retryable_model_response_error(exc):
+                    stop_reason = "reviewer_error"
+                    degraded_from = stop_reason
+                    result["error"] = str(exc)
+                    break
+                # 证据视图过大导致复核模型返回空内容／截断：减半后重试一次。
+                view_chars = max(1, view_chars // 2)
+                retry_view = evidence_prompt_view(contexts, max_chars=view_chars)
+                result["reviewer_retry_count"] = 1
+                try:
+                    review = self.reviewer.review(
+                        question, contexts, retry_view, reviews, budget=budget,
+                    )
+                    evidence_view = retry_view
+                except (ValueError, RuntimeError) as retry_exc:
+                    stop_reason = "reviewer_error"
+                    degraded_from = stop_reason
+                    result["error"] = str(retry_exc)
+                    break
             reviews.append(review)
             latest_review = review
 
@@ -229,7 +251,7 @@ class AdaptiveChatEngine:
                 stop_reason = "replan_budget_exhausted"
                 break
 
-        evidence_view = evidence_prompt_view(contexts, max_chars=self.evidence_view_chars)
+        evidence_view = evidence_prompt_view(contexts, max_chars=view_chars)
         result.update({
             "stop_reason": stop_reason,
             "model_usage": budget.snapshot(),
@@ -254,28 +276,50 @@ class AdaptiveChatEngine:
             return result
 
         answer_mode = "answered" if stop_reason == "ready" else "partial"
+        answer: dict[str, Any] | None = None
+        answer_error: Exception | None = None
         try:
             answer = self.answerer.answer(
                 question, evidence_view, answer_mode=answer_mode,
                 gaps=contexts[-1].get("gaps") or [], budget=budget,
             )
-            if answer["status"] != answer_mode:
-                raise ValueError("chat_answer_status_does_not_match_runtime_mode")
-            result.update({
-                "status": answer["status"], "answer": answer["answer"],
-                "evidence_ids": answer["evidence_ids"],
-            })
-            if degraded_from is not None:
-                # 循环降级（重规划契约/裁判失败）但仍产出答案：调用方可据此按答案评分。
-                result["degraded_from"] = degraded_from
         except (ValueError, RuntimeError) as exc:
+            if not self._retryable_model_response_error(exc):
+                answer_error = exc
+            else:
+                # 与 reviewer 相同：模型把 token 预算耗在推理上导致正文为空／截断时，
+                # 减半证据视图重试一次，避免整题退化成 run_error。
+                view_chars = max(1, view_chars // 2)
+                evidence_view = evidence_prompt_view(contexts, max_chars=view_chars)
+                result["answer_retry_count"] = 1
+                try:
+                    answer = self.answerer.answer(
+                        question, evidence_view, answer_mode=answer_mode,
+                        gaps=contexts[-1].get("gaps") or [], budget=budget,
+                    )
+                except (ValueError, RuntimeError) as retry_exc:
+                    answer_error = retry_exc
+        if answer is not None:
+            try:
+                if answer["status"] != answer_mode:
+                    raise ValueError("chat_answer_status_does_not_match_runtime_mode")
+                result.update({
+                    "status": answer["status"], "answer": answer["answer"],
+                    "evidence_ids": answer["evidence_ids"],
+                })
+                if degraded_from is not None:
+                    # 循环降级（重规划契约/裁判失败）但仍产出答案：调用方可据此按答案评分。
+                    result["degraded_from"] = degraded_from
+            except (ValueError, RuntimeError) as exc:
+                answer_error = exc
+        if answer_error is not None:
             result.update({
                 "status": "partial",
                 "answer": (
                     "已获取部分相关证据，但本轮回答生成或引用校验失败，不能把证据直接改写为确定结论。"
                 ),
                 "evidence_ids": [],
-                "error": str(exc),
+                "error": str(answer_error),
             })
         result["model_usage"] = budget.snapshot()
         return result

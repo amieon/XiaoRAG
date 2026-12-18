@@ -124,6 +124,11 @@ def evidence_prompt_view(
                 "expansion_kind": row.get("expansion_kind"),
                 "expanded_from": deepcopy(row.get("expanded_from") or []),
             }
+            retrieval = row.get("retrieval") if isinstance(row.get("retrieval"), Mapping) else {}
+            if isinstance(retrieval.get("mode"), str) and retrieval["mode"]:
+                selected[evidence_id]["retrieval_mode"] = retrieval["mode"]
+            if isinstance(retrieval.get("full_scan_kind"), str) and retrieval["full_scan_kind"]:
+                selected[evidence_id]["full_scan_kind"] = retrieval["full_scan_kind"]
             if row.get("record_type") == "table_row":
                 # 表格行需要把表头与单元格结构一并给模型，否则无法核对行列定位。
                 selected[evidence_id]["table_row"] = deepcopy(row.get("table_row") or {})

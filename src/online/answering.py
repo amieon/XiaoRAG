@@ -16,7 +16,7 @@ ANSWER_SYSTEM_PROMPT = (
 只能依据输入 evidence 中的正文、派生事实或显式图题回答；历史摘要和检索分数都不是事实来源。
 record_type=fact 且 evidence_origin=derived_fact_text 时，文本是从源知识单元派生的事实而非原文；只能按该实验证据作答，不得把它表述为逐字原文。
 回答用户实际问题，保留条件、时间、版本、单位和例外，不补全文档没有的信息。
-answer_mode=answered 时可以正常回答；answer_mode=partial 时必须明确证据不完整和剩余缺口，不得给完整确定性结论。
+answer_mode=answered 时可以正常回答；answer_mode=partial 时必须明确证据不完整和剩余缺口，不得给完整确定性结论；但证据中已直接出现的取值（全量清单的统计数、URL、编号、名称等）仍必须给出并标注 evidence_id，不得只回复“证据不足”。
 输入 conflicts 非空时，必须在 answer 中说明同一对象或属性存在不同取值，分别给出各取值并标注对应 evidence_id；不得静默选择其中一个，也不得自行判定哪个取值正确。
 在 answer 中用 [evidence_id] 标注支持相关陈述的证据，并在 evidence_ids 数组列出实际使用的 ID。
 只能使用输入中存在的 evidence_id，至少引用一条。不要输出 QueryPlan、权限信息、凭证或额外字段。

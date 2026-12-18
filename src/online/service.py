@@ -49,23 +49,34 @@ _RETRIEVAL_FIELDS = (
     "dense_rank", "dense_score", "dense_contribution",
     "bm25_rank", "bm25_score", "bm25_contribution", "matched_tokens",
     "rerank_rank", "rerank_score", "rerank_model",
+    "full_scan_rank", "full_scan_kind",
 )
 # 资产清单记录（页码/类型/题注）只在计数或资产枚举类查询里参与竞争，
 # 否则几百条派生记录会把普通正文单元挤出 top-k。
 _COUNTING_QUERY = re.compile(
-    r"(how\s+many|number\s+of|\bcount\b|counting|total\s+number|"
+    r"(how\s+many|"
+    # "least number of satellites" / "most number of ..." 是最值比较，不是计数题。
+    r"(?<!least )(?<!smallest )(?<!fewest )(?<!lowest )(?<!minimum )"
+    r"(?<!largest )(?<!greatest )(?<!highest )(?<!maximum )(?<!most )"
+    r"number\s+of|"
+    r"\bcount\b|counting|total\s+number|"
     r"多少|数量|几[个张份页]|总共有)",
     re.IGNORECASE,
 )
 _ASSET_QUERY = re.compile(
-    r"(chart|table|figure|photo|image|map|图表|图片|照片)",
+    r"(chart|table|figure|photo|image|map|diagram|picture|图表|图片|照片|地图)",
     re.IGNORECASE,
 )
+# 只有显式全量枚举词才算"资产枚举"；裸 what/which 不算
+# （"What does the map show?" 是问图的内容，不是枚举资产）。
 _ENUMERATION_QUERY = re.compile(
-    r"(\b(all|list|every|each|which|what)\b|所有|列出|哪些|每个)",
+    r"(\b(all|list|enumerate|every|each)\b|所有|全部|列出|哪些|每个)",
     re.IGNORECASE,
 )
 ASSET_INVENTORY_SCOPES = {"counting_only", "always", "never"}
+# 含视觉块的检索单元（正文包含图内 OCR 文本），计数时需随资产清单一起全量展开。
+_VISUAL_CONTENT_KINDS = frozenset({"image", "chart", "table", "figure", "seal"})
+FULL_SCAN_MODES = {"off", "counting"}
 
 
 def inventory_query(query: str) -> bool:
@@ -197,6 +208,17 @@ class EvidenceTaskService:
                 "routing_asset_inventory_scope_must_be_counting_only_always_or_never"
             )
         self.asset_inventory_scope = inventory_scope
+        # 计数/枚举类查询的确定性全量通道：不走 top_k 盲猜，按文档顺序枚举全部
+        # 视觉资产清单（及含图内文本的单元）或按章节取每节代表单元，保证"完整清单"
+        # 确实完整，避免模型以"证据没有完整清单"为由拒答计数题。
+        full_scan_mode = config.get("full_scan", "counting")
+        if full_scan_mode not in FULL_SCAN_MODES:
+            raise ValueError("routing_full_scan_must_be_off_or_counting")
+        full_scan_max_records = config.get("full_scan_max_records", 200)
+        if type(full_scan_max_records) is not int or full_scan_max_records < 1:
+            raise ValueError("routing_full_scan_max_records_must_be_positive_integer")
+        self.full_scan_mode = full_scan_mode
+        self.full_scan_max_records = full_scan_max_records
         self._sibling_cache: dict[str, dict[str, list[str]]] = {}
         self._inventory_cache: dict[str, set[str]] = {}
 
@@ -561,6 +583,106 @@ class EvidenceTaskService:
         self._inventory_cache[source] = ids
         return ids
 
+    @staticmethod
+    def _full_scan_query(query: str) -> bool:
+        """计数或资产枚举类问题走确定性全量枚举通道。"""
+        if not isinstance(query, str) or not query.strip():
+            return False
+        return inventory_query(query)
+
+    def _full_scan_ids(
+        self, source: str, allowed: set[str], query: str,
+    ) -> tuple[list[str], bool]:
+        """返回 (确定性顺序的待枚举 unit_id 列表, 是否因上限被截断)。
+
+        - 资产计数/枚举：枚举全部 asset_inventory 记录（每个视觉块恰好一条），
+          以及正文含视觉块（图/表/图内 OCR 文本）的检索单元；
+        - 其他计数：按 parent 分组取每节一个代表单元（最小 unit_id），
+          让模型看到所有章节标题与内容概览，而不是 top_k 里的零散片段。
+        全部按 (document_id, 首个页码, 首个 block_id, unit_id) 排序，结果可复现。
+        """
+        catalog = self.sessions[source].units_by_id
+        visual_query = bool(_ASSET_QUERY.search(query))
+        inventory_ids: list[str] = []
+        visual_unit_ids: list[str] = []
+        section_first: dict[str, tuple[str, str]] = {}
+        for unit_id in allowed:
+            unit = catalog.get(unit_id)
+            if not isinstance(unit, Mapping):
+                continue
+            schema = unit.get("schema_version")
+            if schema == "retrieval-asset-search.v1":
+                if unit.get("search_text_origin") == "asset_inventory":
+                    inventory_ids.append(unit_id)
+                continue
+            if schema != "retrieval-unit.v1":
+                continue
+            kinds = unit.get("content_kinds")
+            kind_set = {
+                str(kind).lower() for kind in kinds
+            } if isinstance(kinds, list) else set()
+            if kind_set & _VISUAL_CONTENT_KINDS:
+                visual_unit_ids.append(unit_id)
+                continue
+            parent_id = unit.get("parent_id")
+            if isinstance(parent_id, str) and parent_id:
+                current = section_first.get(parent_id)
+                if current is None or unit_id < current[0]:
+                    section_first[parent_id] = (unit_id, unit_id)
+
+        def sort_key(unit_id: str) -> tuple:
+            unit = catalog.get(unit_id) or {}
+            pages = unit.get("page_numbers")
+            first_page = (
+                min((page for page in pages if type(page) is int), default=10**9)
+                if isinstance(pages, list) else 10**9
+            )
+            refs = unit.get("source_refs")
+            block_id = ""
+            if isinstance(refs, list) and refs and isinstance(refs[0], Mapping):
+                block_id = str(refs[0].get("block_id") or refs[0].get("source_block_id") or "")
+            return (str(unit.get("document_id") or ""), first_page, block_id, unit_id)
+
+        if visual_query:
+            selected = sorted(set(inventory_ids), key=sort_key) + sorted(
+                set(visual_unit_ids), key=sort_key,
+            )
+        else:
+            selected = sorted(
+                (item[1] for item in section_first.values()), key=sort_key,
+            )
+        truncated = len(selected) > self.full_scan_max_records
+        return selected[: self.full_scan_max_records], truncated
+
+    def _full_scan_kind(self, source: str, unit_id: str) -> str:
+        """全量记录的呈现层级：资产清单（紧凑）→ 普通检索命中 → 其他全量单元。"""
+        unit = self.sessions[source].units_by_id.get(unit_id)
+        if not isinstance(unit, Mapping):
+            return "unknown"
+        if unit.get("schema_version") == "retrieval-asset-search.v1":
+            return "asset_inventory"
+        kinds = unit.get("content_kinds")
+        kind_set = {str(kind).lower() for kind in kinds} if isinstance(kinds, list) else set()
+        if kind_set & _VISUAL_CONTENT_KINDS:
+            return "visual_unit"
+        return "section_unit"
+
+    @staticmethod
+    def _evidence_priority(row: Mapping[str, Any]) -> tuple[int, int, str]:
+        """上下文预算分配顺序：资产清单 → 视觉全量单元 → 正常检索命中 → 章节全量单元。
+
+        视觉计数题（图表/照片）的完整答案在视觉全量单元里，必须优先于普通 BM25 片段；
+        非视觉计数题不抢在 BM25 命中之前，避免早期章节把真正相关的证据挤出预算；
+        资产清单（每条约 50–80 字）永远最先完整保留，否则计数题无法统计。
+        """
+        retrieval = row.get("retrieval") if isinstance(row.get("retrieval"), Mapping) else {}
+        unit_id = str(row.get("unit_id") or "")
+        if retrieval.get("mode") == "full_scan":
+            kind = retrieval.get("full_scan_kind")
+            tier = {"asset_inventory": 0, "visual_unit": 1}.get(kind, 3)
+            return (tier, retrieval.get("full_scan_rank", 10**12), unit_id)
+        return (2, retrieval.get("rank", 10**12), unit_id)
+
     def _unit_pages(self, source: str, unit_id: str) -> set[int]:
         unit = self.sessions[source].units_by_id.get(unit_id)
         if not isinstance(unit, Mapping):
@@ -858,11 +980,45 @@ class EvidenceTaskService:
                             item["unit_id"] for item in state["evidence"].values()
                         }:
                             state["evidence"][family_evidence["evidence_id"]] = family_evidence
+                full_scan_ids: list[str] = []
+                full_scan_truncated = False
+                if (
+                    self.full_scan_mode != "off" and source == "knowledge_units"
+                    and self._full_scan_query(query)
+                ):
+                    full_scan_ids, full_scan_truncated = self._full_scan_ids(
+                        source, query_allowed, query,
+                    )
+                    for scan_rank, scan_id in enumerate(full_scan_ids, 1):
+                        if scan_id in processed_unit_ids:
+                            continue
+                        processed_unit_ids.add(scan_id)
+                        scan_evidence, scan_rejection = self._accept(
+                            {
+                                "unit_id": scan_id, "mode": "full_scan",
+                                "full_scan_rank": scan_rank,
+                                "full_scan_kind": self._full_scan_kind(source, scan_id),
+                                "score": 0.5,
+                            },
+                            allowed, source,
+                        )
+                        if scan_rejection is not None:
+                            state["rejected"][scan_rejection] += 1
+                            continue
+                        if scan_evidence["unit_id"] not in {
+                            item["unit_id"] for item in state["evidence"].values()
+                        }:
+                            state["evidence"][scan_evidence["evidence_id"]] = scan_evidence
                 state["attempts"].append({
                     "round": round_no, "source": source, "scoped": scoped,
                     "query": query, "candidate_k": candidate_k, "hit_count": len(hits),
                     "page_hints": hints, "allowed_count": len(query_allowed),
                     "asset_inventory_allowed": inventory_allowed,
+                    "full_scan": {
+                        "applied": bool(full_scan_ids),
+                        "record_count": len(full_scan_ids),
+                        "truncated": full_scan_truncated,
+                    },
                     "accepted_new_count": len(state["evidence"]) - before,
                 })
                 state["refill_rounds"] = max(state["refill_rounds"], round_no)
@@ -1014,7 +1170,7 @@ class EvidenceTaskService:
             for group in groups:
                 ordered_evidence[group["group_id"]] = sorted(
                     states[group["group_id"]]["evidence"].values(),
-                    key=lambda row: (row["retrieval"].get("rank", 10**12), row["unit_id"]),
+                    key=self._evidence_priority,
                 )
             # 组间轮转，避免高分组耗尽预算后，其他必选组一条也没有进入 Context。
             max_rows = max((len(rows) for rows in ordered_evidence.values()), default=0)
@@ -1183,7 +1339,7 @@ class EvidenceTaskService:
                 **deepcopy(evidence),
                 "group_ids": sorted(group_ids_by_evidence[evidence_id], key=group_order.get),
             })
-        evidence_rows.sort(key=lambda row: (row["retrieval"].get("rank", 10**12), row["evidence_id"]))
+        evidence_rows.sort(key=lambda row: (*self._evidence_priority(row), row["evidence_id"]))
         # 跨源标注：同一原文的 unit 视图与 fact 视图互相指向，避免被当成两条独立佐证。
         unit_rows_by_id: dict[str, list[str]] = {}
         fact_rows_by_source: dict[str, list[str]] = {}
