@@ -1,31 +1,40 @@
 # MMLongBench-Doc 本地评测：运行命令、排错记录与当前结论
 
-最后更新：2026-12-17。
+最后更新：2026-12-18。
 
 本文记录当前 XiaoRAG 在 MMLongBench-Doc 前 30 题上的真实运行方式、已经发生的错误、对应修复和尚未解决的问题。它不是最终准确率报告，也不能用单元测试或前 3 题结果代替全量验收。
 
 ## 1. 当前可用基线与边界
 
-当前推荐的 pilot 配置是：
+当前冻结的 pilot 配置（v9 口径）是：
 
 ```text
-本地 BM25
+v16 索引（chapter_tree + asset-inventory，本地 BM25）
 → 确定性 direct-plan 首计划
 → Reviewer 复核
 → 最多一次重规划
-→ EvidenceAnswerer 简洁回答
+→ EvidenceAnswerer 简洁回答（partial 时仍须给出已直接出现的取值）
 → eval-run.v1
-→ 离线确定性评分＋人工语义复核
+→ 离线确定性评分（score_run.py）
+→ 自由文本语义裁判（judge_answers.py，deepseek-flash）
 ```
+
+v9 在 30 题上的结果（详见 §14）：
+
+- `errors=0`，30 题全部产出 `answered`；
+- `deterministic_answer_accuracy=0.30`、`answer_score_mean=0.3840`；
+- 语义裁判：`semantic_decided=23`、`judge_correct=10`、`judge_incorrect=10`、`semantic_accuracy_on_decided=0.5652`、`semantic_accuracy_on_text_tasks=0.6875`；
+- 按题去重后正确并集 **19/30**（确定性正确或裁判正确），为 v7（17）以来最好；
+- 页级召回 `page_recall_at_k=0.75`（45/60）、完整页组 `0.7407`（20/27）。
 
 关键边界：
 
 - 不需要 pgvector；本轮 `retrieval_backend=local_bm25`。
 - `direct_plan=true` 表示首计划由代码确定性生成，不是完整 Agent 的 LLM 规划效果。
 - Reviewer 和 Answerer 仍真实调用 DeepSeek，包含权限、质量、文档范围、证据覆盖和引用门禁。
-- 前 3 题最新稳定配置为 `errors=0`、Page Recall 为 `4/4`、完整页组召回为 `3/3`；语义上前两条正确，第三条仍错选 `18–29`，不能写成 3/3 正确。
-- 第三条暴露的 partial 过度自信问题已补充提示词约束，但尚未重新运行验证，不能提前宣称修复。
-- 自然语言答案的严格精确匹配率不等于语义正确率。`human_review_required` 需要人工或单独定义的语义复核。
+- 自然语言答案的严格精确匹配率不等于语义正确率。`human_review_required` 需要语义裁判或人工复核；裁判本身有时也会选错口径（见 000002）。
+- 当前未通过 11 题中，6 题是图内信息未被 OCR/文本化（§14.3），不是检索或提示词能修的；不要把这 6 题当作“再调提示词就能过”。
+- 计数题（000011/000012/000025）的真实计数依赖全文逐段核对，BM25 无法保证；当前策略只要求模型如实说明缺口并给出已直接看到的取值，不追求整数全对。
 
 ## 2. 关键文件与提示词位置
 
@@ -53,9 +62,11 @@
 - `number`：只写数值及必要单位；
 - `list`：写 JSON 数组；
 - `answered`：仍须带真实 `[evidence_id]`；
-- `partial`：要求以“证据不足，无法确定”开头；比较、最高或排名问题未覆盖全部必要对象时，不得给出确定名次或唯一候选。
+- `partial`：要求以“证据不足，无法确定”开头并说明缺口，但**随后仍须写出证据里已直接给出的取值或统计**（例如全量清单的计数、页面文本中的 URL／编号／名称）并标注 `evidence_id`，不得只写缺口；比较、最高或排名问题未覆盖全部必要对象时，不得给出确定名次或唯一候选。
 
-最后一条是**提示词约束，不是确定性的语义校验器**。是否真正减少 `18–29` 这类错误，必须重新跑模型并人工抽检。
+`ANSWER_SYSTEM_PROMPT` 第 19 行以及 `REVIEWER_SYSTEM_PROMPT` 中与之配套的约束（补检查询不得替换原问题指标或口径、clarify 仅在关键指代缺失时使用、同页唯一短链接等直接取值可判 ready、`full_scan` 全量枚举记录可直接用于计数/枚举）也都是**提示词约束，不是确定性校验器**，效果必须靠重跑与逐题复核确认。
+
+2026-12-18 新增：`src/online/chat.py` 对 Reviewer 和 Answerer 共享重试，判定条件为 `chat_model_response_content_empty` 或 `finish_reason='length'`；Answerer 失败时把 `evidence_view_chars` 减半、重建 `evidence_view` 后重试一次并记 `answer_retry_count=1`（v8 的 000004 `run_error` 由此消除）。`src/evaluation/answers.py` 新增 `number_within_rounding`，舍入边界样本改由语义裁判判定。
 
 ## 3. 数据与任务集
 
@@ -98,35 +109,39 @@ datasets\MMLongBench-Doc\data\documents\*.pdf
 
 原始 PDF 路径不能移动或改名。`document_id` 由规范化绝对源路径派生，PDF SHA-256 只表示内容版本。
 
-## 4. 传统章节树与本地索引
+## 4. 章节树与本地索引
 
-当前使用 `native_fixed`，不再运行 Qwen 标题分类：
+### 4.1 当前 v16 构建链路
+
+v9 评测使用的索引是 `var\mmlong-dev-30-build-v16\unit-index`，构建链路：
 
 ```text
-run_parser
-→ build_chunks_batch --structure-strategy native_fixed
-→ export_retrieval_units --producer native_fixed
-→ build_retrieval_index
+run_parser（GPU 解析，config\parser.json：图表保留 detailed_visual 识别文本）
+→ build_chunks_batch（章节树 chapter_tree）
+→ export_retrieval_units --producer chapter_tree --asset-inventory
+→ merge_retrieval_units（合并为 merged\）
+→ build_retrieval_index --export ...\merged
 ```
 
-切块已完成时，导出检索单元。以下变量仅为示例，输出目录必须是新的空目录：
+导出示例（变量仅为示例，输出目录必须是新的空目录）：
 
 ```powershell
-$buildRoot = "var\mmlong-dev-30-build-v10-visual"
+$buildRoot = "var\mmlong-dev-30-build-v16"
 $retrievalDir = Join-Path $buildRoot "retrieval"
 $indexDir = Join-Path $buildRoot "unit-index"
 ```
 
 ```powershell
 .venv\Scripts\python.exe scripts\offline\export_retrieval_units.py `
-  --input "$buildRoot\chunks" `
+  --input "$buildRoot\chunks\documents\05\chunks.jsonl" `
   --security config\security.json `
-  --producer native_fixed `
-  --output "$retrievalDir" `
-  --model models\bge-small-zh-v1.5 `
-  --device cpu `
-  --batch-size 16
+  --producer chapter_tree `
+  --output "$retrievalDir\documents\05" `
+  --asset-inventory `
+  --model models\bge-small-zh-v1.5
 ```
+
+> 模型名在 Windows 上必须写成反斜杠形式 `models\bge-small-zh-v1.5`，与既有导出记录保持一致，否则批次复用／清单校验会对不上。
 
 批量导出的正确结构是：
 
@@ -149,6 +164,19 @@ $retrievalDir\
 ```
 
 不要把 `--export` 写成 `$retrievalDir`，否则会报 `corpus_manifest_missing`。
+
+### 4.2 历史：`native_fixed`
+
+早期（v2–v10）使用 `native_fixed`，不再运行 Qwen 标题分类：
+
+```text
+run_parser
+→ build_chunks_batch --structure-strategy native_fixed
+→ export_retrieval_units --producer native_fixed
+→ build_retrieval_index
+```
+
+旧目录（`var\mmlong-dev-30-build-v10-visual` 等）只用于失败分析，不要与新索引混用。
 
 ## 5. pgvector 是否必需
 
@@ -194,35 +222,39 @@ $env:XIAORAG_LLM_API_KEY = $env:DEEPSEEK_API_KEY
 .venv\Scripts\python.exe scripts\eval\run_xiaorag.py `
   --tasks outputs\eval\mmlong-dev-3\tasks.jsonl `
   --task-manifest outputs\eval\mmlong-dev-3\manifest.json `
-  --index "$buildRoot\unit-index" `
-  --output-dir outputs\eval\mmlong-dev-3-bm25-direct-replan4096-run `
+  --index var\mmlong-dev-30-build-v16\unit-index `
+  --output-dir outputs\eval\mmlong-dev-3-bm25-direct-replan8192-run `
   --principal group:engineering `
   --accept-quality unknown `
   --direct-plan `
+  --base-url https://api.deepseek.com/v1 `
+  --model deepseek-flash `
   --max-replan-rounds 1 `
   --max-refill-rounds 2 `
   --max-top-k 20 `
   --max-candidate-k 50 `
   --max-context-budget-chars 20000 `
   --evidence-view-chars 20000 `
-  --max-model-tokens 160000 `
-  --reviewer-max-tokens 8192 `
-  --answer-max-tokens 1600 `
+  --max-model-tokens 400000 `
+  --max-model-calls 12 `
+  --max-search-calls 24 `
+  --planner-max-tokens 2400 `
+  --reviewer-max-tokens 16384 `
+  --answer-max-tokens 8192 `
   --concise-answers
 ```
 
-参数含义：
+参数含义（自 v7 冻结，v9 沿用）：
 
 - `--accept-quality unknown`：显式允许未标质量的导出单元进入本次实验，不把它们改标为 `pass`；混合质量状态需重复传 `--accept-quality`。
-- `--direct-plan`：首计划不调用规划 LLM，固定为单组 semantic 检索；`top_k` 直接用 `--max-top-k`（不再写死 10）。
-- `--max-top-k 20`／`--max-context-budget-chars 20000`／`--evidence-view-chars 20000`：图题补上下文后的小表格块仍排在 12–18 名，三者要一起放大；Reviewer 的 `need_more` 补检固定按运行时上限执行。token 总预算也随之从 60000 提到 160000：20k 上下文下 Reviewer 两轮复核加回答单题已实测消耗 67k（80k 仍会在回答前触发 `model_token_budget_exceeded_before_call`）。
-- 索引需用带视觉上下文的切块重建（`context_prefix` 里多了同页相邻的图题／表题／最近标题）；旧索引没有这段文字，放大预算也不会把金标表块拉上来。
-- `--max-replan-rounds 1`：允许 Reviewer 在缺证据时生成并执行一次新计划；设为 0 曾导致正确补检请求被截断。
-- `--reviewer-max-tokens 8192`：Reviewer 单次输出上限；`1600` 曾在复杂 review 上出现 `finish_reason='length'`，`4096` 在 `deepseek-flash` 开思考时也会被 reasoning 吃光、返回空 `content`（`chat_model_response_content_empty:finish_reason='length'`），所以留到 8192。
-- `--answer-max-tokens 1600`：Answerer 单次输出上限。
-- `--concise-answers`：启用按答案类型区分的简洁输出。
+- `--direct-plan`：首计划不调用规划 LLM，固定为单组 semantic 检索；`top_k` 直接用 `--max-top-k`。
+- `--max-top-k 20`／`--max-candidate-k 50`／`--max-context-budget-chars 20000`／`--evidence-view-chars 20000`：三者要一起放大，否则图题补上下文后的小表格块排在 12–18 名会被截掉。
+- `--max-model-tokens 400000`／`--max-model-calls 12`／`--max-search-calls 24`：放大上下文和重规划后的累计预算与调用次数；token 预算低于 400k 时，复杂题会在回答前触发 `model_token_budget_exceeded_before_call`。
+- `--planner-max-tokens 2400`／`--reviewer-max-tokens 16384`／`--answer-max-tokens 8192`：`deepseek-flash` 开思考时 reasoning 会吃掉输出配额，4096 级别曾返回空 `content`（`chat_model_response_content_empty:finish_reason='length'`），因此分别留 2400/16384/8192；配合 `chat.py` 的空响应重试。
+- 索引必须是 `var\mmlong-dev-30-build-v16\unit-index`（chapter_tree + asset-inventory）；旧索引没有资产清单和视觉正文，放预算也没用。
+- `--base-url https://api.deepseek.com/v1 --model deepseek-flash`：v7 起实测口径；密钥仍只走 `XIAORAG_LLM_API_KEY`。
 
-### 7.2 三十题 pilot
+### 7.2 三十题 pilot（v9 冻结口径）
 
 三题确认无系统错误后，仅替换任务和输出目录，其他参数保持一致：
 
@@ -230,24 +262,29 @@ $env:XIAORAG_LLM_API_KEY = $env:DEEPSEEK_API_KEY
 .venv\Scripts\python.exe scripts\eval\run_xiaorag.py `
   --tasks outputs\eval\mmlong-dev-30\tasks.jsonl `
   --task-manifest outputs\eval\mmlong-dev-30\manifest.json `
-  --index "$buildRoot\unit-index" `
-  --output-dir outputs\eval\mmlong-dev-30-bm25-direct-replan4096-run `
+  --index var\mmlong-dev-30-build-v16\unit-index `
+  --output-dir outputs\eval\mmlong-dev-30-bm25-direct-replan8192-v9-run `
   --principal group:engineering `
   --accept-quality unknown `
   --direct-plan `
+  --base-url https://api.deepseek.com/v1 `
+  --model deepseek-flash `
   --max-replan-rounds 1 `
   --max-refill-rounds 2 `
   --max-top-k 20 `
   --max-candidate-k 50 `
   --max-context-budget-chars 20000 `
   --evidence-view-chars 20000 `
-  --max-model-tokens 160000 `
-  --reviewer-max-tokens 8192 `
-  --answer-max-tokens 1600 `
+  --max-model-tokens 400000 `
+  --max-model-calls 12 `
+  --max-search-calls 24 `
+  --planner-max-tokens 2400 `
+  --reviewer-max-tokens 16384 `
+  --answer-max-tokens 8192 `
   --concise-answers
 ```
 
-每次修改模型、质量范围、检索预算或提示词后都必须换一个新输出目录，不能续跑旧实验。只有完全相同的冻结配置才能追加 `--resume`。
+每次修改模型、质量范围、检索预算或提示词后都必须换一个新输出目录，不能续跑旧实验。只有完全相同的冻结配置才能追加 `--resume`。v9 的冻结配置快照见 `outputs\eval\mmlong-dev-30-bm25-direct-replan8192-v9-run\run-manifest.json`（`index_id` 为 `sha256:bc738660…`）。
 
 运行产物：
 
@@ -261,18 +298,18 @@ turns\              原始计划、TaskContext、reviews、回答与错误
 
 ## 8. 离线评分与人工复核
 
-以三题为例：
+以三十题 v9 为例（`score_run.py` 只消费 `runs.jsonl`，**不消费 judge 目录**；`--runs` 是必填参数，没有 `--run-dir`／`--judge-dir`，输出目录必须是新的空目录、无需预建）：
 
 ```powershell
 .venv\Scripts\python.exe scripts\eval\score_run.py `
-  --tasks outputs\eval\mmlong-dev-3\tasks.jsonl `
-  --task-manifest outputs\eval\mmlong-dev-3\manifest.json `
-  --runs outputs\eval\mmlong-dev-3-bm25-direct-replan4096-run\runs.jsonl `
-  --output-dir outputs\eval\mmlong-dev-3-bm25-direct-replan4096-score `
+  --tasks outputs\eval\mmlong-dev-30\tasks.jsonl `
+  --task-manifest outputs\eval\mmlong-dev-30\manifest.json `
+  --runs outputs\eval\mmlong-dev-30-bm25-direct-replan8192-v9-run\runs.jsonl `
+  --output-dir outputs\eval\mmlong-dev-30-bm25-direct-replan8192-v9-score `
   --top-k 10
 ```
 
-三十题使用对应的 `mmlong-dev-30` 任务和运行目录即可。评分不调用模型，修复评分逻辑后可换一个新评分目录免费重评。
+三题使用 `mmlong-dev-3` 任务和对应运行目录即可。评分不调用模型，修复评分逻辑后可换一个新评分目录免费重评。
 
 主要指标：
 
@@ -306,16 +343,20 @@ human_note
 
 ### 8.1 自由文本语义裁判（需要模型密钥）
 
-`score_run.py` 的 `answer_score_mean` 对自由文本只做精确匹配，正确复述也会落进 `human_review_required`。需要自动看语义正确率时，在评分之外再跑 `judge_answers.py`：
+`score_run.py` 的 `answer_score_mean` 对自由文本只做精确匹配，正确复述也会落进 `human_review_required`。需要自动看语义正确率时，在评分之外再跑 `judge_answers.py`（同样用 `--runs`，不是 `--run-dir`；`--base-url`／`--model` 建议显式传，输出目录必须是新的空目录）：
 
 ```powershell
 .venv\Scripts\python.exe scripts\eval\judge_answers.py `
   --tasks outputs\eval\mmlong-dev-30\tasks.jsonl `
   --task-manifest outputs\eval\mmlong-dev-30\manifest.json `
-  --runs outputs\eval\mmlong-dev-30-bm25-direct-replan4096-run\runs.jsonl `
-  --output-dir outputs\eval\mmlong-dev-30-bm25-direct-replan4096-judge `
-  --judge-max-tokens 4096
+  --runs outputs\eval\mmlong-dev-30-bm25-direct-replan8192-v9-run\runs.jsonl `
+  --output-dir outputs\eval\mmlong-dev-30-bm25-direct-replan8192-v9-judge `
+  --base-url https://api.deepseek.com/v1 `
+  --model deepseek-flash `
+  --judge-max-tokens 8192
 ```
+
+`--judge-max-tokens` 默认 4096；若出现 `chat_model_response_content_empty:finish_reason='length'`，提到 8192 并换新目录（或 `--resume`）。
 
 - 与 `run_xiaorag.py` 相同，读取 `XIAORAG_LLM_API_KEY`、`XIAORAG_LLM_BASE_URL`、`XIAORAG_LLM_MODEL`；缺少密钥会在任何模型调用前报错。
 - 只对 `text`／`claims` 中确定性精确匹配未判对的运行调用裁判；`integer`／`number`／`list`／`unanswerable` 继续用确定性规则（行状态 `skipped_non_text`）。`run_error` 行不调用裁判。
@@ -345,6 +386,12 @@ human_note
 | `query_plan_context_budget_exceeded_runtime_guardrail` | 规划器此前只能在输出后校验，不知道运行时上限 | `QueryPlanner.__init__` 在系统提示中加入 top-k、candidate、Context、refill、组数硬上限 |
 | Reviewer 正确提出补检但没有执行 | 设置了 `--max-replan-rounds 0` | direct-plan 下允许一次重规划；000000 随后成功得到 `less well off` |
 | 000002 仍确定输出 `18–29` | Reviewer 为 `need_more`，Answerer 却在 partial 下给确定名次 | 归类为 partial 过度自信；已在 `_answer_output_instruction` 加强约束，尚待重新验证 |
+| `judge_answers.py`／`score_run.py` 报 `error: the following arguments are required: --runs` | 沿用了旧参数 `--run-dir`／`--judge-dir` | 改用 `--runs <…>\runs.jsonl`；`score_run.py` 不消费 judge 目录；两个脚本的 `--output-dir` 都必须是新的空目录 |
+| v8 的 000004 记为 `run_error` | Answerer 返回空 `content` 或 `finish_reason='length'`（deepseek-flash 思考吃光输出配额） | `chat.py` 对 Reviewer/Answerer 共享重试：命中 `chat_model_response_content_empty` 或 `finish_reason='length'` 时，Answerer 把 `evidence_view_chars` 减半、重建 `evidence_view` 重试一次并记 `answer_retry_count=1`；v9 已无 error，000004 答 6 正确 |
+| `number` 题在舍入边界被确定性规则误判 | 预测写了“约/大约”或小数位不同 | `answers.py` 新增 `number_within_rounding`，边界样本交语义裁判（v9 的 000007 由裁判判对） |
+| 000012 资产清单已全量仍答 `2`（金标 7） | `Annual totals …` 注记与图表的归属关系靠语义，`full_scan` 清单不含该归属 | 记为已知问题，不改评分规则迁就；等待视觉/结构增强 |
+| 000020 v8 正确、v9 回退 | Reviewer 补检查询漂移成“地图图题/地理地图”，第二轮未带回 p18 组织架构文本单元，上下文仅用 7923/20000 字符 | 属查询生成随机性；未改提示词针对单题打补丁 |
+| 000025 计数题两轮并集只覆盖 13/19 家 | `full_scan` 非视觉分支按 `parent_id` 每节只取一个完整单元且 tier 3，`bm25` 20 条占掉 16,981/20,000 字符；p17 组织架构图中的城市名还被版式模型判成 19 个假 `paragraph_title` 父节点 | 记为结构型计数缺口；若要修需引入“紧凑章节清单”合成证据并调整优先级，涉及 `service.py` 证据契约，尚未实施 |
 
 ## 10. 实验结果演化与哪些不能作为最终结果
 
@@ -359,8 +406,11 @@ human_note
 | direct-plan 禁止重规划 | `errors=0`、Page Recall `100%` | Reviewer 能发现缺证据，但补检被禁止；仅 000001 语义正确 |
 | direct-plan＋一次重规划，Reviewer 1600 | `errors=1`、Page Recall `100%` | 000000、000001 语义正确；000002 Reviewer 输出长度不足 |
 | Reviewer 4096 | `errors=0`、Page Recall `100%`、完整页组 `100%` | 运行稳定；000002 仍错选 18–29，语义上暂时约 2/3 |
+| 三十题 v7（v14 索引，8192/16384 冻结参数首次成型） | `errors=0`、det 0.20、answer_score 0.2804、judge 11 对 13 错（decided 26，acc 0.50）、page recall 0.8333（50/60）、完整页组 0.7407、human_review 24；正确并集 17/30 | 检索侧最强的一版，但“图内文字没进正文”导致视觉题大量靠猜 |
+| 三十题 v8（v16 索引：视觉正文 + 资产清单 + 空响应重试 + 提示词收紧） | `errors=1`（000004 `run_error`）、det 0.2667、answer_score 0.3362、judge 9 对 12 错（decided 23，acc 0.4783）、page recall 0.7833（47/60）、完整页组 0.7407、human_review 21；正确并集 17/30 | 并集没涨：000004 error、000028 退化，但视觉题答案从“乱答”转为“如实说缺口”（对 integer 不得分，对 unanswerable 有利） |
+| 三十题 v9（修复 000004 重试，judge 舍入边界交裁判） | `errors=0`、det 0.30、answer_score 0.3840、judge 10 对 10 错（decided 23，acc 0.5652，text 题 0.6875）、page recall 0.75（45/60）、完整页组 0.7407、human_review 21；正确并集 **19/30** | 目前最好的一版；新增 000004/000024/000028，回退 000020（查询漂移）；剩余 11 题中 6 题是图内信息 |
 
-保留这些目录用于失败分析，不覆盖、不拼接。最终报告应固定一组配置重新跑完整目标集，而不是从历史目录里挑最好数字。
+保留这些目录用于失败分析，不覆盖、不拼接。最终报告应固定一组配置重新跑完整目标集，而不是从历史目录里挑最好数字。v9 逐题状态见 §14。
 
 ## 11. 当前三个典型问题
 
@@ -378,22 +428,30 @@ human_note
 
 最终引用包含第 19 页，回答 `Latinos interviewed by cellphone`，语义正确。附加人数解释导致严格精确匹配不得分。
 
-### 11.3 000002：Reviewer 正确，Answerer partial 越权
+### 11.3 000002：从 partial 越权演化为口径选错
 
-Reviewer 明确说只有 18–29 的增幅，其他子群体基线缺失，因此 `need_more`。Answerer 却输出 18–29，未说明无法确定。这是 partial 回答约束失败，不应归因于 Reviewer。
+早期版本中 Reviewer 因其他子群体基线缺失判 `need_more`，Answerer 却在 partial 下确定输出 18–29；这是 partial 回答约束失败，已补提示词。
 
-同时，包含 `some college +20` 的证据曾在 TaskContext 出现，但最终没有成为回答依据，说明还需审计 Context 保留与最终引用，不能只归因于模型能力。
+v9 中该题已不是 partial：上下文里同时存在两份表——p10 按“将个人财务状况评为 excellent/good 的比例”统计（18–29 增幅 +27pp 最大），p14 按“预计家庭财务状况会改善”统计（`Some college or more` 85→65、+20 最大，18–29 仅 +13）。Reviewer 采用了 p10 的口径并判 ready，Answerer 随之给出 18–29。金标准是 p14 的 `Some college or more`，对应证据 `ev_c11a3b4d516757d794fc3386` 文本可见 `Some college or more | 85 | 65 | +20` 与 `Ages 18-29 | 90 | 77 | +13`。
+
+说明：检索和上下文都已到位，失败点是**口径选择**，不是召回或截断。已在 Reviewer 提示词中加入“不得把原问题指标替换成相近指标”的约束，但 v9 运行仍出现同题选错口径，因此仍属未彻底修复项。
 
 ## 12. 尚未完成的工作
 
-1. **图表数据构建**：正确页中的图内数值可能未进入知识正文；提高 Context 不能凭空生成这些值。
-2. **三级证据保留审计**：分别计算 BM25 retrieved、TaskContext evidence、Answerer evidence_ids 的金标准页／单元保留率。
-3. **保存最终 evidence view**：目前原始 turn 有 TaskContext 和 reviews，但还需要更方便地区分 Reviewer 之前的预算裁剪与 Answerer 自己选错证据。
-4. **partial 过度自信验证**：新提示词尚未跑三题回归；需要确认不再把唯一可见候选写成第一名。
-5. **自然语言语义复核**：完成 30 题人工复核，分别报告确定性匹配与人工语义正确率。
-6. **完整 Agent 规划评测**：direct-plan 是检索／回答基线，完整 LLM 规划器仍有独立错误率需要报告和改进。
-7. **hybrid 对照**：尚无 pgvector dense＋BM25 的有效结果，不得把当前 BM25 baseline 写成 hybrid。
-8. **扩大样本**：前 3 题稳定性不能外推到 30 题，更不能外推到全量 1082 题。
+1. **让图进上下文**：v9 未通过的 11 题里有 6 题是图内信息（列归属、颜色映射、图形语义）未被 OCR 保留。三条候选路线：
+   - 离线强 VLM 结构化转写 + 数值回验（本地 PaddleOCR-VL-1.6 长提示词已证伪：会复读 9500–15000 字符／编造全 0 表；需外部视觉 API 或本地更大的 VLM，如 Qwen2.5-VL-7B 量化）；
+   - 查询期视觉代理（需要新证据契约，工程量大）；
+   - 纯文本几何重建（用 OCR 行 bbox 重建表格行列、颜色像素采样，不用视觉模型）。
+   待决定是否有外部视觉模型 API key。
+2. **结构型计数题**：000025 的 `full_scan` 非视觉分支每节只取一个完整单元、优先级 tier 3，而 bm25 20 条占掉 16,981/20,000 字符；p17 城市名被版式模型误判成 19 个假标题父节点。“紧凑章节清单＋提升 full_scan 优先级”需要新增合成证据记录类型（侵入 `_accept`／`record_type` 白名单／`evidence_id` 哈希／`context_views`），方案未获批准，暂不实施；语义型计数（散句实体）接受无解。
+3. **000002 口径选择**：检索与上下文正确，模型选错统计口径；提示词约束尚未消除。
+4. **000020 查询漂移**：v8 正确、v9 回退，属补检查询生成随机性，未做针对性修复。
+5. **三级证据保留审计**：分别计算 BM25 retrieved、TaskContext evidence、Answerer evidence_ids 的金标准页／单元保留率。
+6. **保存最终 evidence view**：原始 turn 有 TaskContext 和 reviews，但仍需更方便地区分 Reviewer 之前的预算裁剪与 Answerer 自己选错证据。
+7. **人工语义复核**：v9 的 judge 判对/判错各 10 题，尚未逐题人工抽检（至少应覆盖 judge 已判的 23 题）。
+8. **完整 Agent 规划评测**：direct-plan 是检索／回答基线，完整 LLM 规划器仍有独立错误率需要报告和改进。
+9. **hybrid 对照**：尚无 pgvector dense＋BM25 的有效结果，不得把当前 BM25 baseline 写成 hybrid。
+10. **扩大样本**：已准备扩样脚本见 §14.4（116 题 / 9 份新文档 / 216 页），30 题结论不能外推到全量 1082 题。
 
 ## 13. 复现纪律
 
@@ -404,3 +462,140 @@ Reviewer 明确说只有 18–29 的增幅，其他子群体基线缺失，因�
 - 不用子串包含或编辑距离阈值直接宣布自然语言答案语义正确。
 - 不静默接受未知 ID、缺失块、旧索引、陈旧检查点、越权证据或失败运行。
 - 每次改动后保留失败目录和运行清单，真实记录哪些指标改善、哪些退化。
+
+## 14. 前 30 题逐题状态（v9 冻结口径，2026-12-18）
+
+### 14.1 口径与产物
+
+- 索引：`var\mmlong-dev-30-build-v16\unit-index`（chapter_tree＋asset-inventory；`index_id=sha256:bc73866023a31a602ec7703803ff5cc2ac651d04f0520d82a856ffcadeb68ec8`）。
+- 任务：`outputs\eval\mmlong-dev-30\tasks.jsonl`、`manifest.json`（任务集哈希 `a20fe2f1…`）。
+- 运行命令：§7.2；运行产物 `outputs\eval\mmlong-dev-30-bm25-direct-replan8192-v9-run`。
+- 评分：`outputs\eval\mmlong-dev-30-bm25-direct-replan8192-v9-score`（`score_run.py`，`--runs ...\runs.jsonl`）。
+- 语义裁判：`outputs\eval\mmlong-dev-30-bm25-direct-replan8192-v9-judge`（`judge_answers.py`，`answer-judge-v2`，`deepseek-flash`）。
+- 判定口径：**通过＝确定性评分正确，或语义裁判 `verdict=correct`**；30 题均 `run_status=answered`、`errors=0`。
+
+三版核心指标对比：
+
+| 指标 | v7 | v8 | v9 |
+|---|---|---|---|
+| errors | 0 | 1（000004 `run_error`） | 0 |
+| deterministic_answer_accuracy | 0.20 | 0.2667 | **0.30** |
+| answer_score_mean | 0.2804 | 0.3362 | **0.3840** |
+| judge_correct / judge_incorrect | 11 / 13 | 9 / 12 | **10 / 10** |
+| semantic_accuracy_on_decided | 0.50（26） | 0.4783（23） | **0.5652（23）** |
+| semantic_accuracy_on_text_tasks | 0.6875 | 0.625 | **0.6875** |
+| page_recall_at_k | 0.8333（50/60） | 0.7833（47/60） | 0.75（45/60） |
+| complete_page_recall_at_k | 0.7407（20/27） | 0.7407（20/27） | 0.7407（20/27） |
+| human_review_required | 24 | 21 | 21 |
+| 正确题并集（去重） | 17/30 | 17/30 | **19/30** |
+
+`answer_score_mean` 不是准确率：它把非精确匹配的自由文本记为 0（即使语义正确，如 000000/000001）。真正的语义通过情况看“正确题并集”与 `judge` 判定。
+
+### 14.2 三十题状态表
+
+✓＝该版通过（确定性正确或裁判正确）；✗＝未通过。说明里的“页 x/y”为 v9 页级召回 matched/gold。
+
+| ID | 类型 | 金标准 | v7 | v8 | v9 | v9 说明 |
+|---|---|---|---|---|---|---|
+| 000000 | text | Less well-off | ✓ | ✓ | ✓ | 裁判正确；中文表述＋5% 语义等价 |
+| 000001 | text | Latinos interviewed by cellphone | ✓ | ✓ | ✓ | 裁判正确 |
+| 000002 | text | Some college or more | ✓ | ✗ | ✗ | 口径选错：用了 p10 excellent/good 表（18–29 +27pp），金标在 p14（Some college or more +20）；页 1/1 |
+| 000003 | integer | 8 | ✓ | ✓ | ✓ | 确定性整数正确 |
+| 000004 | integer | 6 | ✗ | ✗ | ✓ | v9 确定性正确；v7 错、v8 `run_error`，空响应重试后修复 |
+| 000005 | text | Poor Financial Condition | ✓ | ✓ | ✓ | 裁判正确 |
+| 000006 | list | ["White", "10%"] | ✗ | ✗ | ✗ | 图内信息：p11 表列归属丢失（53%→51% 被判 2pp），pred 答 White + 2pp；页 1/1 |
+| 000007 | number | 18.29 | ✓ | ✓ | ✓ | 确定性 `number_parse_failed`（答“约18.3%”），裁判正确 |
+| 000008 | unanswerable | （应拒答） | ✓ | ✓ | ✓ | 确定性拒答正确（报告不含 2024 数据） |
+| 000009 | unanswerable | （应拒答） | ✓ | ✓ | ✓ | 确定性拒答正确 |
+| 000010 | text | no leans who are male | ✓ | ✓ | ✓ | 裁判正确 |
+| 000011 | integer | 3 | ✗ | ✗ | ✗ | 计数：Reviewer 两轮 `need_more`（要求 asset 逐条属性注记），`replan_budget_exhausted`；答“无法确定…仅见 1 处”；页 2/2 |
+| 000012 | integer | 7 | ✗ | ✗ | ✗ | 计数：`full_scan` 覆盖全量资产，但“来源注记→图表”归属靠语义，答 2；页 6/7 |
+| 000013 | text | Berlin School of Experimental Psychology | ✓ | ✓ | ✓ | 裁判正确 |
+| 000014 | number | 21.0 | ✗ | ✗ | ✗ | 图内信息：p14 图 OCR 乱序，2005/2010 列映射丢失，partial；页 1/1 |
+| 000015 | text | 0-375 miles | ✗ | ✗ | ✗ | 图内信息：四区间已识别，但颜色→区间映射缺失，partial；页 1/1 |
+| 000016 | text | Elements of objects tend to be perceptually grouped together… | ✓ | ✓ | ✓ | 裁判正确 |
+| 000017 | text | Eating out | ✗ | ✗ | ✗ | 图内信息：周末支出图分类与 2005/2010 列对应丢失，partial；页 1/1 |
+| 000018 | text | Europe | ✗ | ✗ | ✗ | 图内信息：OCR 仅有课程概览（33 lectures…），无各大洲注册人数，partial；页 1/1 |
+| 000019 | list | ["Circle", "Rectangle"] | ✗ | ✗ | ✗ | 图内信息：只有 Closure 文字定义，无示意图形，partial；页 1/1 |
+| 000020 | text | The centres of Indian Space Programme | ✗ | ✓ | ✗ | 查询漂移：补检查询变成“地图图题/地理地图”，第二轮未带回 p18 组织架构文本；上下文仅用 7923/20000 字符；页 0/1 |
+| 000021 | text | 2015-2016 | ✓ | ✓ | ✓ | 裁判正确（pred `2015-16`） |
+| 000022 | list | 8 项遥感应用（Agricultural Drought、Forest Fire…） | ✓ | ✓ | ✓ | 裁判正确 |
+| 000023 | text | National Atmospheric Research Laboratory | ✓ | ✓ | ✓ | 确定性精确匹配 |
+| 000024 | text | Space Science & Planetary Exploration Satellites. | ✗ | ✗ | ✓ | 裁判正确；v7/v8 错 |
+| 000025 | integer | 19 | ✗ | ✗ | ✗ | 计数：两轮并集覆盖 13/19，始终缺 DECU/LEOS/MCF/NRSC/NE-SAC/IIST；bm25 占 16,981/20,000 字符挤掉 full_scan；页 5/10 |
+| 000026 | integer | 10 | ✗ | ✓ | ✓ | 确定性整数正确；v7 错 |
+| 000027 | text | Basic flat & layered maps | ✓ | ✓ | ✓ | 确定性精确匹配 |
+| 000028 | text | https://w.wiki/6gb | ✓ | ✗ | ✓ | 确定性精确匹配；v8 错、v9 回正 |
+| 000029 | integer | 9259 | ✓ | ✓ | ✓ | 确定性整数正确 |
+
+汇总：v9 通过 19 题（000000、000001、000003、000004、000005、000007、000008、000009、000010、000013、000016、000021、000022、000023、000024、000026、000027、000028、000029），未通过 11 题。
+
+### 14.3 未通过 11 题归类
+
+| 类别 | 题号 | 数量 | 性质 |
+|---|---|---|---|
+| 图内信息未被 OCR 保留 | 000006、000014、000015、000017、000018、000019 | 6 | 列归属／颜色映射／图形语义缺失；模型已按 partial 如实说明缺口，调提示词或加预算无效 |
+| 计数题 | 000011、000012、000025 | 3 | 000011 Reviewer 对资产清单要求过严；000012 来源注记→图表归属靠语义；000025 `full_scan` 预算与结构缺口；属“计数需逐段通读”的能力边界 |
+| 口径选择 | 000002 | 1 | 检索与上下文到位，选了相近指标的另一张表 |
+| 补检查询漂移 | 000020 | 1 | 随机性回退，v8 曾通过 |
+
+### 14.4 下一步：扩样 116 题（9 份新文档）
+
+脚本已写好：`var\exp116\run-exp116.ps1`（位于 gitignore 的 `var\`，已有产物自动跳过，可重复执行）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File var\exp116\run-exp116.ps1
+```
+
+- 覆盖 9 份新 PDF（`8dfc21…` 18p/12q、`afe620…` 20p/17q、`e79deb…` 17p/18q、`ecommerce…` 28p/12q、`PIP_Seniors…` 27p/12q、`measuring…` 25p/12q、`RAR.pdf` 28p/9q、`germanwings…` 23p/16q、`NYU_graduate.pdf` 30p/8q），合计 **116 题 / 216 页**。
+- 机器与口径：解析沿用 `config\parser.json`（GPU），导出 `--producer chapter_tree --asset-inventory --model models\bge-small-zh-v1.5`，与 v9 冻结口径一致；解析预计 2.5–4 小时（GPU）。
+- 任务集：`outputs\eval\mmlong-exp-116\tasks.jsonl`；索引：`var\mmlong-exp-116\unit-index`（独立目录，不混入 v16）。
+- 索引建好后的运行命令（输出目录必须是新的空目录）：
+
+```powershell
+.venv\Scripts\python.exe scripts\eval\run_xiaorag.py `
+  --tasks outputs\eval\mmlong-exp-116\tasks.jsonl `
+  --task-manifest outputs\eval\mmlong-exp-116\manifest.json `
+  --index var\mmlong-exp-116\unit-index `
+  --output-dir outputs\eval\mmlong-exp-116-v1-run `
+  --principal group:engineering `
+  --accept-quality unknown `
+  --direct-plan `
+  --base-url https://api.deepseek.com/v1 `
+  --model deepseek-flash `
+  --max-replan-rounds 1 `
+  --max-refill-rounds 2 `
+  --max-top-k 20 `
+  --max-candidate-k 50 `
+  --max-context-budget-chars 20000 `
+  --evidence-view-chars 20000 `
+  --max-model-tokens 400000 `
+  --max-model-calls 12 `
+  --max-search-calls 24 `
+  --planner-max-tokens 2400 `
+  --reviewer-max-tokens 16384 `
+  --answer-max-tokens 8192 `
+  --concise-answers
+```
+
+评分与裁判（`--runs` 必填，输出目录须为新空目录）：
+
+```powershell
+.venv\Scripts\python.exe scripts\eval\score_run.py `
+  --tasks outputs\eval\mmlong-exp-116\tasks.jsonl `
+  --task-manifest outputs\eval\mmlong-exp-116\manifest.json `
+  --runs outputs\eval\mmlong-exp-116-v1-run\runs.jsonl `
+  --output-dir outputs\eval\mmlong-exp-116-v1-score `
+  --top-k 10
+
+.venv\Scripts\python.exe scripts\eval\judge_answers.py `
+  --tasks outputs\eval\mmlong-exp-116\tasks.jsonl `
+  --task-manifest outputs\eval\mmlong-exp-116\manifest.json `
+  --runs outputs\eval\mmlong-exp-116-v1-run\runs.jsonl `
+  --output-dir outputs\eval\mmlong-exp-116-v1-judge `
+  --base-url https://api.deepseek.com/v1 `
+  --model deepseek-flash `
+  --judge-max-tokens 8192
+```
+
+扩样目的：确认 30 题上观察到的错误结构（图内信息 6/11、计数 3/11、口径 1/11、查询漂移 1/11）是否在新文档上复现，而不是在 30 题上继续逐题打补丁。
