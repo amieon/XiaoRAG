@@ -1,12 +1,15 @@
 """dense＋BM25 的 RRF 融合；保留两路原始分数和排名贡献。"""
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
-from typing import Any, Collection, Sequence
+from typing import Any, Collection, Mapping, Sequence
+
+import numpy as np
 
 from .bm25 import load_bm25, search_bm25
-from .embedding import SentenceTransformerEmbedder
+from .embedding import SentenceTransformerEmbedder, search_dense
 from .index import load_manifest, read_jsonl
 from .pgvector_store import (
     _connect,
@@ -171,6 +174,35 @@ class LocalBm25Session:
         if self.bm25_index.get("document_count") != len(search_records):
             raise ValueError("hybrid_bm25_unit_count_mismatch")
 
+    def _materialize(self, hit: Mapping[str, Any], *, mode: str) -> dict[str, Any]:
+        """把只带 unit_id/score/rank 的命中补成服务层需要的完整记录形状。"""
+        unit = self.units_by_id.get(hit["unit_id"])
+        if unit is None:
+            raise ValueError("hybrid_hit_references_missing_unit")
+        is_asset = unit.get("schema_version") == "retrieval-asset-search.v1"
+        is_fact = unit.get("schema_version") == "retrieval-fact.v1"
+        is_table_row = unit.get("schema_version") == "retrieval-table-row.v1"
+        return {
+            "mode": mode, **hit,
+            "document_id": unit["document_id"], "parent_id": unit["parent_id"],
+            "record_type": (
+                "asset" if is_asset else ("table_row" if is_table_row else ("fact" if is_fact else "text"))
+            ),
+            "asset_unit_id": unit.get("asset_unit_id") if is_asset else None,
+            "source_unit_id": unit.get("source_unit_id", unit["unit_id"]),
+            "text": unit["embedding_text"], "body_text": unit["body_text"],
+            "title_path": unit["title_path"], "clause_path": unit["clause_path"],
+            "source_refs": unit["source_refs"], "page_numbers": unit["page_numbers"],
+            "security": unit["security"], "asset_refs": unit.get("asset_refs", []),
+            "content_kinds": unit.get("content_kinds", []),
+            "search_text": unit.get("search_text") if is_asset else None,
+            "search_text_origin": unit.get("search_text_origin") if is_asset else None,
+            "search_text_sources": unit.get("search_text_sources", []) if is_asset else [],
+            "quality_status": unit.get("quality_status", "unknown"),
+            "table_row": unit.get("table_row") if is_table_row else None,
+            "derivation": unit.get("derivation") if (is_fact or is_table_row) else None,
+        }
+
     def search(
         self, query: str, *, top_k: int = 10,
         allowed_unit_ids: Collection[str] | None = None,
@@ -182,35 +214,74 @@ class LocalBm25Session:
             self.bm25_index, query.strip(), top_k=top_k,
             allowed_unit_ids=allowed_unit_ids,
         )
-        result = []
-        for hit in sparse_hits:
-            unit = self.units_by_id.get(hit["unit_id"])
-            if unit is None:
-                raise ValueError("hybrid_bm25_hit_references_missing_unit")
-            is_asset = unit.get("schema_version") == "retrieval-asset-search.v1"
-            is_fact = unit.get("schema_version") == "retrieval-fact.v1"
-            is_table_row = unit.get("schema_version") == "retrieval-table-row.v1"
-            result.append({
-                "mode": "bm25", **hit,
-                "document_id": unit["document_id"], "parent_id": unit["parent_id"],
-                "record_type": (
-                    "asset" if is_asset else ("table_row" if is_table_row else ("fact" if is_fact else "text"))
-                ),
-                "asset_unit_id": unit.get("asset_unit_id") if is_asset else None,
-                "source_unit_id": unit.get("source_unit_id", unit["unit_id"]),
-                "text": unit["embedding_text"], "body_text": unit["body_text"],
-                "title_path": unit["title_path"], "clause_path": unit["clause_path"],
-                "source_refs": unit["source_refs"], "page_numbers": unit["page_numbers"],
-                "security": unit["security"], "asset_refs": unit.get("asset_refs", []),
-                "content_kinds": unit.get("content_kinds", []),
-                "search_text": unit.get("search_text") if is_asset else None,
-                "search_text_origin": unit.get("search_text_origin") if is_asset else None,
-                "search_text_sources": unit.get("search_text_sources", []) if is_asset else [],
-                "quality_status": unit.get("quality_status", "unknown"),
-                "table_row": unit.get("table_row") if is_table_row else None,
-                "derivation": unit.get("derivation") if (is_fact or is_table_row) else None,
-            })
-        return result
+        return [self._materialize(hit, mode="bm25") for hit in sparse_hits]
+
+
+class LocalDenseHybridSession(LocalBm25Session):
+    """复用本地 BM25 与 units；dense 候选来自索引自带的 embeddings.npy。
+
+    与 PgvectorHybridSession 的区别是不连接数据库：向量矩阵、unit 顺序和嵌入模型
+    都来自同一个索引目录，因此没有跨库清单需要对齐。
+    """
+
+    def __init__(
+        self, index_dir: str | Path, *, device: str = "cpu", batch_size: int = 16,
+    ) -> None:
+        super().__init__(index_dir)
+        self.model_id = self.local_manifest.get("embedding_model")
+        if not isinstance(self.model_id, str) or not self.model_id:
+            raise ValueError("hybrid_local_index_requires_embedding_model")
+        embeddings_path = self.index_dir / "embeddings.npy"
+        ids_path = self.index_dir / "embedding-unit-ids.json"
+        if not embeddings_path.is_file() or not ids_path.is_file():
+            raise ValueError("hybrid_local_dense_artifacts_missing")
+        self.embeddings = np.load(embeddings_path, allow_pickle=False)
+        self.embedding_unit_ids = json.loads(ids_path.read_text(encoding="utf-8"))
+        if (
+            self.embeddings.ndim != 2
+            or self.embeddings.shape[0] != len(self.embedding_unit_ids)
+        ):
+            raise ValueError("hybrid_local_dense_unit_ids_do_not_match_embeddings")
+        if self.embeddings.shape[1] != self.local_manifest.get("embedding_dimension"):
+            raise ValueError("hybrid_local_dense_dimension_mismatch")
+        ids = set(self.embedding_unit_ids)
+        if len(ids) != len(self.embedding_unit_ids):
+            raise ValueError("hybrid_local_dense_unit_ids_must_be_unique")
+        # dense 候选必须与本地目录一一对应：缺向量会静默少召回，越界会在装配时报错。
+        missing = sorted(ids - set(self.units_by_id))
+        if missing:
+            raise ValueError(f"hybrid_local_dense_references_missing_unit:{missing[0]}")
+        uncovered = sorted(set(self.units_by_id) - ids)
+        if uncovered:
+            raise ValueError(f"hybrid_local_dense_missing_unit_vectors:{uncovered[0]}")
+        self.device = device
+        self.batch_size = batch_size
+        self.embedder = SentenceTransformerEmbedder(
+            self.model_id, device=device, batch_size=batch_size,
+        )
+
+    def search(
+        self, query: str, *, top_k: int = 10,
+        candidate_k: int = DEFAULT_CANDIDATE_K, rrf_k: int = DEFAULT_RRF_K,
+        dense_weight: float = 1.0, bm25_weight: float = 1.0,
+        allowed_unit_ids: Collection[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query_must_be_nonempty")
+        _positive_int(candidate_k, "candidate_k")
+        dense_hits = search_dense(
+            self.embeddings, self.embedding_unit_ids,
+            self.embedder.encode([query.strip()]),
+            top_k=candidate_k, allowed_unit_ids=allowed_unit_ids,
+        )
+        bm25_hits = super().search(
+            query.strip(), top_k=candidate_k, allowed_unit_ids=allowed_unit_ids,
+        )
+        return fuse_rrf(
+            [self._materialize(hit, mode="dense") for hit in dense_hits],
+            bm25_hits, top_k=top_k, candidate_k=candidate_k, rrf_k=rrf_k,
+            dense_weight=dense_weight, bm25_weight=bm25_weight,
+        )
 
 
 class PgvectorHybridSession(LocalBm25Session):

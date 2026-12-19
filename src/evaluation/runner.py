@@ -6,7 +6,11 @@ import re
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from hybrid_retrieval.hybrid import LocalBm25Session
+from hybrid_retrieval.hybrid import (
+    LocalBm25Session,
+    LocalDenseHybridSession,
+    fuse_rrf,
+)
 from online import (
     AdaptiveChatEngine,
     EvidenceAnswerer,
@@ -47,6 +51,20 @@ def prediction_without_citations(value: Any) -> str:
     return _CITATION.sub("", value).strip()
 
 
+def _record_observations(
+    observations: list[dict[str, Any]], hits: Iterable[Mapping[str, Any]],
+) -> None:
+    """记录实际返回命中的页与排名；同一命中的重复页只记一次。"""
+    for fallback_rank, hit in enumerate(hits, 1):
+        rank = hit.get("rank") or fallback_rank
+        pages = hit.get("page_numbers") or []
+        for page in dict.fromkeys(pages):
+            observations.append({
+                "document_id": hit["document_id"], "page_number": page,
+                "unit_id": hit["unit_id"], "rank": rank,
+            })
+
+
 class LocalBm25TaskSession(LocalBm25Session):
     """EvidenceTaskService 的本地 BM25 适配器；明确不是 dense／RRF 混合会话。"""
 
@@ -66,14 +84,45 @@ class LocalBm25TaskSession(LocalBm25Session):
         hits = super().search(
             query, top_k=max(top_k, candidate_k), allowed_unit_ids=allowed_unit_ids,
         )[:top_k]
-        for fallback_rank, hit in enumerate(hits, 1):
-            rank = hit.get("rank") or fallback_rank
-            pages = hit.get("page_numbers") or []
-            for page in dict.fromkeys(pages):
-                self.observations.append({
-                    "document_id": hit["document_id"], "page_number": page,
-                    "unit_id": hit["unit_id"], "rank": rank,
-                })
+        _record_observations(self.observations, hits)
+        return hits
+
+
+class LocalHybridTaskSession(LocalDenseHybridSession):
+    """EvidenceTaskService 的本地 dense＋BM25 RRF 适配器。
+
+    融合参数在构造时冻结：运行期计划给出的 rrf_k／dense_weight／bm25_weight 不再生效，
+    保证 run-manifest 里记录的配置完全决定检索行为。
+    """
+
+    def __init__(
+        self, index_dir: str | Path, *, rrf_k: int = 60, dense_weight: float = 1.0,
+        bm25_weight: float = 1.0, device: str = "cpu", batch_size: int = 16,
+    ) -> None:
+        super().__init__(index_dir, device=device, batch_size=batch_size)
+        # 用融合函数自身校验参数，构造期就失败关闭，而不是跑完第一题才报错。
+        fuse_rrf([], [], top_k=1, candidate_k=1, rrf_k=rrf_k,
+                 dense_weight=dense_weight, bm25_weight=bm25_weight)
+        self.frozen_rrf_k = rrf_k
+        self.frozen_dense_weight = dense_weight
+        self.frozen_bm25_weight = bm25_weight
+        self.observations: list[dict[str, Any]] = []
+
+    def reset_observations(self) -> None:
+        self.observations = []
+
+    def search(
+        self, query: str, *, top_k: int = 10, candidate_k: int = 50,
+        rrf_k: int = 60, dense_weight: float = 1.0, bm25_weight: float = 1.0,
+        allowed_unit_ids=None,
+    ) -> list[dict[str, Any]]:
+        # 计划侧权重被有意忽略：见类文档。
+        hits = super().search(
+            query, top_k=top_k, candidate_k=candidate_k,
+            rrf_k=self.frozen_rrf_k, dense_weight=self.frozen_dense_weight,
+            bm25_weight=self.frozen_bm25_weight, allowed_unit_ids=allowed_unit_ids,
+        )
+        _record_observations(self.observations, hits)
         return hits
 
 
@@ -282,7 +331,34 @@ def run_xiaorag_evaluation(
     if task_manifest.get("task_set_sha256") != task_hash:
         raise ValueError("eval_task_set_sha256_mismatch")
     index_id = fingerprint_index(index_dir)
-    session = LocalBm25TaskSession(index_dir)
+    settings = canonical_config(config)
+    backend = settings.pop("retrieval_backend", "local_bm25")
+    fusion = {
+        "rrf_k": settings.pop("retrieval_rrf_k", 60),
+        "dense_weight": settings.pop("retrieval_dense_weight", 1.0),
+        "bm25_weight": settings.pop("retrieval_bm25_weight", 1.0),
+    }
+    device = settings.pop("retrieval_device", "cpu")
+    embed_batch_size = settings.pop("retrieval_embed_batch_size", 16)
+    if backend == "local_bm25":
+        if fusion != {"rrf_k": 60, "dense_weight": 1.0, "bm25_weight": 1.0}:
+            raise ValueError("eval_local_bm25_backend_ignores_fusion_weights")
+        session = LocalBm25TaskSession(index_dir)
+        backend_frozen: dict[str, Any] = {}
+    elif backend == "local_hybrid":
+        session = LocalHybridTaskSession(
+            index_dir, device=device, batch_size=embed_batch_size, **fusion,
+        )
+        backend_frozen = {
+            "embedding_model": session.model_id,
+            "embedding_device": device,
+            "embedding_batch_size": embed_batch_size,
+            "retrieval_rrf_k": fusion["rrf_k"],
+            "retrieval_dense_weight": fusion["dense_weight"],
+            "retrieval_bm25_weight": fusion["bm25_weight"],
+        }
+    else:
+        raise ValueError(f"eval_unsupported_retrieval_backend:{backend}")
     required_docs = {row["document_id"] for task in tasks for row in task["documents"]}
     index_docs = {row.get("document_id") for row in session.units_by_id.values()}
     missing = sorted(required_docs - index_docs)
@@ -294,8 +370,8 @@ def run_xiaorag_evaluation(
         evidence_source="knowledge_units",
     )
     frozen = {
-        **canonical_config(config), "task_set_sha256": task_hash,
-        "index_id": index_id, "retrieval_backend": "local_bm25",
+        **settings, "task_set_sha256": task_hash,
+        "index_id": index_id, "retrieval_backend": backend, **backend_frozen,
     }
     output = Path(output_dir)
     if resume:

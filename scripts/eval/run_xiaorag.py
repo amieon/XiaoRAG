@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""逐题运行 XiaoRAG 本地 BM25 基线并生成 eval-run.v1；不连接 pgvector。"""
+"""逐题运行 XiaoRAG 本地评测并生成 eval-run.v1；不连接 pgvector。
+
+默认 retrieval_backend=local_bm25；显式选择 local_hybrid 时才加载索引自带的
+embeddings.npy 与本地嵌入模型，做 dense＋BM25 RRF 融合。
+"""
 from __future__ import annotations
 
 import argparse
@@ -21,9 +25,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tasks", type=Path, required=True)
     parser.add_argument("--task-manifest", type=Path, required=True)
-    parser.add_argument("--index", type=Path, required=True, help="本地 hybrid-retrieval-index.v1；仅使用 BM25")
+    parser.add_argument(
+        "--index", type=Path, required=True,
+        help="本地 hybrid-retrieval-index.v1；默认仅使用 BM25",
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--resume", action="store_true", help="严格核对冻结配置后从任务前缀续跑")
+    parser.add_argument(
+        "--retrieval-backend", choices=("local_bm25", "local_hybrid"), default="local_bm25",
+        help="local_hybrid 需要索引自带 embeddings.npy 与本地嵌入模型；默认保持 BM25 基线",
+    )
+    parser.add_argument("--rrf-k", type=int, default=60, help="仅 local_hybrid 生效")
+    parser.add_argument("--dense-weight", type=float, default=1.0, help="仅 local_hybrid 生效")
+    parser.add_argument("--bm25-weight", type=float, default=1.0, help="仅 local_hybrid 生效")
+    parser.add_argument("--embedding-device", default="cpu", help="仅 local_hybrid 生效")
+    parser.add_argument("--embedding-batch-size", type=int, default=16, help="仅 local_hybrid 生效")
     parser.add_argument("--base-url", default=os.environ.get("XIAORAG_LLM_BASE_URL"))
     parser.add_argument("--model", default=os.environ.get("XIAORAG_LLM_MODEL"))
     parser.add_argument("--api-key-env", default="XIAORAG_LLM_API_KEY")
@@ -72,6 +88,12 @@ def _config(args: argparse.Namespace) -> dict:
         "answer_max_tokens": args.answer_max_tokens,
         "concise_answers": args.concise_answers,
         "direct_plan": args.direct_plan,
+        "retrieval_backend": args.retrieval_backend,
+        "retrieval_rrf_k": args.rrf_k,
+        "retrieval_dense_weight": args.dense_weight,
+        "retrieval_bm25_weight": args.bm25_weight,
+        "retrieval_device": args.embedding_device,
+        "retrieval_embed_batch_size": args.embedding_batch_size,
         "guardrails": {
             "max_groups": args.max_groups, "max_top_k": args.max_top_k,
             "max_candidate_k": args.max_candidate_k,

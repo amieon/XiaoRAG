@@ -226,3 +226,85 @@ def test_degraded_loop_with_answer_is_scored_instead_of_counted_as_error():
     }, [])
     assert degraded_empty["status"] == "error"
     assert degraded_empty["error"] == "chat_model_response_content_empty"
+
+
+def test_hybrid_backend_freezes_embedding_and_fusion_settings(tmp_path):
+    tasks = validate_eval_tasks([task()])
+    task_manifest = {"task_set_sha256": hashlib.sha256(jsonl_bytes(tasks)).hexdigest()}
+    captured = {}
+
+    class FakeHybridSession:
+        model_id = "models\\bge-m3"
+
+        def __init__(self, index_dir, **kwargs):
+            captured["index_dir"] = index_dir
+            captured.update(kwargs)
+            self.units_by_id = {"u3": {
+                "document_id": "doc_test", "quality_status": "pass",
+                "security": {"allowed_principals": ["group:test"]},
+            }}
+            self.observations = []
+
+        def reset_observations(self):
+            self.observations = []
+
+    class FakeEngine:
+        def run_turn(self, question, history):
+            return {
+                "status": "answered", "stop_reason": "ready", "answer": "HTML [ev_a]",
+                "evidence_ids": [], "task_contexts": [],
+            }
+
+    config = {
+        "accepted_quality_statuses": ["pass"], "principals": ["group:test"],
+        "retrieval_backend": "local_hybrid", "retrieval_rrf_k": 60,
+        "retrieval_dense_weight": 1.0, "retrieval_bm25_weight": 1.0,
+        "retrieval_device": "cpu", "retrieval_embed_batch_size": 8,
+    }
+    with patch("evaluation.runner.fingerprint_index", return_value="index-v1"), \
+            patch("evaluation.runner.LocalHybridTaskSession", FakeHybridSession), \
+            patch("evaluation.runner.EvidenceTaskService", return_value=object()):
+        manifest = run_xiaorag_evaluation(
+            tasks, task_manifest, index_dir="index", output_dir=tmp_path / "run",
+            client=object(), config=config, engine_factory=lambda **kwargs: FakeEngine(),
+        )
+    frozen = manifest["frozen"]
+    assert frozen["retrieval_backend"] == "local_hybrid"
+    assert frozen["embedding_model"] == "models\\bge-m3"
+    assert frozen["embedding_device"] == "cpu" and frozen["embedding_batch_size"] == 8
+    assert frozen["retrieval_rrf_k"] == 60 and frozen["retrieval_dense_weight"] == 1.0
+    # 运行期配置键不进冻结配置，只留下改名后的记录项。
+    assert "retrieval_device" not in frozen and "retrieval_embed_batch_size" not in frozen
+    assert captured["rrf_k"] == 60 and captured["dense_weight"] == 1.0
+    assert captured["bm25_weight"] == 1.0
+    assert captured["device"] == "cpu" and captured["batch_size"] == 8
+
+
+def test_bm25_backend_rejects_fusion_weights_it_would_ignore(tmp_path):
+    tasks = validate_eval_tasks([task()])
+    task_manifest = {"task_set_sha256": hashlib.sha256(jsonl_bytes(tasks)).hexdigest()}
+    config = {
+        "accepted_quality_statuses": ["pass"], "principals": ["group:test"],
+        "retrieval_dense_weight": 2.0,
+    }
+    with patch("evaluation.runner.fingerprint_index", return_value="index-v1"):
+        with pytest.raises(ValueError, match="eval_local_bm25_backend_ignores_fusion_weights"):
+            run_xiaorag_evaluation(
+                tasks, task_manifest, index_dir="index", output_dir=tmp_path / "run",
+                client=object(), config=config,
+            )
+
+
+def test_unknown_retrieval_backend_is_rejected(tmp_path):
+    tasks = validate_eval_tasks([task()])
+    task_manifest = {"task_set_sha256": hashlib.sha256(jsonl_bytes(tasks)).hexdigest()}
+    config = {
+        "accepted_quality_statuses": ["pass"], "principals": ["group:test"],
+        "retrieval_backend": "local_pgvector",
+    }
+    with patch("evaluation.runner.fingerprint_index", return_value="index-v1"):
+        with pytest.raises(ValueError, match="eval_unsupported_retrieval_backend"):
+            run_xiaorag_evaluation(
+                tasks, task_manifest, index_dir="index", output_dir=tmp_path / "run",
+                client=object(), config=config,
+            )

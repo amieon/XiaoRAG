@@ -29,7 +29,7 @@ v9 在 30 题上的结果（详见 §14）：
 
 关键边界：
 
-- 不需要 pgvector；本轮 `retrieval_backend=local_bm25`。
+- 不需要 pgvector；本轮 `retrieval_backend=local_bm25`。该记录对应 v9 运行，其后运行器新增了可选的 `local_hybrid` 后端（见 §5）；本节数字仍全部来自 BM25。
 - `direct_plan=true` 表示首计划由代码确定性生成，不是完整 Agent 的 LLM 规划效果。
 - Reviewer 和 Answerer 仍真实调用 DeepSeek，包含权限、质量、文档范围、证据覆盖和引用门禁。
 - 自然语言答案的严格精确匹配率不等于语义正确率。`human_review_required` 需要语义裁判或人工复核；裁判本身有时也会选错口径（见 000002）。
@@ -189,6 +189,8 @@ pgvector_table_row_search_not_supported_use_local_dense
 ```
 
 这是能力边界，不是数据库密码或安装错误。不要手工删除表格行记录来绕过，否则可能破坏向量行对齐并损失表格证据。后续 hybrid 应另建合规的纯正文实验索引，或扩展数据库检索能力，结果与 BM25 基线分开保存。
+
+本地 dense＋BM25 RRF 不需要 pgvector：运行器新增可选的 `--retrieval-backend local_hybrid`，直接读取索引自带的 `embeddings.npy` 与 `embedding-unit-ids.json`，用清单记录的 `embedding_model` 在本地编码查询并与 BM25 做 RRF 融合，因此含 `table-rows.jsonl` 或图题代理的索引也能用，不必另建纯正文索引。该后端目前只有冻结查询的检索回放与 0 token 端到端 smoke 验证，尚无真实模型评测结果；已有 BM25 基线不得改写成 hybrid。
 
 ## 6. DeepSeek 环境变量
 
@@ -450,7 +452,7 @@ v9 中该题已不是 partial：上下文里同时存在两份表——p10 按�
 6. **保存最终 evidence view**：原始 turn 有 TaskContext 和 reviews，但仍需更方便地区分 Reviewer 之前的预算裁剪与 Answerer 自己选错证据。
 7. **人工语义复核**：v9 的 judge 判对/判错各 10 题，尚未逐题人工抽检（至少应覆盖 judge 已判的 23 题）。
 8. **完整 Agent 规划评测**：direct-plan 是检索／回答基线，完整 LLM 规划器仍有独立错误率需要报告和改进。
-9. **hybrid 对照**：尚无 pgvector dense＋BM25 的有效结果，不得把当前 BM25 baseline 写成 hybrid。
+9. **hybrid 对照**：本地 dense＋BM25 RRF 后端（`--retrieval-backend local_hybrid`）已接线并通过检索回放校验，但尚无真实模型评测结果；pgvector dense＋BM25 仍无有效结果。不得把当前 BM25 baseline 写成 hybrid。
 10. **扩大样本**：已准备扩样脚本见 §14.4（116 题 / 9 份新文档 / 216 页），30 题结论不能外推到全量 1082 题。
 
 ## 13. 复现纪律
