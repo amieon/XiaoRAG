@@ -1,6 +1,6 @@
 # MMLongBench-Doc 本地评测：运行命令、排错记录与当前结论
 
-最后更新：2026-12-18。
+最后更新：2026-12-19。
 
 本文记录当前 XiaoRAG 在 MMLongBench-Doc 前 30 题上的真实运行方式、已经发生的错误、对应修复和尚未解决的问题。它不是最终准确率报告，也不能用单元测试或前 3 题结果代替全量验收。
 
@@ -548,7 +548,7 @@ powershell -ExecutionPolicy Bypass -File var\exp116\run-exp116.ps1
 ```
 
 - 覆盖 9 份新 PDF（`8dfc21…` 18p/12q、`afe620…` 20p/17q、`e79deb…` 17p/18q、`ecommerce…` 28p/12q、`PIP_Seniors…` 27p/12q、`measuring…` 25p/12q、`RAR.pdf` 28p/9q、`germanwings…` 23p/16q、`NYU_graduate.pdf` 30p/8q），合计 **116 题 / 216 页**。
-- 机器与口径：解析沿用 `config\parser.json`（GPU），导出 `--producer chapter_tree --asset-inventory --model models\bge-small-zh-v1.5`，与 v9 冻结口径一致；解析预计 2.5–4 小时（GPU）。
+- 机器与口径：解析沿用 `config\parser.json`（GPU，须用 `.venv-ocr` 的 Python，`.venv` 没有 `paddlex`）；切块前先跑 `classify_headings.py --mode native` 生成 `headings.jsonl`（`chapter_tree` 强制要求 `--predictions`）；导出必须**一次批量**传 `--input var\mmlong-exp-116\chunks`（批次内跨文档复用同向量），不要逐篇导出——逐篇导出时相同文本（如 `asset inventory: page 1; type image; caption: none`）在不同进程中会有 float 级差异，合并报 `merge_conflicting_vector_content`。导出参数 `--producer chapter_tree --asset-inventory --model models\bge-small-zh-v1.5`，与 v9 冻结口径一致；解析预计 2.5–4 小时（GPU）。
 - 任务集：`outputs\eval\mmlong-exp-116\tasks.jsonl`；索引：`var\mmlong-exp-116\unit-index`（独立目录，不混入 v16）。
 - 索引建好后的运行命令（输出目录必须是新的空目录）：
 
@@ -599,3 +599,78 @@ powershell -ExecutionPolicy Bypass -File var\exp116\run-exp116.ps1
 ```
 
 扩样目的：确认 30 题上观察到的错误结构（图内信息 6/11、计数 3/11、口径 1/11、查询漂移 1/11）是否在新文档上复现，而不是在 30 题上继续逐题打补丁。
+
+## 15. 扩样 116 题首轮结果（2026-12-19）
+
+### 15.1 口径与产物
+
+- 任务：`outputs\eval\mmlong-exp-116`（116 题 = 80 可回答 + 36 unanswerable；9 份新文档、216 页；任务集哈希 `0937e100…`）。
+- 索引：`var\mmlong-exp-116\unit-index`（chapter_tree＋asset-inventory，9 篇、971 单元、369 parent、2121 检索记录、862 asset）。
+- 运行参数与 §7.2 v9 完全一致（`direct-plan`、replan 1、top_k 20、context 20000、model 预算 400k、reviewer 16384、answer 8192、deepseek-flash）。
+- 产物：`outputs\eval\mmlong-exp-116-v1-run`、`mmlong-exp-116-v1-judge`、`mmlong-exp-116-v1-score`。
+- 消耗：约 8.96M tokens（均值 77k/题，30 题 v9 为 59k/题）；`errors=1`（000370）。
+- 构建注意：解析须用 `.venv-ocr`；切块前须 `classify_headings.py --mode native`；导出必须一次批量跑（逐篇导出会因浮点差异触发 `merge_conflicting_vector_content`）。
+
+### 15.2 总览与 30 题对照
+
+| 指标 | 30 题 v9 | 116 题 v1 |
+|---|---|---|
+| 通过（确定性正确或裁判 correct） | 19/30（63.3%） | 59/116（50.9%） |
+| 其中可回答题 | 17/28（60.7%） | 36/80（45.0%） |
+| 其中 unanswerable | 2/2 | 23/36（63.9%） |
+| deterministic_answer_accuracy | 0.30 | 0.3707 |
+| answer_score_mean | 0.384 | 0.4062 |
+| judge correct / incorrect | 10 / 10 | 16 / 32（decided 53） |
+| semantic_accuracy_on_decided | 0.565 | 0.396 |
+| page_recall_at_k | 0.75 | 0.776（97/125） |
+| complete_page_recall_at_k | 0.741（20/27） | 0.747（59/79） |
+| errors | 0 | 1 |
+
+分型通过（116）：integer 15/35、text 7/19、list 9/14、number 5/12、unanswerable 23/36。
+证据源通过：Pure-text 15/23、Table 13/24、Figure 8/25、Chart 2/12、Generalized-text(Layout) 2/7。
+文档类型通过：Financial report 12/17、Tutorial 8/12、Research report 18/40、Guidebook 6/12、Brochure 4/8、Academic paper 4/9、Administration 7/18。
+
+结论：整体数字下降主要来自样本构成（31% 是 unanswerable，30 题只有 2/30；int 计数题 35 道 vs 7 道；Chart/Figure/Layout 占比更高），**可回答题 45.0% vs 60.7% 才是同类比较**；检索侧持平略好。
+
+### 15.3 失败结构（57 题）
+
+**A. 可回答题失败 44 题**
+
+| 失败形态 | 题数 | 说明 |
+|---|---|---|
+| partial / 证据不足 | 26 | 26 题全部 0 分；其中 21 题证据源含 Figure/Chart/Layout（图内信息读不到：caption none、颜色映射、图中人数、图表标题、bbox 等）；非视觉来源 5 题：000227/000229（表格缺口）、000507/000517/000519（代码/表格映射缺失） |
+| 答错 | 18 | 计数/聚合错 9（000219、000225、000378、000396、000422、000514、000515、000738、000904）；数值/单位错 4（000380 ×100、000416、000527、000373 “Not higher — 155.98 lower” 被判错）；日期格式错 1（000739：证据 OCR 正确“24th of March 2015”，模型写成 2015-05-24）；是非/实体错 2（000734、000446） |
+| 运行错误 | 1 | 000370：`chat_answer_references_evidence_outside_current_context`（Reviewer 已算对 Mr. S.V. Shanbhag，回答器引用了不在本轮 context 的 evidence_id）；可把该契约错误加入 Answerer 重试 |
+
+**B. unanswerable 失败 13 题**
+
+| 形态 | 题数 | 题号 |
+|---|---|---|
+| 实质拒答但未命中 `_UNANSWERABLE_MARKERS` | 2 | 000729（"does not state … cannot be determined"）、000908（"无法根据提供的证据确定…"）→ 评分漏判，非模型错 |
+| 前提不符仍按最接近的证据作答 | 9 | 000220/000224/000226（问 2020/2022，报告是 2013）、000384（问 2018，文档是 2016）、000400（HAQ vs MQA）、000906（NTU vs NYU）、000374/000447/000388 属同类或证据未见末页 |
+| clarify | 2 | 000395（Florida Department of Science 不存在）、000510（"geographic markers" 指代不明） |
+
+注意：11/13 的 unanswerable 失败是 Reviewer 判了 `ready`（模型常已在回答里点出"不是 2020"，却仍把 2013 的数字答了出来）；2 题是 clarify。即 Reviewer 目前没有**前提核对**环节。
+
+**C. Reviewer 决策与最终通过的关系（关键结构）**
+
+| Reviewer 结果 | 可回答题 | unanswerable |
+|---|---|---|
+| `ready` → answerer 作答 | 36/53（68%） | 0/11（全部失败：9 前提不符 + 2 标记漏判） |
+| `replan_budget_exhausted` → partial | 0/18 | 15/15 通过 |
+| `no_new_evidence_progress` → partial | 0/4 | 3/3 通过 |
+| `reviewer_impossible` → partial | 0/4 | 5/5 通过 |
+| `clarify` | — | 0/2 |
+
+即：可回答题只有 Reviewer 判 `ready` 才可能得分（68%），另外 27 题死在 partial；unanswerable 的分数全部来自 partial/impossible。两者是同一枚硬币，调"多答/少答"会互相抵消，**优先做前提核对（把前提不符的 ready 变成 impossible）与拒答标记补全**，不改变 ready 的作答率。
+
+### 15.4 下一步建议（按性价比）
+
+1. **拒答标记补全**（0 成本）：`_UNANSWERABLE_MARKERS` 增加 `does not state / does not mention / cannot be determined / cannot be confirmed / not provided / 无法根据 / 未提及 / 未提供 / 不能确定`；预计 +2（000729、000908）→ 61/116。`clarify` 在 `should_reject` 题是否算拒答需单独决策（+2）。
+2. **Reviewer 前提核对**（提示词）：问题里的年份/机构名/章节名与文档明确写的不一致时判 `impossible`（或要求拒绝），不得用最接近项顶替；Answerer 同款一句。潜在 +7~9 题（59→66~68），需 A/B 防误杀。
+3. **图内信息进上下文**：26 个 partial 中 21 个是 Figure/Chart/Layout；Chart 2/12、Figure 8/25、Layout 2/7 仍是最大一堵墙，与 30 题结论一致；这是唯一能成片拿回 Figure/Chart 类题目的方向。
+4. **计数/算术题**：integer 15/35；错误多为跨行求和、百分数换人数、单位错（000219/000225/000380/000527）。可在回答器要求"先列算式再给整数"，或让 Reviewer 对计数题要求完整表格行。
+5. **000370 类契约错误重试一次**：Answerer 引用越界时按空响应同样路径重试，避免整题降级为 error（1 题）。
+6. 日期输出格式（000739）：在 `_answer_output_instruction` 里对日期类问题要求"按证据原文月份转写 YYYY-MM-DD"。
+
+保留老结论：不要针对单题打补丁；每次改动换新目录重跑 116 + 30 两套对照。
