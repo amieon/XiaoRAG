@@ -130,3 +130,29 @@ def test_verification_record_verified_when_ocr_supports_all():
     record = verification_record("AGE | 18-29 | 23%", "AGE\n18-29\n23%")
     assert record["verdict"] == "verified"
     assert record["unverified_numbers"] == []
+
+
+def test_normalize_numbers_drops_signs_and_leading_zeros():
+    assert normalize_numbers("18-29") == {"18", "29"}
+    assert normalize_numbers("is +/- 2.9 points") == {"2.9"}
+    assert normalize_numbers("is +/-2.9 points") == {"2.9"}
+    assert normalize_numbers("O03.1K") == {"3.1"}
+    assert normalize_numbers("3.1K") == {"3.1"}
+
+
+def test_normalize_numbers_keeps_zero_and_small_decimals():
+    assert normalize_numbers("0 0.5 00") == {"0", "0.5"}
+    assert normalize_numbers("-0.5") == {"0.5"}
+
+
+def test_verification_record_not_verified_when_ocr_read_nothing():
+    record = verification_record("The quick brown fox jumps over the lazy dog.", "")
+    assert record["verdict"] == "inconclusive"
+    assert record["ocr_characters"] == 0
+
+
+def test_verification_record_ignores_sign_and_zero_padding_differences():
+    vlm = "margin of error is +/- 2.9 percentage points"
+    ocr = "margin oferror is +/-2.9 percentage points"
+    assert verification_record(vlm, ocr)["verdict"] == "verified"
+    assert verification_record("Top Comments 3.1K", "Top Corments O03.1K")["verdict"] == "verified"

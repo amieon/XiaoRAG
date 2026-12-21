@@ -21,17 +21,26 @@ INCONCLUSIVE_MAX_VLM_NUMBERS = 3
 
 
 def normalize_numbers(text: Any) -> set[str]:
-    """抽取文本里的数值并归一化：去千分位、去小数点后尾随零（39.0 与 39 视为同一值）。"""
+    """抽取文本里的数值并归一化。
+
+    归一化口径：去千分位、去前导正负号、去前导零、去小数点后尾随零。
+
+    - 前导符号必须去掉：`18-29` 里的 `-29` 不是负数，OCR 写 `+/-2.9` 与 VLM 写
+      `+/- 2.9` 是同一个值；否则同一数值会因排版差异被判成编造。
+    - 前导零必须去掉：OCR 把 `3.1K` 读成 `O03.1K` 时，`03.1` 与 `3.1` 是同一个值。
+    - 整数部分至少保留一位，`0` 不会被清空；`0.5` 保持 `0.5`。
+    """
     if not isinstance(text, str):
         return set()
     result: set[str] = set()
     for match in NUMBER_PATTERN.finditer(text):
-        token = match.group(0).replace(",", "")
-        if "." in token:
-            token = token.rstrip("0").rstrip(".")
-        if token in {"", "-", "+", "."}:
+        token = match.group(0).replace(",", "").lstrip("+-")
+        if not token:
             continue
-        result.add(token)
+        integer, dot, fraction = token.partition(".")
+        integer = integer.lstrip("0") or "0"
+        fraction = fraction.rstrip("0")
+        result.add(f"{integer}.{fraction}" if dot and fraction else integer)
     return result
 
 
@@ -202,7 +211,9 @@ def verification_record(vlm_text: Any, ocr_text: Any) -> dict[str, Any]:
     missing = sorted(vlm_numbers - ocr_numbers, key=lambda value: (len(value), value))
     ocr_characters = len("".join(ocr.split()))
     if not missing:
-        verdict = "verified"
+        # 第二读者一个字符都没读到时，"全部数值都被支撑"是空话：VLM 编造的非数值文本
+        # （重复句子、假 URL）没有数值可比，会被误判成 verified。
+        verdict = "inconclusive" if ocr_characters == 0 else "verified"
     elif not ocr_numbers and len(vlm_numbers) < INCONCLUSIVE_MAX_VLM_NUMBERS:
         verdict = "inconclusive"
     else:
