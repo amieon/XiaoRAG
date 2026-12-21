@@ -298,6 +298,7 @@ def list_documents(discovery: Discovery) -> list[dict[str, Any]]:
         documents.append({
             "document_id": ir.get("document_id"),
             "path": str(path),
+            "source_name": Path(ir.get("source_path") or "").name or None,
             "page_count": len(ir.get("pages") or []),
             "block_count": sum(len(page.get("blocks") or []) for page in ir.get("pages") or []),
         })

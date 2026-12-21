@@ -14,6 +14,7 @@
   .tree-toggle:hover:not([disabled]) { background: #eef4ff; border-color: #b9ccff; }
   .tree-toggle[disabled] { color: #9aa0a6; border-color: #e3e6ea; cursor: not-allowed; background: #fafafa; }
   .layout { display: grid; grid-template-columns: 110px minmax(0, 1fr) 460px; gap: 16px; padding: 16px; align-items: start; }
+  main section { scroll-margin-top: 72px; }
   nav a { display: block; padding: 2px 0; color: #1a56db; text-decoration: none; }
   nav a:hover { text-decoration: underline; }
   .page { position: relative; width: 860px; max-width: 100%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.2); margin-bottom: 20px; }
@@ -143,7 +144,7 @@ const WARNING_LABELS = {
   heading_level_defaulted: "默认层级", heading_level_jump: "层级跳变",
   caption_heading_prediction_rejected: "图题拒绝", ambiguous_native_heading_level: "原生层级歧义"
 };
-let docs = [], view = null, enabled = {}, pinned = null, docIndex = 0;
+let docs = [], view = null, enabled = {}, pinned = null, docIndex = 0, pendingPage = null;
 let blockById = new Map(), treeRowByBlockId = new Map();
 
 const esc = (v) => String(v ?? "").replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;"}[c]));
@@ -178,18 +179,57 @@ function pageNoOfBlock(blockId) {
   return m ? Number(m[1]) : null;
 }
 
+function findDocIndex(value) {
+  if (!value) return -1;
+  const v = String(value).trim();
+  if (!v) return -1;
+  let i = docs.findIndex((d) => d.document_id === v);
+  if (i >= 0) return i;
+  i = docs.findIndex((d) => d.source_name === v);
+  if (i >= 0) return i;
+  const key = v.replace(/^doc_/, "");
+  if (key.length < 4) return -1;
+  return docs.findIndex((d) => String(d.document_id || "").replace(/^doc_/, "").startsWith(key) || String(d.source_name || "").startsWith(key));
+}
+
+function syncUrl(pageNo) {
+  const d = docs[docIndex];
+  if (!d) return;
+  const params = new URLSearchParams(location.search);
+  params.set("doc", d.document_id);
+  if (pageNo != null) params.set("page", String(pageNo)); else params.delete("page");
+  history.replaceState(null, "", `${location.pathname}?${params.toString()}`);
+}
+
+function scrollToPage(pageNo) {
+  const idx = (view.pages || []).findIndex((p) => Number(p.page_no) === Number(pageNo));
+  if (idx < 0) return;
+  const el = document.getElementById(`page-${idx}`);
+  if (!el) return;
+  const jump = () => el.scrollIntoView({ block: "start" });
+  jump();
+  // 页图未加载时高度还是 0，加载完成后再校正一次位置。
+  const img = el.querySelector("img");
+  if (img && !img.complete) img.addEventListener("load", jump, { once: true });
+}
+
 async function boot() {
   const data = await (await fetch("/api/documents")).json();
   docs = data.documents || [];
   const select = document.getElementById("doc");
-  select.innerHTML = docs.map((d, i) => `<option value="${i}">${esc(d.document_id)}（${d.page_count} 页 / ${d.block_count} 块）</option>`).join("");
+  select.innerHTML = docs.map((d, i) => `<option value="${i}">${esc(d.document_id)}${d.source_name ? " · " + esc(d.source_name) : ""}（${d.page_count} 页 / ${d.block_count} 块）</option>`).join("");
   select.onchange = () => load(Number(select.value));
   document.getElementById("treeToggle").onclick = () => setTreeDrawer(!document.getElementById("treeDrawer").classList.contains("open"));
   document.getElementById("treeClose").onclick = () => setTreeDrawer(false);
   document.getElementById("treeSearch").oninput = (event) => filterTree(event.target.value);
   document.getElementById("treeExpandAll").onclick = () => setAllCollapsed(false);
   document.getElementById("treeCollapseAll").onclick = () => setAllCollapsed(true);
-  if (docs.length) await load(0); else document.getElementById("status").textContent = "没有找到文档";
+  if (!docs.length) { document.getElementById("status").textContent = "没有找到文档"; return; }
+  // 支持 ?doc=<document_id>&page=<页码> 直达：文档按 inspect 里显示的 hash 名匹配（也接受文件名或 hash 前缀）。
+  const params = new URLSearchParams(location.search);
+  const startDoc = findDocIndex(params.get("doc") || location.hash.replace(/^#/, ""));
+  const startPage = Number(params.get("page"));
+  await load(startDoc >= 0 ? startDoc : 0, Number.isFinite(startPage) && startPage > 0 ? startPage : null);
 }
 
 function setTreeDrawer(open) {
@@ -198,10 +238,12 @@ function setTreeDrawer(open) {
   drawer.setAttribute("aria-hidden", open ? "false" : "true");
 }
 
-async function load(index) {
+async function load(index, targetPage = null) {
   docIndex = index;
   pinned = null;
   blockById = new Map();
+  const select = document.getElementById("doc");
+  if (select && select.value !== String(index)) select.value = String(index);
   view = await (await fetch(`/api/document?index=${index}`)).json();
   enabled = {};
   for (const key of Object.keys(LAYER_LABELS)) enabled[key] = Boolean(view.layers[key] && view.layers[key].available);
@@ -211,6 +253,12 @@ async function load(index) {
   setTreeDrawer(false);
   document.getElementById("panel").innerHTML = `<p class="muted">把鼠标移到红框上查看该块在各层的产物；点击可固定。</p>`;
   document.getElementById("status").textContent = `关系类型：${(view.relation_types || []).join("、") || "无"}`;
+  pendingPage = targetPage;
+  syncUrl(pendingPage);
+  if (pendingPage != null) {
+    scrollToPage(pendingPage);
+    pendingPage = null;
+  }
 }
 
 function renderLayers() {

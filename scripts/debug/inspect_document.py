@@ -82,10 +82,14 @@ def main() -> int:
     elif len(state.documents) == 1:
         target = 0
     else:
-        print("发现多个文档，请用 --document 指定：", file=sys.stderr)
-        for item in state.documents:
-            print(f"  {item['document_id']}  {item['path']}", file=sys.stderr)
-        return 2
+        # 页面顶部有文档下拉框，可以切到任意一篇；多个文档时默认先打开第 1 篇。
+        target = 0
+        print(
+            f"发现 {len(state.documents)} 个文档，先打开第 1 篇；可在页面顶部下拉框切换：",
+            file=sys.stderr,
+        )
+        for index, item in enumerate(state.documents):
+            print(f"  [{index}] {item['document_id']}  {item['path']}", file=sys.stderr)
     state.view(target)
     if args.open:
         import webbrowser
