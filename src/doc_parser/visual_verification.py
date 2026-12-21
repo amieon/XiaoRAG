@@ -1,0 +1,215 @@
+"""识别后校验：整页轻量 OCR 补未覆盖文字 + VLM 数值接地校验。
+
+本模块只有纯函数，不加载任何模型；模型调用在 scripts/offline/patch_visual_text.py。
+覆盖率与坐标容差沿用 doc_parser.routing 的原生文字兜底口径，避免两套语义。
+"""
+from __future__ import annotations
+
+import re
+from typing import Any, Iterable, Mapping, Sequence
+
+NUMBER_PATTERN = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
+# 至少两个字母数字或两个汉字；图标被误识别成的单字符（"$"、"ă"、"華"）据此丢弃。
+MEANINGFUL_PATTERN = re.compile(r"[0-9A-Za-z]{2,}|[\u4e00-\u9fff]{2,}")
+DEFAULT_MIN_COVERAGE = 0.9
+DEFAULT_BBOX_TOLERANCE = 4.0
+DEFAULT_CLUSTER_PAD_X = 24.0
+DEFAULT_CLUSTER_PAD_Y = 12.0
+# OCR 一个数值都没读到时，无法区分「VLM 编造」与「OCR 漏读」；
+# 只有 VLM 自己的数值也很少时才判 inconclusive，数值很多按编造处理。
+INCONCLUSIVE_MAX_VLM_NUMBERS = 3
+
+
+def normalize_numbers(text: Any) -> set[str]:
+    """抽取文本里的数值并归一化：去千分位、去小数点后尾随零（39.0 与 39 视为同一值）。"""
+    if not isinstance(text, str):
+        return set()
+    result: set[str] = set()
+    for match in NUMBER_PATTERN.finditer(text):
+        token = match.group(0).replace(",", "")
+        if "." in token:
+            token = token.rstrip("0").rstrip(".")
+        if token in {"", "-", "+", "."}:
+            continue
+        result.add(token)
+    return result
+
+
+def unverified_numbers(vlm_text: Any, ocr_text: Any) -> list[str]:
+    """VLM 文本里出现、但同一裁图 OCR 文本里找不到的数值。
+
+    只能发现「凭空出现的数值」，发现不了「数值存在但配错标签」；
+    后者需要行数一致性与标签-数值对齐检查配合。
+    """
+    missing = normalize_numbers(vlm_text) - normalize_numbers(ocr_text)
+    return sorted(missing, key=lambda value: (len(value), value))
+
+
+def box_area(box: Sequence[float]) -> float:
+    return max(0.0, float(box[2]) - float(box[0])) * max(0.0, float(box[3]) - float(box[1]))
+
+
+def box_intersection(first: Sequence[float], second: Sequence[float]) -> float:
+    width = max(0.0, min(first[2], second[2]) - max(first[0], second[0]))
+    height = max(0.0, min(first[3], second[3]) - max(first[1], second[1]))
+    return width * height
+
+
+def line_box(value: Any) -> list[float] | None:
+    """PP-OCR 的 rec_boxes 可能是 [x0,y0,x1,y1]、扁平多边形或点列表。"""
+    if not isinstance(value, (list, tuple)) or len(value) < 2:
+        return None
+    flattened: list[Any] = []
+    for item in value:
+        if isinstance(item, (list, tuple)):
+            flattened.extend(item)
+        else:
+            flattened.append(item)
+    if len(flattened) < 4 or len(flattened) % 2:
+        return None
+    try:
+        numbers = [float(item) for item in flattened]
+    except (TypeError, ValueError):
+        return None
+    xs, ys = numbers[0::2], numbers[1::2]
+    box = [min(xs), min(ys), max(xs), max(ys)]
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return None
+    return box
+
+
+def coverage_ratio(
+    line: Sequence[float], region: Sequence[float], *, tolerance: float = DEFAULT_BBOX_TOLERANCE,
+) -> float:
+    """行框被单个区域覆盖的比例；容差只放宽判定，不改变行框本身。"""
+    area = box_area(line)
+    if area <= 0:
+        return 0.0
+    padded = [
+        float(region[0]) - tolerance, float(region[1]) - tolerance,
+        float(region[2]) + tolerance, float(region[3]) + tolerance,
+    ]
+    return box_intersection(padded, line) / area
+
+
+def uncovered_lines(
+    lines: Iterable[Mapping[str, Any]],
+    region_boxes: Sequence[Sequence[float]],
+    *,
+    min_coverage: float = DEFAULT_MIN_COVERAGE,
+    tolerance: float = DEFAULT_BBOX_TOLERANCE,
+) -> list[dict[str, Any]]:
+    """返回没有被任何已有区域覆盖够的行；坐标系必须与 region_boxes 一致。"""
+    result: list[dict[str, Any]] = []
+    for line in lines:
+        box = line_box(line.get("box"))
+        if box is None:
+            continue
+        best = max(
+            (coverage_ratio(box, region, tolerance=tolerance) for region in region_boxes),
+            default=0.0,
+        )
+        if best < min_coverage:
+            result.append({
+                "text": line.get("text") if isinstance(line.get("text"), str) else "",
+                "bbox": box,
+                "score": line.get("score"),
+                "coverage": round(best, 6),
+            })
+    return result
+
+
+def is_noise_line(text: Any) -> bool:
+    """图标、装饰符号被识别成的碎片行；不满足「有实质内容」的一律丢弃。"""
+    if not isinstance(text, str):
+        return True
+    compact = "".join(text.split())
+    if not compact:
+        return True
+    return MEANINGFUL_PATTERN.search(compact) is None
+
+
+def group_lines(
+    lines: Sequence[Mapping[str, Any]],
+    *,
+    pad_x: float = DEFAULT_CLUSTER_PAD_X,
+    pad_y: float = DEFAULT_CLUSTER_PAD_Y,
+) -> list[list[dict[str, Any]]]:
+    """把相邻行并成块：外扩后的框相交即同组（并查集），结果按阅读顺序排序。"""
+    items = [dict(line) for line in lines]
+    parent = list(range(len(items)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(first: int, second: int) -> None:
+        root_first, root_second = find(first), find(second)
+        if root_first != root_second:
+            parent[max(root_first, root_second)] = min(root_first, root_second)
+
+    for first in range(len(items)):
+        box_first = items[first]["bbox"]
+        for second in range(first + 1, len(items)):
+            box_second = items[second]["bbox"]
+            if (
+                box_first[0] - pad_x <= box_second[2] and box_second[0] - pad_x <= box_first[2]
+                and box_first[1] - pad_y <= box_second[3] and box_second[1] - pad_y <= box_first[3]
+            ):
+                union(first, second)
+
+    buckets: dict[int, list[dict[str, Any]]] = {}
+    for index, item in enumerate(items):
+        buckets.setdefault(find(index), []).append(item)
+    groups = []
+    for members in buckets.values():
+        members.sort(key=lambda item: (round(item["bbox"][1], 3), round(item["bbox"][0], 3)))
+        groups.append(members)
+    groups.sort(key=lambda members: (members[0]["bbox"][1], members[0]["bbox"][0]))
+    return groups
+
+
+def merged_block(members: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """把一组行合成一个块的正文、外接框与最低置信度。"""
+    boxes = [member["bbox"] for member in members]
+    scores = [
+        float(member["score"]) for member in members
+        if isinstance(member.get("score"), (int, float)) and not isinstance(member.get("score"), bool)
+    ]
+    return {
+        "text": "\n".join(str(member.get("text") or "") for member in members),
+        "bbox": [
+            min(box[0] for box in boxes), min(box[1] for box in boxes),
+            max(box[2] for box in boxes), max(box[3] for box in boxes),
+        ],
+        "confidence": min(scores) if scores else None,
+        "line_count": len(members),
+    }
+
+
+def verification_record(vlm_text: Any, ocr_text: Any) -> dict[str, Any]:
+    """单个视觉块的接地校验结果；ocr_text 是同一张裁图的轻量 OCR 文本。
+
+    verdict 取三值：verified（OCR 支撑了全部数值）、unverified（仍有数值在 OCR 里
+    找不到）、inconclusive（OCR 一个数值都没读到且 VLM 数值也很少，无法区分
+    VLM 编造与 OCR 漏读）。
+    """
+    ocr = ocr_text if isinstance(ocr_text, str) else ""
+    ocr_numbers = normalize_numbers(ocr)
+    vlm_numbers = normalize_numbers(vlm_text)
+    missing = sorted(vlm_numbers - ocr_numbers, key=lambda value: (len(value), value))
+    ocr_characters = len("".join(ocr.split()))
+    if not missing:
+        verdict = "verified"
+    elif not ocr_numbers and len(vlm_numbers) < INCONCLUSIVE_MAX_VLM_NUMBERS:
+        verdict = "inconclusive"
+    else:
+        verdict = "unverified"
+    return {
+        "ocr_text": ocr,
+        "ocr_characters": ocr_characters,
+        "unverified_numbers": missing,
+        "verdict": verdict,
+    }
