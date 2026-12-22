@@ -11,6 +11,10 @@ from typing import Any, Iterable, Mapping, Sequence
 NUMBER_PATTERN = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
 # 至少两个字母数字或两个汉字；图标被误识别成的单字符（"$"、"ă"、"華"）据此丢弃。
 MEANINGFUL_PATTERN = re.compile(r"[0-9A-Za-z]{2,}|[\u4e00-\u9fff]{2,}")
+# 折叠用：数字串整体保留并用哨兵包住，其余只留字母与汉字。
+DIGIT_RUN_PATTERN = re.compile(r"\d+")
+NON_WORD_PATTERN = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]+")
+DIGIT_SENTINEL = "\x00"
 DEFAULT_MIN_COVERAGE = 0.9
 DEFAULT_BBOX_TOLERANCE = 4.0
 DEFAULT_CLUSTER_PAD_X = 24.0
@@ -42,6 +46,52 @@ def normalize_numbers(text: Any) -> set[str]:
         fraction = fraction.rstrip("0")
         result.add(f"{integer}.{fraction}" if dot and fraction else integer)
     return result
+
+
+def fold_text(text: Any) -> str:
+    """折叠文本：去掉全部空白与标点、忽略大小写，数字串整体保留并用哨兵包住。
+
+    折叠是为了容忍 OCR 与 VLM 的排版差异：千分位分隔符常不一致
+    （`9.339.686.244` 与 `9,339,686.244`），OCR 也常吞空格（`BUSINESSMETRICS`）。
+
+    数字串必须先切出来再折叠：先删空白会把逐行输出的数字粘成
+    `2015330126`（`2015\\n330\\n126`），`330` 就再也找不到了。哨兵保证
+    数字只能整段匹配，`16` 不会命中 `2016`，`60` 不会命中 `160`。
+
+    已知代价：千分位写法不同的同一个值（`9,339,686,244` 与 `9,339,686.244`）
+    折叠后相同。数值是否一致由 normalize_numbers 负责，这里只判断「这行内容在不在」。
+    """
+    if not isinstance(text, str):
+        return ""
+    parts: list[str] = []
+    cursor = 0
+    for match in DIGIT_RUN_PATTERN.finditer(text):
+        parts.append(NON_WORD_PATTERN.sub("", text[cursor:match.start()]).casefold())
+        parts.append(f"{DIGIT_SENTINEL}{match.group(0)}{DIGIT_SENTINEL}")
+        cursor = match.end()
+    parts.append(NON_WORD_PATTERN.sub("", text[cursor:]).casefold())
+    return "".join(parts)
+
+
+def line_absent_from(line: Any, reference: Any) -> bool:
+    """一行文本是否真的不在参考文本里。
+
+    裸子串匹配有两个方向的错：跨数字边界偶然命中（OCR 行 `16%` 会因为 VLM
+    写了 `2016` 而被判成「已读」，`60%` 会被 `160%` 命中），以及标点差异误报
+    （`9.339.686.244` 与 `9,339,686.244` 是同一个值）。
+
+    口径是哨兵折叠（见 fold_text）：字母与汉字彻底折叠以容忍空格差异，
+    数字串整段匹配以保住边界。
+
+    折叠后为空的行（纯标点）一律算缺席，由 is_noise_line 负责丢弃。
+    """
+    needle = fold_text(line)
+    if not needle:
+        return True
+    haystack = fold_text(reference)
+    if not haystack:
+        return True
+    return needle not in haystack
 
 
 def unverified_numbers(vlm_text: Any, ocr_text: Any) -> list[str]:

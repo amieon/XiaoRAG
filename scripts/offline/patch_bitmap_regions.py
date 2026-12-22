@@ -35,6 +35,7 @@ from doc_parser.visual_verification import (  # noqa: E402
     box_area,
     box_intersection,
     is_noise_line,
+    line_absent_from,
     line_box,
     verification_record,
 )
@@ -154,15 +155,18 @@ def _vlm_text(result) -> str:
 
 
 def _missed_lines(ocr_text: str, vlm_text: str) -> list[str]:
-    """轻 OCR 读到、但 VLM 文本里找不到的行；这是漏读检测，不是合并。"""
-    base = _compact(vlm_text)
+    """轻 OCR 读到、但 VLM 文本里找不到的行；这是漏读检测，不是合并。
+
+    匹配口径是「两档折叠 + 数字边界对齐」（见 line_absent_from），不是裸子串：
+    裸子串会跨数字边界偶然命中（`16%` 命中 `2016`），也会因标点差异误报
+    （`9.339.686.244` 与 `9,339,686.244` 是同一个值）。
+    """
     missed = []
     for line in (ocr_text or "").splitlines():
         stripped = line.strip()
         if not stripped:
             continue
-        compact = _compact(stripped)
-        if compact and compact not in base:
+        if line_absent_from(stripped, vlm_text):
             missed.append(stripped)
     return missed
 

@@ -7,8 +7,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from doc_parser.visual_verification import (
+    fold_text,
     group_lines,
     is_noise_line,
+    line_absent_from,
     line_box,
     merged_block,
     normalize_numbers,
@@ -156,3 +158,54 @@ def test_verification_record_ignores_sign_and_zero_padding_differences():
     ocr = "margin oferror is +/-2.9 percentage points"
     assert verification_record(vlm, ocr)["verdict"] == "verified"
     assert verification_record("Top Comments 3.1K", "Top Corments O03.1K")["verdict"] == "verified"
+
+
+def test_fold_text_wraps_digit_runs_in_sentinels():
+    assert fold_text("HOME» INDUSTRY") == "homeindustry"
+    assert fold_text("2014\n2015\n330") == "\x002014\x00\x002015\x00\x00330\x00"
+    assert fold_text("College+ (n=685) 18") == "collegen\x00685\x00\x0018\x00"
+    assert fold_text(None) == ""
+    assert fold_text("■·") == ""
+
+
+def test_line_absent_from_rejects_digit_boundary_false_positive():
+    # 裸子串口径会把 `16` 判成已读，因为 VLM 写了 `2016`
+    base = "By 2016, half of Indians will have debit card!"
+    assert line_absent_from("16%", base)
+    assert not line_absent_from("2016", base)
+    assert line_absent_from("60%", "160% of users")
+    assert not line_absent_from("60%", "share is 60% overall")
+
+
+def test_line_absent_from_keeps_boundaries_between_line_broken_numbers():
+    # 先删空白会把逐行数字粘成 2015330126，`330` 就找不到了
+    vlm = "2014\n2015\n330\n126\n2016"
+    assert not line_absent_from("330", vlm)
+    assert not line_absent_from("126", vlm)
+    assert line_absent_from("5330", vlm)
+    # 数字后面紧跟另一个数字也不能被边界规则误拒
+    assert not line_absent_from("College+(n=685)", "College+ (n=685) 18 30*")
+
+
+def test_line_absent_from_distinguishes_decimal_from_integer():
+    # 去掉标点的口径会把 `15` 与 `1.5` 抹成同一个值，哨兵口径不会
+    assert line_absent_from("15", "value is 1.5")
+    assert not line_absent_from("1.5", "value is 1.5")
+
+
+def test_line_absent_from_tolerates_spacing_and_punctuation():
+    base = "GMV - $1.5 Billion, 9,339,686.244 users"
+    assert not line_absent_from("GMV - $1.5 Billion", base)
+    assert not line_absent_from("9.339.686.244", base)
+    assert not line_absent_from("BUSINESSMETRICS", "BUSINESS METRICS")
+
+
+def test_line_absent_from_treats_punctuation_only_line_as_absent():
+    assert line_absent_from("■", "anything")
+    assert line_absent_from("(%)", "anything")
+    assert line_absent_from("↓", "")
+    assert line_absent_from("25%", "")
+
+
+def test_line_absent_from_matches_later_occurrence():
+    assert not line_absent_from("2016", "12016 and 2016")
