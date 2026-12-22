@@ -159,6 +159,92 @@ def is_underread(
     return compact_characters(vlm_text) < max_ratio * ocr_characters
 
 
+# 严格周期循环：VLM 撞满 max_new_tokens 时最常见的退化形态（逐字复读）。
+# 实测（Qwen3-VL-4B，246 块）：13 个复读块的周期 5–46 字符、复读起点中位 86 字符；
+# 25 组阈值扫描（闸门常数 × repeats × 结构豁免）下召回与未接地完全不变，只有耗时差 13%，
+# 所以取中间值。纯结构单元（表格分隔符）与合法表格难区分，要求更多次重复。
+LOOP_MIN_PERIOD = 5
+LOOP_MAX_PERIOD = 200
+LOOP_REPEATS = 6
+STRUCTURAL_LOOP_REPEATS = 20
+STRUCTURAL_UNIT_CHARACTERS = frozenset("|-: \n\t")
+
+
+def repetition_period(
+    text: Any,
+    *,
+    repeats: int = LOOP_REPEATS,
+    min_period: int = LOOP_MIN_PERIOD,
+    max_period: int = LOOP_MAX_PERIOD,
+) -> int | None:
+    """尾部是否已经进入严格周期循环；返回周期长度（字符），没有则 None。
+
+    判据是末尾连续 `repeats` 个周期逐字相同。先用末字符做廉价过滤，
+    避免对每个候选周期都切片比较。
+    """
+    if not isinstance(text, str) or repeats < 2 or min_period < 1:
+        return None
+    length = len(text)
+    if length < min_period * repeats:
+        return None
+    last = text[-1]
+    upper = min(max_period, length // repeats)
+    for period in range(min_period, upper + 1):
+        if length - 1 - 2 * period < 0:
+            continue
+        if text[length - 1 - period] != last or text[length - 1 - 2 * period] != last:
+            continue
+        if all(
+            text[length - (index + 1) * period:length - index * period]
+            == text[length - (index + 2) * period:length - (index + 1) * period]
+            for index in range(repeats - 1)
+        ):
+            return period
+    return None
+
+
+def repetition_start(text: Any, period: int) -> int:
+    """严格周期循环最早从哪个下标开始。"""
+    if not isinstance(text, str):
+        return 0
+    if period <= 0:
+        return len(text)
+    start = len(text) - period
+    while start - period >= 0 and text[start - period:start] == text[start:start + period]:
+        start -= period
+    return start
+
+
+def is_structural_unit(unit: Any) -> bool:
+    """周期单元是否只由表格结构字符组成（`|`、`-`、`:` 与空白）。"""
+    return isinstance(unit, str) and bool(unit) and set(unit) <= STRUCTURAL_UNIT_CHARACTERS
+
+
+def cut_repetition_loop(
+    text: Any,
+    *,
+    repeats: int = LOOP_REPEATS,
+    structural_repeats: int = STRUCTURAL_LOOP_REPEATS,
+) -> tuple[Any, int | None, int | None]:
+    """切掉尾部的严格周期循环，返回 (文本, 周期, 起点)；没检测到就原样返回。
+
+    纯结构单元（表格分隔行）要重复 `structural_repeats` 次才算循环：
+    `| --- | --- | --- |` 这类合法表格结构只出现几次，不能当复读。
+    """
+    if not isinstance(text, str) or not text:
+        return text, None, None
+    period = repetition_period(text, repeats=repeats)
+    if period is None:
+        return text, None, None
+    start = repetition_start(text, period)
+    if is_structural_unit(text[start:start + period]):
+        period = repetition_period(text, repeats=structural_repeats)
+        if period is None:
+            return text, None, None
+        start = repetition_start(text, period)
+    return text[:start], period, start
+
+
 def box_area(box: Sequence[float]) -> float:
     return max(0.0, float(box[2]) - float(box[0])) * max(0.0, float(box[3]) - float(box[1]))
 

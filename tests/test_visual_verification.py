@@ -8,15 +8,19 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from doc_parser.visual_verification import (
     compact_characters,
+    cut_repetition_loop,
     fold_text,
     group_lines,
     is_noise_line,
     is_number_flood,
+    is_structural_unit,
     is_underread,
     line_absent_from,
     line_box,
     merged_block,
     normalize_numbers,
+    repetition_period,
+    repetition_start,
     uncovered_lines,
     unverified_numbers,
     verification_record,
@@ -265,3 +269,45 @@ def test_is_underread_ignores_short_ocr():
 
 def test_is_underread_flags_empty_vlm_text():
     assert is_underread("", "THE ECONOMIC TIMES\n" + "a body line\n" * 40)
+
+
+def test_repetition_period_needs_six_identical_cycles():
+    assert repetition_period("0 | 0\n" * 6) == 6
+    assert repetition_period("0 | 0\n" * 5) is None
+
+
+def test_repetition_period_ignores_ordinary_tables():
+    text = "0 | 0\n25 | 28\n22 | 44\n29 | 86\nRAF-DB | DTD | Food101"
+    assert repetition_period(text) is None
+
+
+def test_repetition_period_handles_empty_and_non_text():
+    assert repetition_period("") is None
+    assert repetition_period(None) is None
+
+
+def test_is_structural_unit_only_matches_table_separators():
+    assert is_structural_unit(" --- |")
+    assert is_structural_unit("  |  |")
+    assert not is_structural_unit("NYU")
+    assert not is_structural_unit("")
+
+
+def test_cut_repetition_loop_keeps_prefix_before_loop():
+    text = "标题 | 12\n" + "0 | 0\n" * 8
+    cut, period, start = cut_repetition_loop(text)
+    assert (period, start) == (6, len("标题 | 12\n"))
+    assert cut == "标题 | 12\n"
+
+
+def test_cut_repetition_loop_requires_more_repeats_for_table_separators():
+    # `| --- | --- | --- |` 这类合法表格分隔行只出现几次，不能当复读
+    assert cut_repetition_loop(" --- |" * 19) == (" --- |" * 19, None, None)
+    cut, period, start = cut_repetition_loop(" --- |" * 20)
+    assert (period, start) == (6, 0)
+    assert cut == ""
+
+
+def test_cut_repetition_loop_returns_text_when_no_loop():
+    text = "0 | 0\n25 | 28"
+    assert cut_repetition_loop(text) == (text, None, None)

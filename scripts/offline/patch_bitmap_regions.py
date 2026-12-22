@@ -32,9 +32,12 @@ from doc_parser.document_ir import Block, DocumentIR, SourceRef  # noqa: E402
 from doc_parser.model_backend import _read_response  # noqa: E402
 from doc_parser.pipeline import public_result_dict  # noqa: E402
 from doc_parser.visual_verification import (  # noqa: E402
+    LOOP_REPEATS,
+    STRUCTURAL_LOOP_REPEATS,
     box_area,
     box_intersection,
     compact_characters,
+    cut_repetition_loop,
     is_noise_line,
     is_number_flood,
     is_underread,
@@ -301,6 +304,13 @@ def main() -> None:
                         help="欠读判据：VLM/OCR 紧凑字符比低于该值")
     parser.add_argument("--underread-min-ocr-chars", type=int, default=100,
                         help="欠读判据：轻 OCR 紧凑字符至少这么多才比")
+    parser.add_argument("--loop-repeats", type=int, default=LOOP_REPEATS,
+                        help="尾部连续这么多个相同周期就判复读并截断；0 关闭")
+    parser.add_argument("--struct-loop-repeats", type=int, default=STRUCTURAL_LOOP_REPEATS,
+                        help="周期单元只含表格结构字符（| - : 与空白）时要求这么多次重复")
+    parser.add_argument("--zero-ocr-max-new-tokens", type=int, default=640,
+                        help="轻 OCR 读到 0 行时把 max_new_tokens 压到该值；这类块超过 "
+                             "--drop-zero-ocr-chars 本来就会被丢弃。0 关闭")
     args = parser.parse_args()
 
     doc_dir, document_json = _resolve_document(args.input)
@@ -340,6 +350,9 @@ def main() -> None:
         "underread_action": args.underread_action, "underread_ratio": args.underread_ratio,
         "underread_min_ocr_chars": args.underread_min_ocr_chars,
         "underread_blocks": 0, "underread_merged_lines": 0, "underread": [],
+        "loop_truncated_blocks": 0, "loop": [], "zero_ocr_capped_blocks": 0,
+        "loop_repeats": args.loop_repeats, "struct_loop_repeats": args.struct_loop_repeats,
+        "zero_ocr_max_new_tokens": args.zero_ocr_max_new_tokens,
         "supersede_policy": args.supersede,
         "unverified": [], "inconclusive": [], "would_supersede": [], "dropped": [], "pages": [],
     }
@@ -486,6 +499,14 @@ def main() -> None:
                 ocr_seconds = 0.0
                 vlm_text = ""
                 vlm_seconds = 0.0
+                # OCR 读到 0 行时，输出超过 --drop-zero-ocr-chars 本来就会被丢弃，
+                # 所以先把生成上限压下来，别等它刷满 max_new_tokens。
+                block_max_new_tokens = args.max_new_tokens
+                if args.zero_ocr_max_new_tokens and not [
+                    line for line in (ocr_text or "").splitlines() if line.strip()
+                ]:
+                    block_max_new_tokens = min(block_max_new_tokens, args.zero_ocr_max_new_tokens)
+                    metrics["zero_ocr_capped_blocks"] += 1
                 vlm_model = get_vlm()
                 if vlm_model is not None:
                     started = time.perf_counter()
@@ -494,7 +515,7 @@ def main() -> None:
                         use_cache=True,
                         min_pixels=MIN_PIXELS,
                         max_pixels=MAX_PIXELS,
-                        max_new_tokens=args.max_new_tokens,
+                        max_new_tokens=block_max_new_tokens,
                         skip_special_tokens=True,
                     ))
                     vlm_seconds = time.perf_counter() - started
@@ -518,6 +539,25 @@ def main() -> None:
                 min_numbers=args.photo_min_ungrounded,
             ):
                 dropped_reason = "vlm_number_flood_without_ocr_support"
+            # 逐字复读：尾部进入严格周期循环时切到循环起点，只留前面的真实内容。
+            # 回放（0.9B 第一遍 251 条）：命中 9 块，切掉后丢失的接地数字为 0。
+            loop_period = None
+            loop_start_index = None
+            if dropped_reason is None and args.loop_repeats:
+                cut_text, loop_period, loop_start_index = cut_repetition_loop(
+                    vlm_text,
+                    repeats=args.loop_repeats,
+                    structural_repeats=args.struct_loop_repeats,
+                )
+                if loop_period is not None:
+                    metrics["loop_truncated_blocks"] += 1
+                    metrics["loop"].append({
+                        "block_id": block_id, "page_no": page.page_no,
+                        "period": loop_period, "start": loop_start_index,
+                        "characters_before": len(vlm_text),
+                        "characters_after": len(cut_text),
+                    })
+                    vlm_text = cut_text
             truncated = False
             if dropped_reason is None and args.max_inflation and args.slow_seconds:
                 ocr_compact = len(_compact(ocr_text))
@@ -631,6 +671,8 @@ def main() -> None:
                     "ocr_line_count": len(ocr_lines),
                     "vlm_missed_line_count": len(missed),
                     "vlm_truncated": truncated,
+                    "vlm_loop_period": loop_period,
+                    "vlm_loop_start": loop_start_index,
                     "vlm_underread": underread,
                     "vlm_underread_merged_lines": len(merged_lines),
                     "vlm_characters_before_guard": vlm_chars,
