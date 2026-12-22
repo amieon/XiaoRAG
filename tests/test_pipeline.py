@@ -176,6 +176,49 @@ class PipelineTests(unittest.TestCase):
             result.page.blocks[0].metadata["native_structures"][0]["heading_level"], 2,
         )
 
+    def test_vlm_loop_text_is_truncated_before_context_and_route(self):
+        class LoopBackend(FakeBackend):
+            def recognize_vlm(self, groups):
+                for group in groups.values():
+                    group["vlm_results"] = [
+                        {"result": "标题行\n" + "0 | 0\n" * 8}
+                        for _ in group["queries"]
+                    ]
+
+        backend = LoopBackend([
+            {"label": "image", "coordinate": [0, 50, 50, 90], "score": 0.88},
+        ])
+        result = RegionPipeline(backend).parse_image(
+            self.image_path, document_id="doc_loop", page_no=1,
+        )
+        block = result.page.blocks[0]
+        self.assertEqual(block.text, "标题行")
+        cut = block.metadata["vlm_loop_cut"]
+        self.assertEqual(cut["period"], 6)
+        self.assertEqual(cut["characters_before"], len("标题行\n" + "0 | 0\n" * 8))
+        self.assertEqual(cut["characters_after"], len("标题行\n"))
+        route = [r for r in result.records if r.get("engine_name") == "paddleocr_vl"][0]
+        self.assertEqual(route["result"], "标题行\n")
+        self.assertEqual(route["vlm_loop_cut"]["period"], 6)
+
+    def test_light_ocr_text_is_not_loop_truncated(self):
+        looping = "标题行\n" + "0 | 0\n" * 8
+
+        class LoopOcrBackend(FakeBackend):
+            def recognize_text(self, images):
+                self.text_calls.append(list(images))
+                return [{"result": looping} for _ in images]
+
+        backend = LoopOcrBackend([
+            {"label": "text", "coordinate": [0, 0, 55, 40], "score": 0.9},
+        ])
+        result = RegionPipeline(backend).parse_image(
+            self.image_path, document_id="doc_ocr_loop", page_no=1,
+        )
+        block = result.page.blocks[0]
+        self.assertEqual(block.text, looping.strip())
+        self.assertNotIn("vlm_loop_cut", block.metadata)
+
     def test_chart_region_merges_missing_ocr_lines(self):
         backend = FakeBackend([
             {"label": "chart", "coordinate": [0, 0, 120, 60]},

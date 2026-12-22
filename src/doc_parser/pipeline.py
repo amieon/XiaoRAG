@@ -17,6 +17,7 @@ from chapter_tree.reading_order import upstream_reading_order_metadata
 
 from .document_ir import Block, DocumentIR, Page, SourceRef
 from .table_structure import parse_table_text
+from .visual_verification import cut_repetition_loop
 from .routing import (
     GateConfig,
     VisualGate,
@@ -636,6 +637,30 @@ class RegionPipeline:
         route_by_id = {
             tuple(record["block_id"]): record for record in records
         }
+        # VLM 撞满 max_new_tokens 时最常见的退化是尾部逐字复读（e08 p13 那一块吐了 8000+
+        # 字符的 "Peg" 循环）。在文本进相邻上下文与正文之前截到循环起点；
+        # 判据与位图链 cut_repetition_loop 同一套，只作用于 VLM（paddleocr_vl）输出。
+        vlm_loop_cuts: dict[tuple[int, int], dict[str, int]] = {}
+        for key, output in outputs.items():
+            route = route_by_id.get(key)
+            if not route or route.get("engine_name") != "paddleocr_vl":
+                continue
+            text = output.get("result")
+            if not isinstance(text, str) or not text:
+                continue
+            cut, period, start = cut_repetition_loop(text)
+            if period is None:
+                continue
+            cut_info = {
+                "period": period,
+                "start": start,
+                "characters_before": len(text),
+                "characters_after": len(cut),
+            }
+            vlm_loop_cuts[key] = cut_info
+            output["result"] = cut
+            route["result"] = cut
+            route["vlm_loop_cut"] = cut_info
 
         output = Path(output_dir) if output_dir is not None else None
         if output is not None:
@@ -701,6 +726,8 @@ class RegionPipeline:
                 "asset_path": asset_path,
                 "context": context,
             }
+            if key in vlm_loop_cuts:
+                metadata["vlm_loop_cut"] = dict(vlm_loop_cuts[key])
             block_type = _block_type(region.label)
             block_text = str(result.get("result") or "").strip()
             if key in chart_merged:
