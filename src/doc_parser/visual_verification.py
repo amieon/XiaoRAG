@@ -22,6 +22,15 @@ DEFAULT_CLUSTER_PAD_Y = 12.0
 # OCR 一个数值都没读到时，无法区分「VLM 编造」与「OCR 漏读」；
 # 只有 VLM 自己的数值也很少时才判 inconclusive，数值很多按编造处理。
 INCONCLUSIVE_MAX_VLM_NUMBERS = 3
+# 数值洪泛：轻 OCR 几乎没读到文字（说明这不是文字/图表而是照片），VLM 却吐出成串数字。
+# 实测（Qwen3-VL-4B，246 个位图块）：命中 1 块，OCR 紧凑字符 4、未接地数字 100；
+# 阈值在 20/40/80 与 5/10 之间结果相同，是判断而非实测边界。
+PHOTO_MAX_OCR_CHARS = 20
+PHOTO_MIN_UNGROUNDED_NUMBERS = 10
+# 欠读：轻 OCR 读到了成段文字，VLM 只吐了个标题。实测同样只命中 1 块
+# （膨胀比 0.066）；0.9B 第一遍在 0.27/0.29 处还有两块真欠读，所以该阈值偏保守。
+UNDERREAD_MIN_OCR_CHARS = 100
+UNDERREAD_MAX_RATIO = 0.2
 
 
 def normalize_numbers(text: Any) -> set[str]:
@@ -102,6 +111,52 @@ def unverified_numbers(vlm_text: Any, ocr_text: Any) -> list[str]:
     """
     missing = normalize_numbers(vlm_text) - normalize_numbers(ocr_text)
     return sorted(missing, key=lambda value: (len(value), value))
+
+
+def compact_characters(text: Any) -> int:
+    """去掉全部空白后的字符数；与 patch 脚本的 _compact 长度口径一致。"""
+    if not isinstance(text, str):
+        return 0
+    return len("".join(text.split()))
+
+
+def is_number_flood(
+    vlm_text: Any,
+    ocr_text: Any,
+    *,
+    max_ocr_chars: int = PHOTO_MAX_OCR_CHARS,
+    min_numbers: int = PHOTO_MIN_UNGROUNDED_NUMBERS,
+) -> bool:
+    """轻 OCR 几乎没读到文字，但 VLM 吐出成串数字：判编造。
+
+    两个条件必须同时成立，只看其一都会误伤：
+    - 只看「未接地数字多」会把图表数据标签判成编造（e07 p23 的 UCF-101 折线图，
+      OCR 只读到标题，VLM 读全了 64.60/85.43/91.04/93.44/94.90，全是真的）；
+    - 只看「OCR 字少」会把照片上的水印、门牌号之类判成编造。
+
+    轻 OCR 不会无中生有：照片上没有文字就是几乎没有字符，此时成串数字只能是编的。
+    """
+    if compact_characters(ocr_text) > max_ocr_chars:
+        return False
+    return len(unverified_numbers(vlm_text, ocr_text)) >= min_numbers
+
+
+def is_underread(
+    vlm_text: Any,
+    ocr_text: Any,
+    *,
+    min_ocr_chars: int = UNDERREAD_MIN_OCR_CHARS,
+    max_ratio: float = UNDERREAD_MAX_RATIO,
+) -> bool:
+    """VLM 文本远短于同一裁图的轻 OCR 文本：判欠读。
+
+    OCR 侧必须先有成段文字（min_ocr_chars），否则比值没有意义：小图标上 OCR 读到
+    十几个字符、VLM 只写一个词，比值同样很低，但那不是欠读。
+    """
+    ocr_characters = compact_characters(ocr_text)
+    if ocr_characters < min_ocr_chars:
+        return False
+    return compact_characters(vlm_text) < max_ratio * ocr_characters
 
 
 def box_area(box: Sequence[float]) -> float:
@@ -259,7 +314,7 @@ def verification_record(vlm_text: Any, ocr_text: Any) -> dict[str, Any]:
     ocr_numbers = normalize_numbers(ocr)
     vlm_numbers = normalize_numbers(vlm_text)
     missing = sorted(vlm_numbers - ocr_numbers, key=lambda value: (len(value), value))
-    ocr_characters = len("".join(ocr.split()))
+    ocr_characters = compact_characters(ocr)
     if not missing:
         # 第二读者一个字符都没读到时，"全部数值都被支撑"是空话：VLM 编造的非数值文本
         # （重复句子、假 URL）没有数值可比，会被误判成 verified。

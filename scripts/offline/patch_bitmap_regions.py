@@ -34,7 +34,10 @@ from doc_parser.pipeline import public_result_dict  # noqa: E402
 from doc_parser.visual_verification import (  # noqa: E402
     box_area,
     box_intersection,
+    compact_characters,
     is_noise_line,
+    is_number_flood,
+    is_underread,
     line_absent_from,
     line_box,
     verification_record,
@@ -288,6 +291,16 @@ def main() -> None:
                         help="VLM/OCR 紧凑字符膨胀比上限；0 关闭")
     parser.add_argument("--slow-seconds", type=float, default=60.0,
                         help="VLM 单块耗时超过该值视为撞满 max_new_tokens")
+    parser.add_argument("--photo-max-ocr-chars", type=int, default=20,
+                        help="轻 OCR 紧凑字符不超过该值视为「几乎没读到文字」（照片/插画）")
+    parser.add_argument("--photo-min-ungrounded", type=int, default=10,
+                        help="照片类位图上未接地数字达到该个数时丢弃该块；0 关闭")
+    parser.add_argument("--underread-action", choices=("merge", "drop"), default="merge",
+                        help="VLM 欠读时的处理：merge 用漏读行补全正文（默认），drop 丢弃该块")
+    parser.add_argument("--underread-ratio", type=float, default=0.2,
+                        help="欠读判据：VLM/OCR 紧凑字符比低于该值")
+    parser.add_argument("--underread-min-ocr-chars", type=int, default=100,
+                        help="欠读判据：轻 OCR 紧凑字符至少这么多才比")
     args = parser.parse_args()
 
     doc_dir, document_json = _resolve_document(args.input)
@@ -322,6 +335,11 @@ def main() -> None:
         "dropped_blocks": 0, "truncated_blocks": 0,
         "drop_zero_ocr_chars": args.drop_zero_ocr_chars,
         "max_inflation": args.max_inflation, "slow_seconds": args.slow_seconds,
+        "photo_max_ocr_chars": args.photo_max_ocr_chars,
+        "photo_min_ungrounded": args.photo_min_ungrounded,
+        "underread_action": args.underread_action, "underread_ratio": args.underread_ratio,
+        "underread_min_ocr_chars": args.underread_min_ocr_chars,
+        "underread_blocks": 0, "underread_merged_lines": 0, "underread": [],
         "supersede_policy": args.supersede,
         "unverified": [], "inconclusive": [], "would_supersede": [], "dropped": [], "pages": [],
     }
@@ -492,6 +510,14 @@ def main() -> None:
             dropped_reason = None
             if args.drop_zero_ocr_chars and not ocr_lines and vlm_chars > args.drop_zero_ocr_chars:
                 dropped_reason = "vlm_text_without_ocr_support"
+            # 照片上编造数字：上一条只覆盖「OCR 读到 0 行」，而照片上 OCR 常读到几个招牌
+            # 字符（e09 p16 读到 4 个），此时 VLM 吐出的 1..85 编号序列上一条拦不住。
+            if dropped_reason is None and args.photo_min_ungrounded and is_number_flood(
+                vlm_text, ocr_text,
+                max_ocr_chars=args.photo_max_ocr_chars,
+                min_numbers=args.photo_min_ungrounded,
+            ):
+                dropped_reason = "vlm_number_flood_without_ocr_support"
             truncated = False
             if dropped_reason is None and args.max_inflation and args.slow_seconds:
                 ocr_compact = len(_compact(ocr_text))
@@ -501,6 +527,23 @@ def main() -> None:
                     vlm_text = _truncate_to_compact(vlm_text, int(args.max_inflation * ocr_compact))
                     truncated = True
                     metrics["truncated_blocks"] += 1
+            # 欠读：VLM 只吐了个标题，轻 OCR 却读到了整页正文（e04 p24 膨胀比 0.066）。
+            underread = False
+            if dropped_reason is None and args.underread_action and is_underread(
+                vlm_text, ocr_text,
+                min_ocr_chars=args.underread_min_ocr_chars,
+                max_ratio=args.underread_ratio,
+            ):
+                underread = True
+                metrics["underread_blocks"] += 1
+                metrics["underread"].append({
+                    "block_id": block_id, "page_no": page.page_no,
+                    "action": args.underread_action,
+                    "ocr_compact": compact_characters(ocr_text),
+                    "vlm_compact": compact_characters(vlm_text),
+                })
+                if args.underread_action == "drop":
+                    dropped_reason = "vlm_underread_against_ocr"
             record = verification_record(vlm_text, ocr_text)
             if dropped_reason is not None:
                 metrics["dropped_blocks"] += 1
@@ -508,6 +551,8 @@ def main() -> None:
                     "block_id": block_id, "page_no": page.page_no,
                     "reason": dropped_reason, "vlm_characters": vlm_chars,
                     "ocr_lines": len(ocr_lines),
+                    "ocr_compact": compact_characters(ocr_text),
+                    "vlm_compact": compact_characters(vlm_text),
                 })
                 ocr_records.append({
                     "document_id": document.document_id, "page_no": page.page_no,
@@ -518,7 +563,7 @@ def main() -> None:
                     "line_count": len(ocr_lines), "line_boxes": line_boxes,
                     "line_scores": line_scores, "lines": ocr_lines,
                     "ocr_text": ocr_text, "vlm_text": vlm_text,
-                    "dropped": dropped_reason,
+                    "dropped": dropped_reason, "underread": underread,
                     "seconds": {"ocr": round(ocr_seconds, 3), "vlm": round(vlm_seconds, 3)},
                 })
                 page_record["new_blocks"].append({
@@ -534,6 +579,16 @@ def main() -> None:
             metrics["vlm_missed_lines"] += len(missed)
             metrics["vlm_missed_characters"] += sum(len(line) for line in missed)
             metrics["vlm_missed_noise_lines"] += len(missed_noise)
+
+            # 欠读块用漏读行补全正文：VLM 已读到的部分保留，缺的部分按 OCR 行序追加。
+            # 不套 is_noise_line 过滤——它要求 2 个以上字母数字，会误杀 `8%`、`0%`、`2.9`。
+            block_text = vlm_text.strip()
+            merged_lines: list[str] = []
+            if underread and args.underread_action == "merge":
+                merged_lines = list(missed)
+                if merged_lines:
+                    block_text = "\n".join([block_text, *merged_lines]) if block_text else "\n".join(merged_lines)
+                metrics["underread_merged_lines"] += len(merged_lines)
 
             verdict = record.get("verdict")
             if verdict == "unverified":
@@ -557,7 +612,7 @@ def main() -> None:
                 page_id=page.page_id,
                 block_type="figure",
                 bbox=[float(x0), float(y0), float(x1), float(y1)],
-                text=vlm_text.strip(),
+                text=block_text,
                 reading_order=None,
                 source=SourceRef(
                     engine="bitmap_rect_vlm" if not args.skip_vlm else "bitmap_rect_light_ocr",
@@ -576,6 +631,8 @@ def main() -> None:
                     "ocr_line_count": len(ocr_lines),
                     "vlm_missed_line_count": len(missed),
                     "vlm_truncated": truncated,
+                    "vlm_underread": underread,
+                    "vlm_underread_merged_lines": len(merged_lines),
                     "vlm_characters_before_guard": vlm_chars,
                     "visual_verification": {
                         "verdict": verdict,
@@ -587,7 +644,7 @@ def main() -> None:
                     "seconds": {"ocr": round(ocr_seconds, 3), "vlm": round(vlm_seconds, 3)},
                 },
             ))
-            new_texts.append(vlm_text)
+            new_texts.append(block_text)
             surviving_rects.append(rect)
 
             ocr_records.append({
@@ -604,6 +661,8 @@ def main() -> None:
                 "lines": ocr_lines,
                 "ocr_text": ocr_text,
                 "vlm_text": vlm_text,
+                "underread": underread,
+                "merged_lines": len(merged_lines),
                 "seconds": {"ocr": round(ocr_seconds, 3), "vlm": round(vlm_seconds, 3)},
             })
             missed_records.append({
@@ -614,9 +673,10 @@ def main() -> None:
                 "noise_lines": missed_noise,
             })
             page_record["new_blocks"].append({
-                "block_id": block_id, "characters": len(vlm_text.strip()),
+                "block_id": block_id, "characters": len(block_text),
                 "ocr_lines": len(ocr_lines), "missed_lines": len(missed),
                 "verdict": verdict, "full_page": full_page, "reused": bool(reused),
+                "underread": underread, "merged_lines": len(merged_lines),
             })
 
         if not new_blocks:
@@ -693,7 +753,7 @@ def main() -> None:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     print(json.dumps({k: v for k, v in metrics.items()
-                      if k not in {"unverified", "inconclusive", "would_supersede", "pages"}},
+                      if k not in {"unverified", "inconclusive", "would_supersede", "underread", "pages"}},
                      ensure_ascii=False, indent=2))
 
 

@@ -7,9 +7,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from doc_parser.visual_verification import (
+    compact_characters,
     fold_text,
     group_lines,
     is_noise_line,
+    is_number_flood,
+    is_underread,
     line_absent_from,
     line_box,
     merged_block,
@@ -209,3 +212,56 @@ def test_line_absent_from_treats_punctuation_only_line_as_absent():
 
 def test_line_absent_from_matches_later_occurrence():
     assert not line_absent_from("2016", "12016 and 2016")
+
+
+def test_compact_characters_counts_non_whitespace():
+    assert compact_characters("a b\nc\t d") == 4
+    assert compact_characters("") == 0
+    assert compact_characters(None) == 0
+
+
+def test_is_number_flood_flags_number_sequence_on_photo():
+    # e09 p16：柜台照片，轻 OCR 只读到招牌碎片，VLM 吐出 1..85 编号序列
+    vlm = "ret\nMovie &\n" + "\n".join(str(index) for index in range(1, 86))
+    assert is_number_flood(vlm, "ret\n&")
+
+
+def test_is_number_flood_keeps_chart_labels_ocr_missed():
+    # e07 p23：OCR 读到图表标题，VLM 补全了坐标轴刻度与数据标签，全是真的
+    vlm = ("Top-K Accuracy on UCF-101\nAccuracy (%)\n65 64.60\n85.43\n"
+           "91.04\n93.44\n94.90\n1 5 10 15 20")
+    ocr = "Top-K Accuracy on UCF-101\nAccuracy (%)\nTop-k"
+    assert not is_number_flood(vlm, ocr)
+
+
+def test_is_number_flood_needs_more_than_a_few_numbers():
+    assert not is_number_flood("ret\n2014\n2015", "ret")
+
+
+def test_is_number_flood_needs_photo_like_ocr():
+    # OCR 读到成段文字时，未接地数字再多也不能直接判编造
+    vlm = "\n".join(str(index) for index in range(1, 40))
+    ocr = "some heading\n" + "body text line\n" * 10
+    assert not is_number_flood(vlm, ocr)
+
+
+def test_is_underread_flags_headline_only_transcription():
+    # e04 p24：VLM 只吐了一行标题，轻 OCR 读到整页正文
+    vlm = "Jobs gallore in ecommerce space;1.5 lakh jobs likely in 2-3 years"
+    ocr = "THE ECONOMIC TIMES\n" + "a body line with content\n" * 40
+    assert is_underread(vlm, ocr)
+
+
+def test_is_underread_keeps_full_transcription():
+    ocr = "DIGITAL AD SPEND IN INDIA\n2012 2013 2014\nPRINT 154 172 193"
+    vlm = ocr + "\nTELEVISION 130 148 170\nGrand Total 337 384 440"
+    assert not is_underread(vlm, ocr)
+
+
+def test_is_underread_ignores_short_ocr():
+    # 小图标上 OCR 只读到十几个字符时，比值再低也不算欠读
+    assert not is_underread("x", "tiny ocr text")
+
+
+def test_is_underread_flags_empty_vlm_text():
+    assert is_underread("", "THE ECONOMIC TIMES\n" + "a body line\n" * 40)
