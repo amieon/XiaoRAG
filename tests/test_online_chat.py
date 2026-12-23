@@ -118,11 +118,13 @@ def fake_client(transport) -> OpenAICompatibleChatClient:
     )
 
 
-def review(status="ready", *, query="", groups=None, clarification="", reason="复核完成") -> dict:
+def review(status="ready", *, query="", groups=None, clarification="", reason="复核完成",
+           answer_ids=(), open_ids=()) -> dict:
     return validate_evidence_review({
         "schema_version": "evidence-review.v1", "status": status, "reason": reason,
         "clarification": clarification, "query": query, "task_type": "generic",
         "document_ids": [], "new_evidence_groups": groups or [], "limits": {},
+        "answer_evidence_ids": list(answer_ids), "open_evidence_ids": list(open_ids),
     })
 
 
@@ -917,3 +919,115 @@ def test_answerer_empty_or_length_response_retries_with_smaller_view():
     assert "error" not in result
     assert len(answerer.calls) == 2
     assert answerer.calls[0][1] == answerer.calls[1][1] == "answered"
+
+def test_evidence_review_accepts_answer_and_open_evidence_ids():
+    base = {
+        "schema_version": "evidence-review.v1", "status": "ready", "reason": "ok",
+        "clarification": "", "query": "", "task_type": "generic",
+        "document_ids": [], "new_evidence_groups": [], "limits": {},
+    }
+    parsed = validate_evidence_review({
+        **base, "answer_evidence_ids": ["ev_a"], "open_evidence_ids": ["ev_b"],
+    })
+    assert parsed["answer_evidence_ids"] == ["ev_a"]
+    assert parsed["open_evidence_ids"] == ["ev_b"]
+    default = validate_evidence_review(base)
+    assert default["answer_evidence_ids"] == [] and default["open_evidence_ids"] == []
+    for bad in (["ev_a", "ev_a"], ["  "], "ev_a", [1]):
+        with pytest.raises(ValueError):
+            validate_evidence_review({**base, "answer_evidence_ids": bad})
+
+
+def test_answerer_only_sees_reviewer_selected_evidence():
+    session = FakeSession([text_unit("u1", "alpha knowledge"), text_unit("u2", "beta knowledge")])
+    captured = {}
+
+    class SelectingReviewer:
+        def review(self, question, contexts, evidence_view, previous_reviews, *, budget):
+            ids = [row["evidence_id"] for row in evidence_view["evidence"]]
+            captured["ids"] = ids
+            return review("ready", answer_ids=[ids[-1]])
+
+    answerer = StubAnswerer()
+    engine = make_engine(session, StubPlanner(make_plan()), SelectingReviewer(), answerer)
+    result = engine.run_turn("问题", {})
+    assert result["status"] == "answered"
+    sent_ids = [row["evidence_id"] for row in answerer.calls[0][2]["evidence"]]
+    assert sent_ids == [captured["ids"][-1]]
+
+
+def asset_search_unit(uid: str) -> dict:
+    return {
+        "schema_version": "retrieval-asset-search.v1",
+        "unit_id": uid, "asset_unit_id": uid.rsplit(":inventory", 1)[0],
+        "document_id": "doc1", "parent_id": "parent:doc1", "source_parent_id": "p1",
+        "kind": "flat", "content_kinds": ["image"],
+        "asset_refs": [{
+            "block_id": "block:img", "path": "assets/a.png",
+            "file": {"schema_version": "asset-file.v1", "path": "assets/aa/a.png",
+                     "sha256": "0" * 64, "size_bytes": 1, "mime_type": "image/png"},
+        }],
+        "quality_status": "pass", "quality": {"status": "pass"},
+        "body_text": "", "context_prefix": "", "text_indexed": False,
+        "search_text": "asset inventory: page 1; type image; caption: none",
+        "search_text_indexed": True, "search_text_origin": "asset_inventory",
+        "search_text_sources": [], "search_text_content_hash": None,
+        "source_refs": [{"block_id": "block:img", "page_number": 1}],
+        "native_refs": [], "page_numbers": [1],
+        "security": {"classification": "internal", "allowed_principals": ["group:dev"]},
+        "provenance": {"producer": "native_fixed"},
+        "block_metadata": [{"block_id": "block:img", "metadata": {"raw_label": "image"}}],
+        "page_contexts": [],
+    }
+
+
+def test_reviewer_open_request_injects_figure_body_next_round():
+    base = "chapter_tree:doc1:figure"
+    visual = text_unit(base, "figure body bbox1 bbox2")
+    visual["content_kinds"] = ["image"]
+    visual["source_refs"] = [{"block_id": "block:img", "page_number": 1}]
+    asset = asset_search_unit(f"{base}:assets:inventory")
+    session = FakeSession([visual, asset], responder=lambda query, options: [asset["unit_id"]])
+
+    class OpenThenReadyReviewer:
+        def __init__(self):
+            self.views = []
+
+        def review(self, question, contexts, evidence_view, previous_reviews, *, budget):
+            rows = evidence_view["evidence"]
+            self.views.append([
+                (row["unit_id"], row.get("retrieval_mode")) for row in rows
+            ])
+            if len(self.views) == 1:
+                target = next(row for row in rows if row["unit_id"] == asset["unit_id"])
+                return review(
+                    "need_more", query="look at the figure",
+                    groups=[{"group_id": "g1", "query": "look at the figure",
+                             "required": True}],
+                    reason="需要图块正文", open_ids=[target["evidence_id"]],
+                )
+            return review("ready", reason="已看到图块正文")
+
+    reviewer = OpenThenReadyReviewer()
+    answerer = StubAnswerer()
+    engine = make_engine(session, StubPlanner(make_plan()), reviewer, answerer)
+    result = engine.run_turn("问题", {})
+    assert result["status"] == "answered"
+    assert len(reviewer.views) == 2
+    assert [unit for unit, _ in reviewer.views[0]] == [asset["unit_id"]]
+    assert (base, "opened") in reviewer.views[1]
+
+
+def test_light_reading_reviewer_selection_fallback_when_ids_unknown():
+    session = FakeSession([text_unit("u1", "alpha knowledge"), text_unit("u2", "beta knowledge")])
+
+    class BadSelectingReviewer:
+        def review(self, question, contexts, evidence_view, previous_reviews, *, budget):
+            return review("ready", answer_ids=["ev_not_in_view"])
+
+    answerer = StubAnswerer()
+    engine = make_engine(session, StubPlanner(make_plan()), BadSelectingReviewer(), answerer)
+    result = engine.run_turn("问题", {})
+    assert result["status"] == "answered"
+    # 选中的 id 全无效时退回全量视图，不能让回答器空手。
+    assert len(answerer.calls[0][2]["evidence"]) == 2

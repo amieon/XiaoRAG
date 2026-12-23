@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 
 PROMPT_SOURCE_REF_LIMIT = 4
@@ -72,9 +72,20 @@ def _visible_conflicts(
 
 def evidence_prompt_view(
     contexts: Sequence[Mapping[str, Any]], *, max_chars: int,
+    only_ids: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError("evidence_view_max_chars_must_be_positive_integer")
+    if only_ids is None:
+        wanted: set[str] | None = None
+    else:
+        if isinstance(only_ids, (str, bytes)):
+            raise ValueError("evidence_view_only_ids_requires_string_iterable")
+        wanted = set()
+        for item in only_ids:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("evidence_view_only_ids_item_requires_nonempty_string")
+            wanted.add(item.strip())
     rows_by_context = [list(context.get("evidence") or []) for context in contexts]
     sources = {context.get("evidence_source", "knowledge_units") for context in contexts}
     if len(sources) > 1 or not sources <= {"knowledge_units", "facts", "routed"}:
@@ -94,6 +105,8 @@ def evidence_prompt_view(
             if not isinstance(evidence_id, str) or not evidence_id:
                 continue
             if evidence_id in selected:
+                continue
+            if wanted is not None and evidence_id not in wanted:
                 continue
             text = row.get("body_text") or row.get("search_text") or ""
             prefix = row.get("context_prefix") or ""

@@ -50,6 +50,7 @@ _RETRIEVAL_FIELDS = (
     "bm25_rank", "bm25_score", "bm25_contribution", "matched_tokens",
     "rerank_rank", "rerank_score", "rerank_model",
     "full_scan_rank", "full_scan_kind",
+    "opened_from",
 )
 # 资产清单记录（页码/类型/题注）只在计数或资产枚举类查询里参与竞争，
 # 否则几百条派生记录会把普通正文单元挤出 top-k。
@@ -686,11 +687,105 @@ class EvidenceTaskService:
         """
         retrieval = row.get("retrieval") if isinstance(row.get("retrieval"), Mapping) else {}
         unit_id = str(row.get("unit_id") or "")
+        if retrieval.get("mode") == "opened":
+            # 复核器点名打开的图块正文：与视觉全量单元同级，排在 BM25 命中之前。
+            return (1, 0, unit_id)
         if retrieval.get("mode") == "full_scan":
             kind = retrieval.get("full_scan_kind")
             tier = {"asset_inventory": 0, "visual_unit": 1}.get(kind, 3)
             return (tier, retrieval.get("full_scan_rank", 10**12), unit_id)
         return (2, retrieval.get("rank", 10**12), unit_id)
+
+    def _linked_visual_unit_ids(self, source: str, row: Mapping[str, Any]) -> list[str]:
+        """把一条资产证据解析到它对应的图块正文单元 id（不猜，找不到返回空）。
+
+        资产清单记录的 unit_id 形如 <unit>:assets:inventory，图块正文单元是去掉
+        `:inventory` 与 `:assets` 后的 retrieval-unit.v1；对不上时按 source_refs 的
+        block_id 在目录里找含该块的视觉单元兜底。"""
+        unit_id = row.get("unit_id")
+        if not isinstance(unit_id, str) or not unit_id:
+            return []
+        catalog = self.sessions[source].units_by_id
+        base = unit_id
+        while True:
+            if base.endswith(":inventory"):
+                base = base[: -len(":inventory")]
+            elif base.endswith(":assets"):
+                base = base[: -len(":assets")]
+            else:
+                break
+        document_id = row.get("document_id")
+        candidate = catalog.get(base)
+        if (
+            base != unit_id and isinstance(candidate, Mapping)
+            and candidate.get("schema_version") == "retrieval-unit.v1"
+            and candidate.get("document_id") == document_id
+        ):
+            return [base]
+        block_ids = {
+            ref.get("block_id") for ref in (row.get("source_refs") or [])
+            if isinstance(ref, Mapping) and ref.get("block_id")
+        }
+        if not block_ids:
+            return []
+        for other_id, unit in catalog.items():
+            if not isinstance(unit, Mapping):
+                continue
+            if unit.get("schema_version") != "retrieval-unit.v1":
+                continue
+            if unit.get("document_id") != document_id:
+                continue
+            kinds = {str(kind).lower() for kind in (unit.get("content_kinds") or [])}
+            if not kinds & _VISUAL_CONTENT_KINDS:
+                continue
+            refs = unit.get("source_refs") or []
+            if any(isinstance(ref, Mapping) and ref.get("block_id") in block_ids for ref in refs):
+                return [str(other_id)]
+        return []
+
+    def _inject_opened_evidence(
+        self, plan: Mapping[str, Any], groups: list[dict[str, Any]],
+        states: dict[str, dict[str, Any]], decisions: Mapping[str, dict[str, Any]],
+        caller: set[str], open_evidence: Iterable[Mapping[str, Any]],
+    ) -> None:
+        """复核器点名打开的资产记录 → 注入其关联图块正文单元（不过 BM25）。
+
+        目标单元仍要过与检索候选同一套门禁（权限、质量、文档与章节范围）；不通过的
+        静默跳过（不扩大权限，也不伪造原文）。打开的证据 retrieval.mode=opened，
+        在预算分配里按视觉单元优先级保留。"""
+        rows = [row for row in (open_evidence or ()) if isinstance(row, Mapping)]
+        if not rows:
+            return
+        source = "knowledge_units"
+        target_groups = [
+            group for group in groups
+            if decisions.get(group["group_id"], {}).get("source") == source
+        ]
+        if not target_groups:
+            return
+        allowed_by_group = {
+            group["group_id"]: self._eligible_ids(plan, group, caller, source, scoped=True)
+            for group in target_groups
+        }
+        for row in rows:
+            if row.get("record_type") != "asset":
+                continue
+            for unit_id in self._linked_visual_unit_ids(source, row):
+                for group in target_groups:
+                    allowed = allowed_by_group[group["group_id"]]
+                    if unit_id not in allowed:
+                        continue
+                    hit = {
+                        "unit_id": unit_id, "mode": "opened",
+                        "opened_from": row.get("evidence_id"),
+                    }
+                    evidence, rejection = self._accept(hit, allowed, source)
+                    if rejection is not None or evidence is None:
+                        continue
+                    state = states[group["group_id"]]
+                    if evidence["evidence_id"] not in state["evidence"]:
+                        state["evidence"][evidence["evidence_id"]] = evidence
+                    break
 
     def _unit_pages(self, source: str, unit_id: str) -> set[int]:
         unit = self.sessions[source].units_by_id.get(unit_id)
@@ -904,6 +999,7 @@ class EvidenceTaskService:
 
     def build_task_context(
         self, plan: Mapping[str, Any], *, principals: Iterable[str],
+        open_evidence: Iterable[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         plan = validate_query_plan(plan)
         if isinstance(principals, (str, bytes)):
@@ -1168,6 +1264,7 @@ class EvidenceTaskService:
                     group, decision["fallback"], round_no, queries,
                     base_k * (2 ** round_no), scoped=False,
                 )
+        self._inject_opened_evidence(plan, groups, states, decisions, caller, open_evidence)
         return self._context(plan, groups, states, decisions, principals=caller)
 
     def _context(

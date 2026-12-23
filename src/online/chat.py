@@ -156,6 +156,9 @@ class AdaptiveChatEngine:
         latest_review: dict[str, Any] | None = None
         degraded_from: str | None = None
         view_chars = self.evidence_view_chars
+        seen_rounds: set[tuple] = set()
+        pending_open: list[dict] = []
+        opened_evidence_ids: set[str] = set()
 
         for outer_round in range(self.max_replan_rounds + 1):
             try:
@@ -171,7 +174,14 @@ class AdaptiveChatEngine:
 
             signature = plan_signature(next_plan)
             queries = query_signature(next_plan)
-            if signature in seen_plans or (seen_queries and not queries - seen_queries):
+            round_key = (
+                signature,
+                tuple(sorted(str(row.get("evidence_id") or "") for row in pending_open)),
+            )
+            if round_key in seen_rounds or (
+                not pending_open
+                and (signature in seen_plans or (seen_queries and not queries - seen_queries))
+            ):
                 stop_reason = "repeated_plan_or_queries"
                 break
             upper_bound = retrieval_call_upper_bound(
@@ -189,8 +199,16 @@ class AdaptiveChatEngine:
             plans.append(next_plan)
             seen_plans.add(signature)
             seen_queries.update(queries)
+            seen_rounds.add(round_key)
             before_ids = self._known_evidence_ids(contexts)
-            context = self.service.build_task_context(next_plan, principals=self.principals)
+            if pending_open:
+                # 复核器点名打开的图块正文：不过 BM25，直接注入下一轮上下文。
+                context = self.service.build_task_context(
+                    next_plan, principals=self.principals, open_evidence=pending_open,
+                )
+                pending_open = []
+            else:
+                context = self.service.build_task_context(next_plan, principals=self.principals)
             contexts.append(context)
             search_used += self._search_count(context)
             if search_used > self.max_search_calls:
@@ -243,8 +261,21 @@ class AdaptiveChatEngine:
                 stop_reason = "reviewer_impossible"
                 break
 
+            # 复核器可以点名打开当前视图里只给了资产清单、正文未进证据的图块。
+            known_rows = {
+                row["evidence_id"]: row
+                for context in contexts
+                for row in (context.get("evidence") or [])
+                if isinstance(row, dict) and isinstance(row.get("evidence_id"), str)
+            }
+            for evidence_id in review.get("open_evidence_ids") or []:
+                if evidence_id in opened_evidence_ids or evidence_id not in known_rows:
+                    continue
+                opened_evidence_ids.add(evidence_id)
+                pending_open.append(known_rows[evidence_id])
+
             after_ids = self._known_evidence_ids(contexts)
-            if before_ids == after_ids:
+            if before_ids == after_ids and not pending_open:
                 stop_reason = "no_new_evidence_progress"
                 break
             if outer_round == self.max_replan_rounds:
@@ -252,6 +283,17 @@ class AdaptiveChatEngine:
                 break
 
         evidence_view = evidence_prompt_view(contexts, max_chars=view_chars)
+        # 复核器选了给回答器看的 evidence 子集时，回答器只看这些；未给出或全无效则维持全量视图。
+        if latest_review is not None and latest_review.get("status") == "ready":
+            visible_ids = {row["evidence_id"] for row in evidence_view["evidence"]}
+            selected_ids = [
+                item for item in (latest_review.get("answer_evidence_ids") or [])
+                if isinstance(item, str) and item in visible_ids
+            ]
+            if selected_ids:
+                evidence_view = evidence_prompt_view(
+                    contexts, max_chars=view_chars, only_ids=selected_ids,
+                )
         result.update({
             "stop_reason": stop_reason,
             "model_usage": budget.snapshot(),

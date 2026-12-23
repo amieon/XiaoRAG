@@ -203,12 +203,30 @@ def _review_text(value: Any, name: str, *, allow_empty: bool = True) -> str:
     return " ".join(value.split())
 
 
+def _review_ids(value: Any, name: str, limit: int = 64) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{name}_requires_string_list")
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{name}_item_requires_nonempty_string")
+        result.append(item.strip())
+    if len(set(result)) != len(result):
+        raise ValueError(f"{name}_must_be_unique")
+    if len(result) > limit:
+        raise ValueError(f"{name}_limited_to_{limit}")
+    return result
+
+
 def validate_evidence_review(value: Any) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError("evidence_review_requires_object")
     allowed = {
         "schema_version", "status", "reason", "clarification", "query", "task_type",
         "document_ids", "new_evidence_groups", "limits",
+        "answer_evidence_ids", "open_evidence_ids",
     }
     unknown = sorted(set(value) - allowed)
     if unknown:
@@ -232,6 +250,12 @@ def validate_evidence_review(value: Any) -> dict[str, Any]:
     limits = value.get("limits", {})
     if not isinstance(limits, Mapping):
         raise ValueError("evidence_review_limits_require_object")
+    answer_evidence_ids = _review_ids(
+        value.get("answer_evidence_ids"), "evidence_review_answer_evidence_ids",
+    )
+    open_evidence_ids = _review_ids(
+        value.get("open_evidence_ids"), "evidence_review_open_evidence_ids", limit=4,
+    )
     result = {
         "schema_version": EVIDENCE_REVIEW_SCHEMA,
         "status": status,
@@ -241,6 +265,8 @@ def validate_evidence_review(value: Any) -> dict[str, Any]:
         "task_type": task_type,
         "document_ids": list(documents),
         "new_evidence_groups": deepcopy(groups),
+        "answer_evidence_ids": answer_evidence_ids,
+        "open_evidence_ids": open_evidence_ids,
         "limits": deepcopy(dict(limits)),
     }
     if status == "need_more":
@@ -268,6 +294,8 @@ clarify 只在问题缺少无法从证据恢复的关键指代（如未指明对
 问题要求取某个具体取值（URL、编号、日期、名称等）时，只要证据中已出现与问题描述直接对应的取值（例如同页唯一的短链接），即可判 ready；不得仅因同页某条 asset 记录没有图题或 OCR 文本而判 need_more。
 计数或枚举类问题（how many／多少／列出全部）若证据里仍有 retrieval_mode=full_scan 的全量枚举记录（record_type=asset 的资产清单，或 full_scan_kind 为 visual_unit／section_unit 的全量单元），应直接依据这些全量记录统计，不得在清单之外追加“逐条属性注记必须齐全”之类的要求；仅在清单明显缺页或确属其他口径时才判 need_more，且补检查询需保留 how many／all 与被数对象。
 新组是新计划内部的证据需求，不得依赖旧计划 group_id；不得重复已有查询，不得根据检索分数判断正确性。
+answer_evidence_ids：status=ready 时必填，从证据视图里挑出最终回答所依据的 evidence_id（至少 1 个，只能引用视图中出现过的 id；计数或枚举题把被统计的清单条目都列出）。非 ready 时用空数组。
+open_evidence_ids：若某条 record_type=asset 的资产清单记录（正文为空、只有 caption）看起来藏着答案，而且它的图块正文不在证据视图里，就在 status=need_more 时把它在证据视图里的 evidence_id 填进来，系统下一轮会注入该图块的识别正文；最多 4 个，仍照常给出 query 与 new_evidence_groups。没有这种请求时用空数组。
 ready、impossible 不需要 new_evidence_groups；clarify 必须给 clarification。
 不要输出自然语言答案、principals、凭证、索引路径、decision 或额外字段。只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。
 schema_version 必须逐字等于 evidence-review.v1。ready 或 impossible 时严格采用以下字段形状：
@@ -280,6 +308,8 @@ schema_version 必须逐字等于 evidence-review.v1。ready 或 impossible 时�
   "task_type": "generic",
   "document_ids": [],
   "new_evidence_groups": [],
+  "answer_evidence_ids": ["ev_在证据视图中出现的id"],
+  "open_evidence_ids": [],
   "limits": {}
 }
 clarify 时使用相同字段形状，把 status 改为 clarify，并在 clarification 填写必须向用户提出的问题；new_evidence_groups 仍为空数组。
@@ -304,6 +334,8 @@ need_more 时严格采用以下字段形状，查询文字和证据组按实际�
       "refill_queries": []
     }
   ],
+  "answer_evidence_ids": [],
+  "open_evidence_ids": [],
   "limits": {
     "top_k": 10,
     "candidate_k": 50,

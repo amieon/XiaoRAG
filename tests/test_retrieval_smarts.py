@@ -258,6 +258,47 @@ def test_page_hint_filter_still_matches_physical_page_without_offset():
     assert {row["unit_id"] for row in result["evidence"]} == {page47["unit_id"]}
 
 
+def test_open_evidence_injects_linked_visual_unit():
+    visual = _text_unit("native_fixed:doc1:c1", "figure text bbox1 bbox2", pages=(47,))
+    visual["content_kinds"] = ["image"]
+    visual["source_refs"] = [{"block_id": "b1", "page_number": 47}]
+    inventories = asset_search_records([_asset(None)], include_inventory=True)
+    asset = next(record for record in inventories if record["search_text_origin"] == "asset_inventory")
+    session = FakeSession([visual, asset], responder=lambda query, options: [asset["unit_id"]])
+    service = EvidenceTaskService(session, index_id="sha256:test")
+    plan = build_query_plan("what does the figure show")
+    first = service.build_task_context(plan, principals=["group:dev"])
+    asset_row = next(row for row in first["evidence"] if row["unit_id"] == asset["unit_id"])
+    assert asset_row["record_type"] == "asset"
+    assert vision_unit_ids(first) == []
+    second = service.build_task_context(
+        plan, principals=["group:dev"], open_evidence=[asset_row],
+    )
+    opened = [row for row in second["evidence"] if row["unit_id"] == visual["unit_id"]]
+    assert len(opened) == 1
+    assert opened[0]["retrieval"]["mode"] == "opened"
+    assert opened[0]["retrieval"]["opened_from"] == asset_row["evidence_id"]
+    assert "bbox1 bbox2" in opened[0]["body_text"]
+
+
+def vision_unit_ids(context):
+    return [row["unit_id"] for row in context["evidence"] if row["unit_id"] == "native_fixed:doc1:c1"]
+
+
+def test_open_evidence_ignores_non_asset_rows():
+    visual = _text_unit("native_fixed:doc1:c1", "figure text", pages=(47,))
+    visual["content_kinds"] = ["image"]
+    visual["source_refs"] = [{"block_id": "b1", "page_number": 47}]
+    session = FakeSession([visual], responder=lambda query, options: [visual["unit_id"]])
+    service = EvidenceTaskService(session, index_id="sha256:test")
+    plan = build_query_plan("what does the figure show")
+    row = {"evidence_id": "ev_text", "record_type": "text", "unit_id": "native_fixed:doc1:c1",
+           "document_id": "doc1", "source_refs": [{"block_id": "b1"}]}
+    context = service.build_task_context(plan, principals=["group:dev"], open_evidence=[row])
+    modes = {row.get("retrieval", {}).get("mode") for row in context["evidence"]}
+    assert "opened" not in modes
+
+
 def test_page_hint_filter_falls_back_when_no_candidate_matches():
     page80 = _text_unit("native_fixed:doc1:c80", "only page eighty content", pages=(80,))
     session = FakeSession([page80])
