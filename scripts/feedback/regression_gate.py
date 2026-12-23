@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -28,6 +29,35 @@ from feedback.gate import GatePolicy, evaluate_gate
 
 def _read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def _split_command(command: str) -> list[str]:
+    """拆分 --test-command。Windows 路径含反斜杠，不能用 POSIX 模式 shlex 吃掉它。"""
+    stripped = command.strip()
+    if not stripped:
+        raise ValueError("test_command_must_be_nonempty")
+    if os.path.exists(stripped.strip('"')):
+        return [stripped.strip('"')]
+    if os.name != "nt":
+        return shlex.split(stripped)
+    parts = shlex.split(stripped, posix=False)
+    return [
+        part[1:-1] if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'" else part
+        for part in parts
+    ]
+
+
+def _decode_process_output(data: bytes) -> str:
+    """子进程输出可能是 UTF-8（PYTHONIOENCODING/UTF-8 模式）或本地代码页（GBK）。"""
+    if not data:
+        return ""
+    encodings = ("utf-8-sig", "gbk") if os.name == "nt" else ("utf-8",)
+    for encoding in encodings:
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
 
 
 def _metric_rows(baseline, candidate):
@@ -63,13 +93,15 @@ def main() -> int:
         tests = None
         if args.test_command:
             completed = subprocess.run(
-                shlex.split(args.test_command), capture_output=True, text=True,
+                _split_command(args.test_command), capture_output=True,
                 timeout=args.test_timeout, cwd=str(ROOT),
             )
             tests = {
                 "command": args.test_command, "exit_code": completed.returncode,
                 "passed": completed.returncode == 0,
-                "output_tail": (completed.stdout + completed.stderr)[-2000:],
+                "output_tail": _decode_process_output(
+                    (completed.stdout or b"") + (completed.stderr or b"")
+                )[-2000:],
             }
         issue_checks = _read_json(args.issue_checks) if args.issue_checks else []
         if not isinstance(issue_checks, list):
