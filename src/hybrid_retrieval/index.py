@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -72,7 +72,10 @@ def _assemble_vectors(
     return np.asarray(rows, dtype=np.float32)
 
 
-def build_index(export_dir: str | Path, output: str | Path) -> dict[str, Any]:
+def build_index(
+    export_dir: str | Path, output: str | Path, *,
+    page_number_offsets: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
     """把导出层准备好的检索语料装配成本地索引。
 
     输入目录必须已由导出层完成派生检索视图、内容寻址向量与 BM25；
@@ -122,6 +125,22 @@ def build_index(export_dir: str | Path, output: str | Path) -> dict[str, Any]:
     if bm25 is None:
         raise ValueError("index_requires_precomputed_bm25_from_export")
     verify_bm25_order(bm25, records)
+    # 印刷页码 ↔ 物理页的偏移（doc_parser.page_numbering 推导）：页码线索过滤要用它
+    # 把题面的 "page 9" 换算成真正的物理页。只允许索引里存在的文档。
+    offsets: dict[str, int] = {}
+    if page_number_offsets is not None:
+        if not isinstance(page_number_offsets, Mapping):
+            raise ValueError("index_page_number_offsets_must_be_mapping")
+        indexed_documents = {unit.get("document_id") for unit in [*units, *asset_search, *table_rows]}
+        for document_id, offset in page_number_offsets.items():
+            if not isinstance(document_id, str) or not document_id:
+                raise ValueError("index_page_number_offsets_document_id_invalid")
+            if document_id not in indexed_documents:
+                raise ValueError("index_page_number_offsets_unknown_document")
+            if type(offset) is not int:
+                raise ValueError("index_page_number_offsets_offset_must_be_integer")
+            offsets[document_id] = offset
+    offsets = dict(sorted(offsets.items()))
     output.mkdir(parents=True, exist_ok=True)
     asset_manifest = {"asset_file_count": 0}
     if assets:
@@ -153,6 +172,7 @@ def build_index(export_dir: str | Path, output: str | Path) -> dict[str, Any]:
         "table_row_count": len(table_rows),
         "table_row_policy": "derived_from_table_structure_rows_only",
         "sparse_algorithm": "bm25", "tokenizer": bm25["tokenizer"],
+        "page_number_offsets": offsets,
         "index_complete": True,
     }
     _write_json(output / "manifest.json", index_manifest)
@@ -166,6 +186,13 @@ def load_manifest(index_dir: str | Path) -> dict[str, Any]:
         raise ValueError("unsupported_or_incomplete_retrieval_index")
     if manifest.get("evidence_source", "knowledge_units") not in {"knowledge_units", "facts"}:
         raise ValueError("unsupported_index_evidence_source")
+    offsets = manifest.get("page_number_offsets")
+    if offsets is not None and (
+        not isinstance(offsets, dict)
+        or any(not isinstance(key, str) or not key or type(value) is not int
+               for key, value in offsets.items())
+    ):
+        raise ValueError("invalid_index_page_number_offsets")
     # 派生记录必须与清单一致：文件缺失、行数不符或混入其他 schema 都失败关闭。
     table_row_count = manifest.get("table_row_count", 0)
     if type(table_row_count) is not int or table_row_count < 0:

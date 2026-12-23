@@ -230,6 +230,34 @@ def test_page_hint_filter_restricts_candidates_and_falls_back():
     assert session.calls[0][1]["allowed_unit_ids"] == {page47["unit_id"]}
 
 
+def test_page_hint_filter_uses_printed_page_offset():
+    # 题面说 page 2，文档印刷页码 = 物理页 - 3，所以证据在物理页 5
+    printed = _text_unit("native_fixed:doc1:c05", "strategy map rectangle text", pages=(5,))
+    other = _text_unit("native_fixed:doc1:c09", "unrelated appendix text", pages=(9,))
+    session = FakeSession([printed, other])
+    session.local_manifest = {"page_number_offsets": {"doc1": -3}}
+    service = EvidenceTaskService(session, index_id="sha256:test")
+    result = service.build_task_context(
+        build_query_plan("what is on page 2"), principals=["group:dev"],
+    )
+    group = result["evidence_groups"][0]
+    assert group["page_hints"] == [2]
+    assert group["page_filter"]["applied"] is True
+    assert {row["unit_id"] for row in result["evidence"]} == {printed["unit_id"]}
+    assert session.calls[0][1]["allowed_unit_ids"] == {printed["unit_id"]}
+
+
+def test_page_hint_filter_still_matches_physical_page_without_offset():
+    page47 = _text_unit("native_fixed:doc1:c47", "orange box text", pages=(47,))
+    page50 = _text_unit("native_fixed:doc1:c50", "other content", pages=(50,))
+    session = FakeSession([page47, page50])
+    service = EvidenceTaskService(session, index_id="sha256:test")
+    result = service.build_task_context(
+        build_query_plan("what is on page 47"), principals=["group:dev"],
+    )
+    assert {row["unit_id"] for row in result["evidence"]} == {page47["unit_id"]}
+
+
 def test_page_hint_filter_falls_back_when_no_candidate_matches():
     page80 = _text_unit("native_fixed:doc1:c80", "only page eighty content", pages=(80,))
     session = FakeSession([page80])

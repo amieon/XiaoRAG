@@ -20,11 +20,28 @@ def main() -> None:
         help="导出层产出的检索语料目录；必须已带预计算向量与 bm25-index.json",
     )
     parser.add_argument("--output", required=True, type=Path, help="新的空索引目录")
+    parser.add_argument(
+        "--page-offsets", type=Path,
+        help="page_number_offsets.py 产出的页码偏移 JSON（印刷页码 - 物理页）；省略则不写偏移",
+    )
     args = parser.parse_args()
     if not args.export.is_dir():
         parser.error("检索语料目录不存在")
+    page_number_offsets = None
+    if args.page_offsets is not None:
+        try:
+            payload = json.loads(args.page_offsets.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            parser.error(f"页码偏移文件读不了：{exc}")
+        if isinstance(payload, dict) and "offsets" in payload:
+            payload = payload["offsets"]
+        if not isinstance(payload, dict):
+            parser.error("页码偏移文件应为 document_id -> 偏移 的映射")
+        page_number_offsets = payload
     try:
-        manifest = build_index(args.export, args.output)
+        manifest = build_index(
+            args.export, args.output, page_number_offsets=page_number_offsets,
+        )
     except (ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:
         parser.error(str(exc))
         return

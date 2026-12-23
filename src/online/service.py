@@ -13,7 +13,7 @@ from collections import Counter
 from copy import deepcopy
 import hashlib
 import re
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 from uuid import uuid4
 
 from hybrid_retrieval.reranking import rerank_rrf_hits
@@ -150,6 +150,15 @@ class EvidenceTaskService:
 
         self.sessions = sessions
         self.session = next(iter(sessions.values()))
+        # 页码线索是印刷页码，索引的 page_numbers 是物理页；偏移来自索引清单。
+        self.page_number_offsets: dict[str, dict[str, int]] = {}
+        for source, item in sessions.items():
+            manifest = getattr(item, "local_manifest", None)
+            raw = manifest.get("page_number_offsets") if isinstance(manifest, Mapping) else None
+            self.page_number_offsets[source] = {
+                key: value for key, value in raw.items()
+                if isinstance(key, str) and type(value) is int
+            } if isinstance(raw, Mapping) else {}
         self.index_id = index_id.strip()
         self.evidence_source = evidence_source
         self.index_ids = {
@@ -692,6 +701,26 @@ class EvidenceTaskService:
             return set()
         return {page for page in pages if type(page) is int}
 
+    def _page_hint_matches(self, source: str, unit_id: str, hints: Sequence[int]) -> bool:
+        """页码线索同时按物理页与印刷页码匹配。
+
+        题面的 "page 9" 常是印刷页码（前置封面/目录页导致偏移），而索引 page_numbers
+        是物理页。偏移缺失时退化为只比物理页，行为与以前一致。
+        """
+        pages = self._unit_pages(source, unit_id)
+        if not pages:
+            return False
+        wanted = set(hints)
+        if pages & wanted:
+            return True
+        unit = self.sessions[source].units_by_id.get(unit_id)
+        document_id = unit.get("document_id") if isinstance(unit, Mapping) else None
+        offset = self.page_number_offsets.get(source, {}).get(document_id)
+        if type(offset) is not int:
+            return False
+        # 印刷页码 = 物理页 + offset  =>  物理页 = 印刷页码 - offset
+        return bool(pages & {hint - offset for hint in wanted if hint - offset >= 1})
+
     def _table_family_ids(self, source: str, hit: Mapping[str, Any]) -> list[str]:
         """同一张表的全部行记录 + 承载该表的父单元。
 
@@ -928,7 +957,7 @@ class EvidenceTaskService:
                 if hints:
                     filtered = {
                         unit_id for unit_id in allowed
-                        if self._unit_pages(source, unit_id) & set(hints)
+                        if self._page_hint_matches(source, unit_id, hints)
                     }
                     if filtered:
                         query_allowed = filtered
