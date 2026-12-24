@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 from urllib import error, request
 
 
@@ -27,17 +27,53 @@ class ModelCallBudget:
         self.max_tokens = max_tokens
         self.calls = 0
         self.tokens = 0
+        self.reserved_tokens = 0
+
+    def reserve_tokens(self, tokens: int) -> None:
+        """为最终回答保留普通规划／复核调用不可使用的 token 空间。"""
+        if type(tokens) is not int or not 0 <= tokens <= self.max_tokens:
+            raise ValueError("model_reserved_tokens_must_be_within_total_budget")
+        if self.reserved_tokens:
+            raise ValueError("model_token_reservation_already_active")
+        self.reserved_tokens = tokens
+
+    def release_tokens(self, tokens: int) -> None:
+        if type(tokens) is not int or tokens != self.reserved_tokens:
+            raise ValueError("model_token_reservation_mismatch")
+        self.reserved_tokens = 0
 
     @staticmethod
     def estimate_messages(messages: list[dict[str, Any]]) -> int:
-        # 只用于预算准入，不冒充 tokenizer 的精确 token 数。
-        return max(1, sum(len(str(message.get("content") or "")) for message in messages) // 3)
+        # 只用于预算准入，不冒充 tokenizer 的精确 token 数。图片按 DeepSeek 官方
+        # 当前上限每张 1024 tokens 单独估算，绝不能把 Base64 字符串当文本计数。
+        characters = 0
+        image_tokens = 0
+        for message in messages:
+            content = message.get("content") or ""
+            if isinstance(content, str):
+                characters += len(content)
+                continue
+            if not isinstance(content, list):
+                characters += len(str(content))
+                continue
+            for block in content:
+                if not isinstance(block, Mapping):
+                    characters += len(str(block))
+                elif block.get("type") in {"text", "input_text"}:
+                    characters += len(str(block.get("text") or ""))
+                elif block.get("type") == "image_url":
+                    image_tokens += 1024
+        return max(1, characters // 3 + image_tokens)
 
-    def begin(self, messages: list[dict[str, Any]], max_output_tokens: int) -> int:
+    def begin(
+        self, messages: list[dict[str, Any]], max_output_tokens: int, *,
+        use_reserved: bool = False,
+    ) -> int:
         if self.calls >= self.max_calls:
             raise ModelBudgetExceeded("model_call_budget_exceeded")
         prompt_estimate = self.estimate_messages(messages)
-        if self.tokens + prompt_estimate + max_output_tokens > self.max_tokens:
+        available_max = self.max_tokens if use_reserved else self.max_tokens - self.reserved_tokens
+        if self.tokens + prompt_estimate + max_output_tokens > available_max:
             raise ModelBudgetExceeded("model_token_budget_exceeded_before_call")
         self.calls += 1
         return prompt_estimate
@@ -61,6 +97,7 @@ class ModelCallBudget:
         return {
             "used_calls": self.calls, "max_calls": self.max_calls,
             "used_tokens": self.tokens, "max_tokens": self.max_tokens,
+            "reserved_tokens": self.reserved_tokens,
         }
 
 
@@ -133,7 +170,7 @@ class OpenAICompatibleChatClient:
 
     def complete(
         self, messages: list[dict[str, Any]], *, budget: ModelCallBudget,
-        max_tokens: int, response_format: bool = True,
+        max_tokens: int, response_format: bool = True, use_reserved: bool = False,
     ) -> str:
         if type(max_tokens) is not int or max_tokens < 128:
             raise ValueError("chat_model_max_tokens_must_be_integer_at_least_128")
@@ -146,7 +183,7 @@ class OpenAICompatibleChatClient:
         if self.disable_thinking:
             payload["enable_thinking"] = False
             payload["chat_template_kwargs"] = {"enable_thinking": False}
-        prompt_estimate = budget.begin(messages, max_tokens)
+        prompt_estimate = budget.begin(messages, max_tokens, use_reserved=use_reserved)
         try:
             response = self._post(payload)
             content, usage = _message_content(response)
@@ -190,18 +227,43 @@ def complete_json(
     client: OpenAICompatibleChatClient, *, system_prompt: str, payload: Mapping[str, Any],
     validator: Callable[[Any], dict[str, Any]], budget: ModelCallBudget,
     max_tokens: int, response_format: bool = True, max_corrections: int = 1,
+    images: Sequence[Mapping[str, Any]] = (), use_reserved: bool = False,
 ) -> dict[str, Any]:
     """严格 JSON 调用；校验失败只做有限纠错，不静默修补模型语义。"""
     if type(max_corrections) is not int or not 0 <= max_corrections <= 1:
         raise ValueError("chat_model_max_corrections_must_be_0_or_1")
+    text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    user_content: str | list[dict[str, Any]] = text
+    if images:
+        # 延迟导入，保持无视觉任务的最小依赖和旧消息形状。
+        from .vision import validate_vision_images
+        content: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        for image in validate_vision_images(images):
+            audit = image["audit"]
+            content.append({
+                "type": "text",
+                "text": (
+                    f"以下图片属于证据 {audit['evidence_id']}；"
+                    f"block_id={audit.get('block_id')}；page_number={audit.get('page_number')}；"
+                    f"source_type={audit.get('source_type')}。图片与文字证据具有相同引用约束。"
+                ),
+            })
+            content.append({
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:{image['mime_type']};base64,{image['data_base64']}",
+                },
+            })
+        user_content = content
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": json.dumps(payload, ensure_ascii=False, allow_nan=False)},
+        {"role": "user", "content": user_content},
     ]
     content = ""
     for attempt in range(max_corrections + 1):
         content = client.complete(
             messages, budget=budget, max_tokens=max_tokens, response_format=response_format,
+            use_reserved=use_reserved,
         )
         try:
             return validator(parse_json_content(content))

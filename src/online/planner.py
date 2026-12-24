@@ -295,7 +295,7 @@ clarify 只在问题缺少无法从证据恢复的关键指代（如未指明对
 计数或枚举类问题（how many／多少／列出全部）若证据里仍有 retrieval_mode=full_scan 的全量枚举记录（record_type=asset 的资产清单，或 full_scan_kind 为 visual_unit／section_unit 的全量单元），应直接依据这些全量记录统计，不得在清单之外追加“逐条属性注记必须齐全”之类的要求；仅在清单明显缺页或确属其他口径时才判 need_more，且补检查询需保留 how many／all 与被数对象。
 新组是新计划内部的证据需求，不得依赖旧计划 group_id；不得重复已有查询，不得根据检索分数判断正确性。
 answer_evidence_ids：status=ready 时必填，从证据视图里挑出最终回答所依据的 evidence_id（至少 1 个，只能引用视图中出现过的 id；计数或枚举题把被统计的清单条目都列出）。非 ready 时用空数组。
-open_evidence_ids：若某条 record_type=asset 的资产清单记录（正文为空、只有 caption）看起来藏着答案，而且它的图块正文不在证据视图里，就在 status=need_more 时把它在证据视图里的 evidence_id 填进来，系统下一轮会注入该图块的识别正文；最多 4 个，仍照常给出 query 与 new_evidence_groups。没有这种请求时用空数组。
+open_evidence_ids：若某条 record_type=asset 的资产清单记录（正文为空、只有 caption）看起来藏着答案，而且它的图块正文不在证据视图里，就把它在证据视图里的 evidence_id 填进来；status=need_more 时系统下一轮会注入该图块的识别正文，status=ready 或已没有下一轮时系统会把对应真实图片直接交给最终回答器（若运行时已启用视觉）。最多 4 个；need_more 仍照常给出 query 与 new_evidence_groups，没有这种请求时用空数组。
 ready、impossible 不需要 new_evidence_groups；clarify 必须给 clarification。
 不要输出自然语言答案、principals、凭证、索引路径、decision 或额外字段。只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。
 schema_version 必须逐字等于 evidence-review.v1。ready 或 impossible 时严格采用以下字段形状：

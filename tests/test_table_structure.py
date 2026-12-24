@@ -24,8 +24,8 @@ HTML_MERGED = (
     "<tr><td rowspan=\"2\">甲</td><td>3</td><td>4</td></tr>"
     "<tr><td>5</td><td>6</td></tr></table>"
 )
-OTSL_SIMPLE = "<otsl><fcel>名称<fcel>数量<nl><fcel>甲<ecel><fcel>3<nl></otsl>"
-OTSL_MERGED = "<fcel>A<lcel><nl><ucel><xcel><fcel>C<nl>"
+OTSL_SIMPLE = "<otsl><fcel>名称<ecel><fcel>数量<nl><fcel>甲<ecel><fcel>3<nl></otsl>"
+OTSL_MERGED = "<fcel>A<lcel><ecel><nl><ucel><xcel><fcel>C<nl>"
 PIPE = "| 名称 | 数量 |\n| --- | --- |\n| 甲 | 3 |\n| 乙 | 4 |"
 
 
@@ -106,6 +106,22 @@ def test_pipe_table_marks_header_rows_from_separator():
 ])
 def test_unparsable_text_returns_none_instead_of_guessing(text):
     assert parse_table_text(text) is None
+
+
+@pytest.mark.parametrize("text", [
+    "<fcel>A<fcel>B<fcel>C<fcel>D<nl><fcel>1<fcel>2<fcel>3<fcel>4<fcel>5<nl>",
+    "<fcel>A<fcel>B<fcel>C<fcel>D<fcel>E<nl><fcel>1<fcel>2<fcel>3<fcel>4<nl>",
+])
+def test_otsl_inconsistent_header_and_value_columns_fail_closed(text):
+    # 无法判断缺失列的位置，不生成貌似可信的错位结构。
+    assert parse_table_text(text) is None
+
+
+def test_otsl_consistent_grid_marks_header_provenance():
+    structure = parse_table_text("<fcel>A<fcel>B<nl><fcel>1<fcel>2<nl>")
+    assert structure["header_row_count"] == 1
+    assert structure["header_detection"] == "otsl_consistent_first_row"
+    assert structure["column_alignment"] == "consistent_otsl_token_grid"
 
 
 def test_otsl_merge_without_origin_is_reported_not_silently_accepted():

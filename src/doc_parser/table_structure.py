@@ -226,8 +226,25 @@ def _parse_otsl(text: str) -> dict[str, Any] | None:
     for row in rows:
         for cell in row:
             cell["text"] = _clean(cell["text"])
+    # OTSL 的每个标记都占据一个逻辑网格位置（包括 ecel/lcel/ucel/xcel）。
+    # 行宽不一致时无法知道缺的是首列、中间列还是末列，必须保留原文而不是
+    # 按出现顺序猜测对齐。首行只在网格一致且非空时作为检索表头。
+    if len({len(row) for row in rows}) != 1:
+        return None
+    if len(rows) >= 2 and all(
+        cell["text"] or cell["token"] in {"<lcel>", "<ucel>", "<xcel>"}
+        for cell in rows[0]
+    ):
+        for cell in rows[0]:
+            cell["is_header"] = True
     cells, warnings = _cells_from_grid(rows, merge="otsl")
-    return _structure(cells, "otsl", warnings)
+    structure = _structure(cells, "otsl", warnings)
+    if structure is not None:
+        structure["header_detection"] = (
+            "otsl_consistent_first_row" if structure["header_row_count"] else "none"
+        )
+        structure["column_alignment"] = "consistent_otsl_token_grid"
+    return structure
 
 
 def _parse_pipe(text: str) -> dict[str, Any] | None:

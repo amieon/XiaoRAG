@@ -98,6 +98,21 @@ def _verify_one(root: Path, metadata: dict[str, Any]) -> Path:
     return path
 
 
+def resolve_verified_asset_file(root: str | Path, metadata: Any) -> Path:
+    """解析并复核单个内容寻址资产，供受控在线看图通道复用。"""
+    return _verify_one(Path(root).resolve(), _validate_file_metadata(metadata))
+
+
+def resolve_asset_file(root: str | Path, relative: Any) -> Path:
+    """解析受管目录内的非内容寻址文件（例如整页 PNG），拒绝路径逃逸。"""
+    path = _resolve_inside(
+        Path(root).resolve(), relative, error="asset_file_path_escapes_input",
+    )
+    if not path.is_file():
+        raise ValueError("asset_file_missing")
+    return path
+
+
 def verify_materialized_assets(
     records: Iterable[dict[str, Any]], root: str | Path,
 ) -> dict[str, Path]:

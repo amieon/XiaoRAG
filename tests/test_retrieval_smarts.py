@@ -47,6 +47,20 @@ def test_table_markup_is_rewritten_into_header_value_search_text():
     assert normalized_table_search_text("<fcel>a<fcel>b") is None
 
 
+def test_table_markup_with_mismatched_columns_preserves_raw_text_instead_of_guessing():
+    four_headers = "<fcel>A<fcel>B<fcel>C<fcel>D<nl><fcel>1<fcel>2<fcel>3<fcel>4<fcel>5<nl>"
+    five_headers = "<fcel>A<fcel>B<fcel>C<fcel>D<fcel>E<nl><fcel>1<fcel>2<fcel>3<fcel>4<nl>"
+    assert normalized_table_search_text(four_headers) is None
+    assert normalized_table_search_text(five_headers) is None
+
+
+def test_table_markup_merge_tokens_do_not_leak_into_search_text():
+    text = "<fcel>A<lcel><nl><fcel>1<fcel>2<nl><ucel><ucel><nl>"
+    normalized = normalized_table_search_text(text)
+    assert normalized is not None
+    assert all(token not in normalized for token in ("fcel", "ecel", "lcel", "ucel", "xcel", "<nl>"))
+
+
 def test_page_hints_are_parsed_deterministically():
     assert parse_page_hints("the orange box in page 47") == [47]
     assert parse_page_hints("see pages 47-49") == [47, 48, 49]

@@ -75,6 +75,11 @@ class LocalBm25TaskSession(LocalBm25Session):
     def reset_observations(self) -> None:
         self.observations = []
 
+    def observe_final_hits(self, hits) -> None:
+        """服务层完成 CE／降权后覆盖 RRF 观测，保证评测记录最终排名。"""
+        self.observations = []
+        _record_observations(self.observations, hits)
+
     def search(
         self, query: str, *, top_k: int = 10, candidate_k: int = 50,
         rrf_k: int = 60, dense_weight: float = 1.0, bm25_weight: float = 1.0,
@@ -110,6 +115,11 @@ class LocalHybridTaskSession(LocalDenseHybridSession):
 
     def reset_observations(self) -> None:
         self.observations = []
+
+    def observe_final_hits(self, hits) -> None:
+        """服务层完成 CE／降权后覆盖 RRF 观测，保证评测记录最终排名。"""
+        self.observations = []
+        _record_observations(self.observations, hits)
 
     def search(
         self, query: str, *, top_k: int = 10, candidate_k: int = 50,
@@ -298,6 +308,12 @@ def _engine_for_task(
         max_search_calls=chat["max_search_calls"],
         evidence_view_chars=chat["evidence_view_chars"],
         max_model_calls=chat["max_model_calls"], max_model_tokens=chat["max_model_tokens"],
+        vision_asset_root=(
+            str(service.session.index_dir) if config.get("vision_final_open") else None
+        ),
+        vision_page_root=config.get("vision_page_root"),
+        vision_max_crops=config.get("vision_max_crops", 4),
+        vision_max_pages=config.get("vision_max_pages", 2),
     )
 
 
@@ -364,8 +380,20 @@ def run_xiaorag_evaluation(
     missing = sorted(required_docs - index_docs)
     if missing:
         raise ValueError(f"eval_index_missing_task_documents:{','.join(missing)}")
+    reranker = None
+    reranker_model = settings.get("reranker_model")
+    if reranker_model:
+        from hybrid_retrieval.reranking import CrossEncoderReranker
+        reranker = CrossEncoderReranker(
+            reranker_model, device=settings.get("reranker_device", "cpu"),
+            batch_size=settings.get("reranker_batch_size", 8),
+            max_length=settings.get("reranker_max_length", 512),
+            allow_download=False,
+        )
     service = EvidenceTaskService(
-        session, index_id=index_id,
+        session, index_id=index_id, reranker=reranker,
+        rerank_k=settings.get("rerank_k", 50),
+        boilerplate_demotion=settings.get("boilerplate_demotion", False),
         accepted_quality_statuses=tuple(config["accepted_quality_statuses"]),
         evidence_source="knowledge_units",
     )

@@ -67,7 +67,7 @@ class TablePipelineTests(unittest.TestCase):
         self.assertEqual(table.text, HTML_TABLE)
 
     def test_otsl_table_block_is_structured_without_rewriting_text(self):
-        otsl = "<fcel>名称<fcel>数量<nl><fcel>甲<ecel><fcel>3<nl>"
+        otsl = "<fcel>名称<ecel><fcel>数量<nl><fcel>甲<ecel><fcel>3<nl>"
         result = self._parse(otsl)
         table = next(block for block in result.page.blocks if block.block_type == "table")
         self.assertEqual(table.metadata["table_structure"]["format"], "otsl")
@@ -78,6 +78,14 @@ class TablePipelineTests(unittest.TestCase):
         table = next(block for block in result.page.blocks if block.block_type == "table")
         self.assertNotIn("table_structure", table.metadata)
         self.assertEqual(table.metadata["table_structure_error"], "unparsed_table_text")
+
+    def test_mismatched_otsl_columns_keep_original_text_and_error_marker(self):
+        otsl = "<fcel>A<fcel>B<fcel>C<fcel>D<nl><fcel>1<fcel>2<fcel>3<fcel>4<fcel>5<nl>"
+        result = self._parse(otsl)
+        table = next(block for block in result.page.blocks if block.block_type == "table")
+        self.assertNotIn("table_structure", table.metadata)
+        self.assertEqual(table.metadata["table_structure_error"], "unparsed_table_text")
+        self.assertEqual(table.text, otsl)
 
     def test_non_table_blocks_are_not_parsed_as_tables(self):
         result = self._parse(HTML_TABLE)

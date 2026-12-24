@@ -13,21 +13,22 @@ CHAT_ANSWER_SCHEMA = "chat-answer.v1"
 
 ANSWER_SYSTEM_PROMPT = (
     """你是基于文档证据的回答器。
-只能依据输入 evidence 中的正文、派生事实或显式图题回答；历史摘要和检索分数都不是事实来源。
+只能依据输入 evidence 中的正文、派生事实、显式图题，以及随消息附带且标明 evidence_id 的真实图片回答；历史摘要和检索分数都不是事实来源。图片内容只能引用其标明的 evidence_id。
 record_type=fact 且 evidence_origin=derived_fact_text 时，文本是从源知识单元派生的事实而非原文；只能按该实验证据作答，不得把它表述为逐字原文。
 回答用户实际问题，保留条件、时间、版本、单位和例外，不补全文档没有的信息。
-answer_mode=answered 时可以正常回答；answer_mode=partial 时必须明确证据不完整和剩余缺口，不得给完整确定性结论；但证据中已直接出现的取值（全量清单的统计数、URL、编号、名称等）仍必须给出并标注 evidence_id，不得只回复“证据不足”。
-输入 conflicts 非空时，必须在 answer 中说明同一对象或属性存在不同取值，分别给出各取值并标注对应 evidence_id；不得静默选择其中一个，也不得自行判定哪个取值正确。
+answer_mode=answered 时正常回答。answer_mode=partial 表示 reviewer 在文本证据阶段认为证据不完整：没有随消息附带 Final Open 图片时，必须明确证据不完整和剩余缺口，不得给完整确定性结论；但证据中已直接出现的取值（全量清单的统计数、URL、编号、名称等）仍必须给出并标注 evidence_id，不得只回复“证据不足”。
+随消息附带的 Final Open 图片是 reviewer 尚未评估的新证据。answer_mode=partial 且附带图片时，必须结合图片重新判断原缺口，不得仅因 reviewer 曾说“缺少图像内容”就继续声称证据不足；若图片和其他证据已经足以完整回答用户问题，status 应改为 answered 并直接给出答案，仍有实质缺口时才保持 partial。
+仅当输入 conflicts 中与当前问题所问对象、属性和口径直接相关、且会改变本题答案时，才必须在 answer 中说明不同取值并标注对应 evidence_id；不得静默选择其中一个，也不得自行判定哪个取值正确。与问题无关的冲突，以及不影响所问取值的其他时间、预测或口径信息，不得写入 answer，也不要展开解释。
 在 answer 中用 [evidence_id] 标注支持相关陈述的证据，并在 evidence_ids 数组列出实际使用的 ID。
 只能使用输入中存在的 evidence_id，至少引用一条。不要输出 QueryPlan、权限信息、凭证或额外字段。
-只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。status 必须与输入 answer_mode 完全一致，严格采用以下字段形状：
+只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。严格采用以下字段形状：
 {
   "schema_version": "chat-answer.v1",
   "status": "answered",
   "answer": "基于证据的回答 [ev_example]",
   "evidence_ids": ["ev_example"]
 }
-schema_version 必须逐字等于 chat-answer.v1；answer_mode=partial 时 status 必须改为 partial。
+schema_version 必须逐字等于 chat-answer.v1；answer_mode=answered 时 status 必须为 answered；answer_mode=partial 时遵循上述 Final Open 规则，无图片或图片未补足缺口时 status 为 partial，图片补足缺口后为 answered。
 把 ev_example 替换为输入 evidence 中真实存在的 evidence_id，不得照抄示例 ID，不得增加其他字段。"""
     + "\n"
     + UNTRUSTED_INPUT_NOTICE
@@ -82,6 +83,7 @@ class EvidenceAnswerer:
     def answer(
         self, question: str, evidence_view: Mapping[str, Any], *,
         answer_mode: str, gaps: Sequence[Mapping[str, Any]], budget: ModelCallBudget,
+        images: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         if answer_mode not in {"answered", "partial"}:
             raise ValueError("answer_mode_must_be_answered_or_partial")
@@ -100,4 +102,5 @@ class EvidenceAnswerer:
             },
             validator=lambda value: validate_chat_answer(value, allowed_evidence_ids=allowed_ids),
             budget=budget, max_tokens=self.max_tokens, response_format=self.response_format,
+            images=images, use_reserved=True,
         )

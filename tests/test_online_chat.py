@@ -160,9 +160,9 @@ class StubAnswerer:
         self.result = result
         self.calls = []
 
-    def answer(self, question, evidence_view, *, answer_mode, gaps, budget):
+    def answer(self, question, evidence_view, *, answer_mode, gaps, budget, images=()):
         evidence_id = evidence_view["evidence"][0]["evidence_id"]
-        self.calls.append((question, answer_mode, deepcopy(evidence_view)))
+        self.calls.append((question, answer_mode, deepcopy(evidence_view), list(images)))
         if isinstance(self.result, Exception):
             raise self.result
         if self.result is not None:
@@ -273,6 +273,20 @@ def test_model_call_and_reported_token_budgets_stop_before_or_after_call():
     with pytest.raises(ModelBudgetExceeded, match="before_call"):
         client.complete(messages, budget=preflight, max_tokens=128)
     assert preflight.calls == 0
+
+
+def test_answer_token_reservation_is_exclusive_and_released():
+    budget = ModelCallBudget(max_calls=2, max_tokens=1000)
+    messages = [{"role": "user", "content": "短问题"}]
+    budget.reserve_tokens(400)
+    with pytest.raises(ModelBudgetExceeded, match="before_call"):
+        budget.begin(messages, 700)
+    assert budget.calls == 0
+    assert budget.begin(messages, 700, use_reserved=True) > 0
+    assert budget.calls == 1
+    budget.release_tokens(400)
+    assert budget.reserved_tokens == 0
+    assert budget.snapshot()["reserved_tokens"] == 0
 
 
 def test_ready_answer_uses_only_retained_evidence_and_actual_search_count():
@@ -470,6 +484,24 @@ def test_evidence_prompt_view_compacts_verbose_source_metadata_without_mutating_
     assert context["evidence"][0]["source_refs"][0]["page_metadata"]["large"] == "x" * 10000
 
 
+def test_evidence_prompt_view_prioritizes_final_open_without_bypassing_only_ids():
+    context = {
+        "evidence_source": "knowledge_units",
+        "evidence": [
+            {"evidence_id": "ev_long", "body_text": "长" * 80, "context_prefix": ""},
+            {"evidence_id": "ev_open", "body_text": "图片资产", "context_prefix": ""},
+        ],
+    }
+    view = evidence_prompt_view([context], max_chars=20, priority_ids=["ev_open"])
+    assert [row["evidence_id"] for row in view["evidence"]] == ["ev_open"]
+    assert view["omitted_evidence_ids"] == ["ev_long"]
+
+    restricted = evidence_prompt_view(
+        [context], max_chars=100, only_ids=["ev_long"], priority_ids=["ev_open"],
+    )
+    assert [row["evidence_id"] for row in restricted["evidence"]] == ["ev_long"]
+
+
 def test_answerer_correction_and_runtime_answer_mode_gate():
     invalid_answer = model_response({
         "schema_version": "chat-answer.v1", "status": "answered",
@@ -494,6 +526,47 @@ def test_answerer_correction_and_runtime_answer_mode_gate():
     result = engine.run_turn("问题", {})
     assert result["status"] == "partial" and "status_does_not_match" in result["error"]
     assert result["evidence_ids"] == []
+
+
+def test_answerer_final_open_prompt_allows_resolved_partial_answer():
+    transport = QueueTransport(model_response({
+        "schema_version": "chat-answer.v1", "status": "answered",
+        "answer": "0 [ev_a]", "evidence_ids": ["ev_a"],
+    }))
+    answerer = EvidenceAnswerer(fake_client(transport))
+    images = [{
+        "mime_type": "image/png", "data_base64": "aGVsbG8=",
+        "audit": {"evidence_id": "ev_a", "source_type": "page", "page_number": 1},
+    }]
+    result = answerer.answer(
+        "图中有几只猫", {"evidence": [{"evidence_id": "ev_a", "text": "图片资产"}]},
+        answer_mode="partial", gaps=[{"reason": "reviewer 未看到图片"}],
+        budget=ModelCallBudget(), images=images,
+    )
+    assert result["status"] == "answered"
+    system_prompt = transport.payloads[0]["messages"][0]["content"]
+    assert "Final Open 图片是 reviewer 尚未评估的新证据" in system_prompt
+    assert "status 应改为 answered" in system_prompt
+    assert "仍有实质缺口时才保持 partial" in system_prompt
+
+
+def test_answerer_conflict_prompt_is_limited_to_answer_changing_conflicts():
+    transport = QueueTransport(model_response({
+        "schema_version": "chat-answer.v1", "status": "answered",
+        "answer": "45% [ev_a]", "evidence_ids": ["ev_a"],
+    }))
+    answerer = EvidenceAnswerer(fake_client(transport))
+    result = answerer.answer(
+        "图表中的百分比是多少", {"evidence": [{"evidence_id": "ev_a", "text": "45%"}]},
+        answer_mode="answered", gaps=[], budget=ModelCallBudget(),
+    )
+    assert result["answer"] == "45% [ev_a]"
+    system_prompt = transport.payloads[0]["messages"][0]["content"]
+    assert "会改变本题答案" in system_prompt
+    assert "与问题无关的冲突" in system_prompt
+    assert "不影响所问取值的其他时间、预测或口径信息" in system_prompt
+    assert "输入 conflicts 非空时，必须在 answer 中说明" not in system_prompt
+    assert "status 必须与输入 answer_mode 完全一致" not in system_prompt
 
 
 def test_answerer_optional_output_instruction_is_scoped_to_prompt():
@@ -758,6 +831,23 @@ def test_shared_model_call_budget_stops_answer_after_planning_and_review():
     assert result["evidence_ids"] == []
 
 
+def test_only_answerer_uses_reserved_token_budget():
+    class RecordingBudget(ModelCallBudget):
+        def __init__(self):
+            super().__init__(max_calls=3, max_tokens=30000)
+            self.reservation_flags = []
+
+        def begin(self, messages, max_output_tokens, *, use_reserved=False):
+            self.reservation_flags.append(use_reserved)
+            return super().begin(messages, max_output_tokens, use_reserved=use_reserved)
+
+    budget = RecordingBudget()
+    result = integrated_engine(IntegrationTransport()).run_turn("集成问题", {}, budget=budget)
+    assert result["status"] == "answered"
+    assert budget.reservation_flags == [False, False, True]
+    assert budget.reserved_tokens == 0
+
+
 def test_run_session_turn_saves_compact_history_and_defers_failed_summary(tmp_path):
     planner = StubPlanner(make_plan("第一"), make_plan("第二"))
     failing_summary = QueueTransport(model_response("bad"), model_response("still bad"))
@@ -898,7 +988,7 @@ def test_answerer_empty_or_length_response_retries_with_smaller_view():
         def __init__(self):
             self.calls = []
 
-        def answer(self, question, evidence_view, *, answer_mode, gaps, budget):
+        def answer(self, question, evidence_view, *, answer_mode, gaps, budget, images=()):
             self.calls.append((question, answer_mode, deepcopy(evidence_view)))
             if len(self.calls) == 1:
                 raise ValueError("chat_model_response_content_empty:finish_reason='length'")
@@ -1016,6 +1106,131 @@ def test_reviewer_open_request_injects_figure_body_next_round():
     assert len(reviewer.views) == 2
     assert [unit for unit, _ in reviewer.views[0]] == [asset["unit_id"]]
     assert (base, "opened") in reviewer.views[1]
+
+
+def _materialized_open_asset(tmp_path: Path) -> dict:
+    asset = asset_search_unit("chapter_tree:doc1:figure:assets:inventory")
+    payloads = {"crop": b"fake-crop-png", "page": b"fake-page-png"}
+    crop_sha = hashlib.sha256(payloads["crop"]).hexdigest()
+    relative = f"assets/{crop_sha[:2]}/{crop_sha}.png"
+    target = tmp_path / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(payloads["crop"])
+    asset["asset_refs"][0]["file"] = {
+        "schema_version": "asset-file.v1", "path": relative, "sha256": crop_sha,
+        "size_bytes": len(payloads["crop"]), "mime_type": "image/png",
+    }
+    asset["source_refs"][0]["page_image_ref"] = "pages/0001.png"
+    page_dir = tmp_path / "parsed" / "doc"
+    page = page_dir / "pages" / "0001.png"
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_bytes(payloads["page"])
+    (page_dir / "manifest.json").write_text(json.dumps({"document_id": "doc1"}), encoding="utf-8")
+    return asset
+
+
+@pytest.mark.parametrize("review_status", ["ready", "need_more"])
+def test_final_open_ready_and_last_round_send_crop_and_page_to_answerer(
+    tmp_path, review_status,
+):
+    asset = _materialized_open_asset(tmp_path)
+    session = FakeSession([asset])
+
+    class OpenReviewer:
+        def review(self, question, contexts, evidence_view, previous_reviews, *, budget):
+            evidence_id = evidence_view["evidence"][0]["evidence_id"]
+            if review_status == "ready":
+                # 图片只出现在 open_ids；最终视图仍必须保留它的 evidence_id。
+                return review("ready", answer_ids=[], open_ids=[evidence_id])
+            return review(
+                "need_more", query="inspect image", open_ids=[evidence_id],
+                groups=[{"group_id": "g1", "query": "inspect image", "required": True}],
+            )
+
+    answerer = StubAnswerer()
+    engine = make_engine(
+        session, StubPlanner(make_plan()), OpenReviewer(), answerer,
+        max_replan_rounds=0, vision_asset_root=str(tmp_path),
+        vision_page_root=str(tmp_path / "parsed"),
+    )
+    budget = ModelCallBudget(max_calls=2, max_tokens=30000)
+    result = engine.run_turn("图里是什么", {}, budget=budget)
+    assert result["status"] == ("answered" if review_status == "ready" else "partial")
+    assert len(answerer.calls) == 1
+    answer_view = answerer.calls[0][2]
+    open_id = answer_view["evidence"][0]["evidence_id"]
+    assert answer_view["limit_chars"] == 8000
+    assert result["answer_view"] == {
+        "mode": "vision_priority_compact", "limit_chars": 8000,
+        "used_chars": answer_view["used_chars"], "priority_evidence_ids": [open_id],
+    }
+    images = answerer.calls[0][3]
+    assert len(images) == 2
+    assert {image["audit"]["source_type"] for image in images} == {"crop", "page"}
+    assert result["vision_final_open"]["image_count"] == 2
+    assert result["vision_final_open"]["estimated_image_tokens"] == 2048
+    assert result["model_usage"]["reserved_tokens"] > 0
+    assert budget.reserved_tokens == 0
+    serialized = json.dumps(result, ensure_ascii=False)
+    assert "ZmFrZS1jcm9wLXBuZw==" not in serialized and str(tmp_path) not in serialized
+
+
+def test_final_open_images_can_promote_resolved_partial_answer(tmp_path):
+    asset = _materialized_open_asset(tmp_path)
+    session = FakeSession([asset])
+
+    class OpenReviewer:
+        def review(self, question, contexts, evidence_view, previous_reviews, *, budget):
+            evidence_id = evidence_view["evidence"][0]["evidence_id"]
+            return review(
+                "need_more", query="inspect image", open_ids=[evidence_id],
+                groups=[{"group_id": "g1", "query": "inspect image", "required": True}],
+            )
+
+    answerer = StubAnswerer({
+        "schema_version": "chat-answer.v1", "status": "answered",
+        "answer": "0 [ev_a]", "evidence_ids": ["ev_a"],
+    })
+    engine = make_engine(
+        session, StubPlanner(make_plan()), OpenReviewer(), answerer,
+        max_replan_rounds=0, vision_asset_root=str(tmp_path),
+        vision_page_root=str(tmp_path / "parsed"),
+    )
+    result = engine.run_turn("图中有几只猫", {})
+    assert answerer.calls[0][1] == "partial"
+    assert len(answerer.calls[0][3]) == 2
+    assert result["status"] == "answered"
+    assert result["answer_promoted_from_partial"] is True
+    assert "error" not in result
+
+
+def test_complete_json_multimodal_budget_does_not_count_base64_as_text():
+    transport = QueueTransport(model_response({
+        "schema_version": "chat-answer.v1", "status": "answered",
+        "answer": "图中是甲 [ev_a]", "evidence_ids": ["ev_a"],
+    }))
+    huge_but_valid_base64 = "a" * 30000
+    images = [{
+        "mime_type": "image/png", "data_base64": huge_but_valid_base64,
+        "audit": {"evidence_id": "ev_a", "block_id": "b1", "page_number": 1,
+                  "source_type": "crop"},
+    }]
+    budget = ModelCallBudget(max_calls=1, max_tokens=5000)
+    result = complete_json(
+        fake_client(transport), system_prompt="test", payload={"evidence": "short"},
+        validator=lambda value: value, budget=budget, max_tokens=128, images=images,
+    )
+    assert result["status"] == "answered"
+    content = transport.payloads[0]["messages"][-1]["content"]
+    assert [block["type"] for block in content].count("image_url") == 1
+    assert budget.estimate_messages(transport.payloads[0]["messages"]) < 2000
+    with pytest.raises(ModelBudgetExceeded, match="token_budget"):
+        complete_json(
+            fake_client(QueueTransport(model_response({"ok": True}))),
+            system_prompt="test", payload={}, validator=lambda value: value,
+            budget=ModelCallBudget(max_calls=1, max_tokens=128), max_tokens=128,
+            images=images,
+        )
 
 
 def test_light_reading_reviewer_selection_fallback_when_ids_unknown():

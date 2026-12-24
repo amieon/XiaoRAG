@@ -1,0 +1,249 @@
+"""Final Open 的真实图片解析；只消费已授权证据中的受管资产。"""
+from __future__ import annotations
+
+import base64
+import json
+import mimetypes
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from hybrid_retrieval.assets import resolve_asset_file, resolve_verified_asset_file, sha256_file
+from hybrid_retrieval.search_corpus import visual_asset_entries
+
+
+DEEPSEEK_IMAGE_TOKEN_ESTIMATE = 1024
+DEFAULT_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+
+def _positive_int(value: Any, name: str, *, allow_zero: bool = False) -> int:
+    minimum = 0 if allow_zero else 1
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"vision_{name}_must_be_{'nonnegative' if allow_zero else 'positive'}_integer")
+    return value
+
+
+def _audit(
+    row: Mapping[str, Any], *, block_id: str | None, page_number: int | None,
+    source_type: str, sha256: str = "", token_estimate: int = 0,
+) -> dict[str, Any]:
+    return {
+        "evidence_id": row.get("evidence_id"),
+        "document_id": row.get("document_id"),
+        "unit_id": row.get("unit_id"),
+        "block_id": block_id,
+        "page_number": page_number,
+        "source_type": source_type,
+        "sha256": sha256,
+        "token_estimate": token_estimate,
+    }
+
+
+def _encoded_image(
+    path: Path, row: Mapping[str, Any], *, block_id: str | None,
+    page_number: int | None, source_type: str, max_file_bytes: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    size = path.stat().st_size
+    if size > max_file_bytes:
+        raise ValueError("vision_image_file_too_large")
+    mime_type = mimetypes.guess_type(path.name, strict=False)[0]
+    if mime_type not in {"image/png", "image/jpeg", "image/webp"}:
+        raise ValueError("vision_image_mime_type_unsupported")
+    digest = sha256_file(path)
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    audit = _audit(
+        row, block_id=block_id, page_number=page_number, source_type=source_type,
+        sha256=digest, token_estimate=DEEPSEEK_IMAGE_TOKEN_ESTIMATE,
+    )
+    image = {
+        "mime_type": mime_type,
+        "data_base64": encoded,
+        "audit": audit,
+    }
+    return image, audit
+
+
+def _catalog_row(service: Any, row: Mapping[str, Any]) -> Mapping[str, Any]:
+    source = row.get("evidence_source", "knowledge_units")
+    session = getattr(service, "sessions", {}).get(source)
+    catalog = getattr(session, "units_by_id", {})
+    return catalog.get(row.get("unit_id"), {})
+
+
+def _page_roots(page_root: str | Path | None) -> dict[str, Path]:
+    """从解析批次的 source/manifest 建立 document_id → 受管页面目录映射。"""
+    if page_root is None:
+        return {}
+    root = Path(page_root).resolve()
+    result: dict[str, Path] = {}
+    if not root.is_dir():
+        raise ValueError("vision_page_root_missing")
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        metadata = None
+        for name in ("source.json", "results/manifest.json", "manifest.json"):
+            candidate = child / name
+            if candidate.is_file():
+                try:
+                    metadata = json.loads(candidate.read_text(encoding="utf-8-sig"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise ValueError("vision_page_root_manifest_invalid") from exc
+                break
+        if not isinstance(metadata, Mapping):
+            continue
+        document_id = metadata.get("document_id")
+        if isinstance(document_id, str) and document_id:
+            if document_id in result and result[document_id] != child.resolve():
+                raise ValueError("vision_page_root_duplicate_document_id")
+            result[document_id] = child.resolve()
+    return result
+
+
+def build_final_open_images(
+    contexts: Sequence[Mapping[str, Any]], open_evidence_ids: Sequence[str], *,
+    service: Any, asset_root: str | Path, page_root: str | Path | None = None,
+    max_crops: int = 4, max_pages: int = 2,
+    max_file_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """把 reviewer 点名的证据解析成真实图片，并按 SHA-256 去重。
+
+    只读取已进入 TaskContext、通过权限和质量门禁的证据。裁块使用内容寻址元数据
+    复核；整页图来自同一证据的 page_image_ref，并重新计算哈希。失败图片不进入提示。
+    返回的图片对象含 Base64，审计对象不含 Base64 或本地路径。
+    """
+    max_crops = _positive_int(max_crops, "max_crops", allow_zero=True)
+    max_pages = _positive_int(max_pages, "max_pages", allow_zero=True)
+    max_file_bytes = _positive_int(max_file_bytes, "max_file_bytes")
+    wanted = list(dict.fromkeys(
+        item for item in open_evidence_ids if isinstance(item, str) and item
+    ))
+    rows = {
+        row.get("evidence_id"): row
+        for context in contexts
+        for row in (context.get("evidence") or [])
+        if isinstance(row, Mapping) and row.get("evidence_id") in wanted
+    }
+    images: list[dict[str, Any]] = []
+    accepted: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    seen_sha: set[str] = set()
+    crop_count = 0
+    page_count = 0
+    page_roots = _page_roots(page_root)
+
+    def accept(image: dict[str, Any], audit: dict[str, Any], kind: str) -> bool:
+        nonlocal crop_count, page_count
+        digest = audit["sha256"]
+        if digest in seen_sha:
+            return False
+        if kind == "crop" and crop_count >= max_crops:
+            return False
+        if kind == "page" and page_count >= max_pages:
+            return False
+        seen_sha.add(digest)
+        images.append(image)
+        accepted.append(audit)
+        if kind == "crop":
+            crop_count += 1
+        else:
+            page_count += 1
+        return True
+
+    for evidence_id in wanted:
+        row = rows.get(evidence_id)
+        if row is None:
+            rejected.append({"evidence_id": evidence_id, "reason": "evidence_not_in_authorized_context"})
+            continue
+        catalog = _catalog_row(service, row)
+        merged = {**catalog, **row}
+        # block_metadata 是索引目录字段，不在紧凑 evidence 中；显式补回用于视觉类型筛选。
+        if "block_metadata" not in merged and isinstance(catalog, Mapping):
+            merged["block_metadata"] = catalog.get("block_metadata", [])
+        ref_by_block = {
+            ref.get("block_id"): ref
+            for ref in (row.get("asset_refs") or catalog.get("asset_refs") or [])
+            if isinstance(ref, Mapping) and isinstance(ref.get("block_id"), str)
+        }
+        for entry in visual_asset_entries(merged):
+            if crop_count >= max_crops:
+                break
+            block_id = entry["block_id"]
+            ref = ref_by_block.get(block_id, {})
+            try:
+                path = resolve_verified_asset_file(asset_root, ref.get("file"))
+                image, audit = _encoded_image(
+                    path, row, block_id=block_id, page_number=entry.get("page_number"),
+                    source_type="crop", max_file_bytes=max_file_bytes,
+                )
+                accept(image, audit, "crop")
+            except (OSError, ValueError) as exc:
+                rejected.append({
+                    **_audit(row, block_id=block_id, page_number=entry.get("page_number"), source_type="crop"),
+                    "reason": str(exc),
+                })
+        if page_count >= max_pages:
+            continue
+        page_refs: dict[tuple[int | None, str], None] = {}
+        for ref in row.get("source_refs") or []:
+            if not isinstance(ref, Mapping):
+                continue
+            relative = ref.get("page_image_ref")
+            if isinstance(relative, str) and relative:
+                page = ref.get("page_number") if type(ref.get("page_number")) is int else None
+                page_refs[(page, relative)] = None
+        for (page, relative) in page_refs:
+            if page_count >= max_pages:
+                break
+            try:
+                document_id = row.get("document_id")
+                if page_root is not None and document_id not in page_roots:
+                    raise ValueError("vision_page_document_root_missing")
+                resolved_root = page_roots[document_id] if page_root is not None else asset_root
+                path = resolve_asset_file(resolved_root, relative)
+                image, audit = _encoded_image(
+                    path, row, block_id=None, page_number=page,
+                    source_type="page", max_file_bytes=max_file_bytes,
+                )
+                accept(image, audit, "page")
+            except (OSError, ValueError) as exc:
+                rejected.append({
+                    **_audit(row, block_id=None, page_number=page, source_type="page"),
+                    "reason": str(exc),
+                })
+    trace = {
+        "schema_version": "vision-final-open.v1",
+        "requested_evidence_ids": wanted,
+        "images": accepted,
+        "rejected": rejected,
+        "image_count": len(images),
+        "crop_count": crop_count,
+        "page_count": page_count,
+        "estimated_image_tokens": len(images) * DEEPSEEK_IMAGE_TOKEN_ESTIMATE,
+        "max_crops": max_crops,
+        "max_pages": max_pages,
+    }
+    return images, trace
+
+
+def validate_vision_images(images: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """模型客户端边界校验，避免把任意内容块或路径交给传输层。"""
+    result = []
+    for image in images:
+        if not isinstance(image, Mapping):
+            raise ValueError("vision_image_requires_object")
+        mime_type = image.get("mime_type")
+        encoded = image.get("data_base64")
+        audit = image.get("audit")
+        if mime_type not in {"image/png", "image/jpeg", "image/webp"}:
+            raise ValueError("vision_image_mime_type_unsupported")
+        if not isinstance(encoded, str) or not encoded:
+            raise ValueError("vision_image_base64_required")
+        # 只验证编码，不保留解码副本；图片字节由受管资产解析器生成。
+        try:
+            base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise ValueError("vision_image_base64_invalid") from exc
+        if not isinstance(audit, Mapping) or not isinstance(audit.get("evidence_id"), str):
+            raise ValueError("vision_image_audit_evidence_id_required")
+        result.append({"mime_type": mime_type, "data_base64": encoded, "audit": dict(audit)})
+    return result

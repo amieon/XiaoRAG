@@ -16,6 +16,7 @@ import re
 from typing import Any, Iterable, Mapping, Sequence
 from uuid import uuid4
 
+from hybrid_retrieval.noise import demote_boilerplate_hits, learn_boilerplate_lines
 from hybrid_retrieval.reranking import rerank_rrf_hits
 
 from .conflicts import detect_conflicts
@@ -119,6 +120,7 @@ class EvidenceTaskService:
 
     def __init__(
         self, session, *, index_id: str, reranker=None, rerank_k: int = 30,
+        boilerplate_demotion: bool = False,
         accepted_quality_statuses: Iterable[str] = ("pass",),
         evidence_source: str = "knowledge_units",
         routing: Mapping[str, Any] | None = None,
@@ -168,6 +170,13 @@ class EvidenceTaskService:
         }
         self.reranker = reranker
         self.rerank_k = rerank_k
+        if type(boilerplate_demotion) is not bool:
+            raise ValueError("boilerplate_demotion_must_be_boolean")
+        self.boilerplate_demotion = boilerplate_demotion
+        self.boilerplate_lines = {
+            source: learn_boilerplate_lines(item.units_by_id.values())
+            for source, item in sessions.items()
+        } if boilerplate_demotion else {}
         self.accepted_quality_statuses = tuple(sorted(qualities))
         config = dict(routing or {})
         mode = config.get("mode", "routed" if evidence_source == "routed" else "single_source")
@@ -307,8 +316,17 @@ class EvidenceTaskService:
         )
         if self.reranker is not None and hits:
             hits = rerank_rrf_hits(
-                query, hits, reranker=self.reranker, top_k=top_k,
+                query, hits, reranker=self.reranker,
+                top_k=retrieval_k if self.boilerplate_demotion else top_k,
             )
+        if self.boilerplate_demotion and hits:
+            # 放在 CE 后做最终稳定降权，否则 CE 会完全抵消 RRF 阶段的顺序变化。
+            hits = demote_boilerplate_hits(
+                query, hits, repeated=self.boilerplate_lines[source], top_k=top_k,
+            )
+        observer = getattr(self.sessions[source], "observe_final_hits", None)
+        if callable(observer):
+            observer(hits)
         return hits
 
     def _accept(

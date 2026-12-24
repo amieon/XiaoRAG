@@ -34,6 +34,8 @@ class AdaptiveChatEngine:
         guardrails: PlanGuardrails, max_replan_rounds: int = 2,
         max_search_calls: int = 24, evidence_view_chars: int = 16000,
         max_model_calls: int = 12, max_model_tokens: int = 30000,
+        vision_asset_root: str | None = None, vision_page_root: str | None = None,
+        vision_max_crops: int = 4, vision_max_pages: int = 2,
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -55,9 +57,38 @@ class AdaptiveChatEngine:
         self.evidence_view_chars = evidence_view_chars
         self.max_model_calls = max_model_calls
         self.max_model_tokens = max_model_tokens
+        if vision_asset_root is not None and (
+            not isinstance(vision_asset_root, str) or not vision_asset_root.strip()
+        ):
+            raise ValueError("vision_asset_root_requires_nonempty_string")
+        if vision_page_root is not None and (
+            not isinstance(vision_page_root, str) or not vision_page_root.strip()
+        ):
+            raise ValueError("vision_page_root_requires_nonempty_string")
+        if vision_asset_root is None and vision_page_root is not None:
+            raise ValueError("vision_page_root_requires_vision_asset_root")
+        if type(vision_max_crops) is not int or vision_max_crops < 0:
+            raise ValueError("vision_max_crops_must_be_nonnegative_integer")
+        if type(vision_max_pages) is not int or vision_max_pages < 0:
+            raise ValueError("vision_max_pages_must_be_nonnegative_integer")
+        self.vision_asset_root = vision_asset_root
+        self.vision_page_root = vision_page_root
+        self.vision_max_crops = vision_max_crops
+        self.vision_max_pages = vision_max_pages
 
     def _budget(self) -> ModelCallBudget:
         return ModelCallBudget(max_calls=self.max_model_calls, max_tokens=self.max_model_tokens)
+
+    def _answer_token_reserve(self, budget: ModelCallBudget) -> int:
+        answer_max_tokens = getattr(self.answerer, "max_tokens", 3200)
+        if type(answer_max_tokens) is not int or answer_max_tokens < 1:
+            answer_max_tokens = 3200
+        text_estimate = max(1, self.evidence_view_chars // 3)
+        image_estimate = 0
+        if self.vision_asset_root is not None:
+            image_estimate = (self.vision_max_crops + self.vision_max_pages) * 1024
+        # 保留回答所需空间，但不给普通阶段设置超过总预算三分之一的硬约束。
+        return min(answer_max_tokens + text_estimate + image_estimate, budget.max_tokens // 3)
 
     @staticmethod
     def _search_count(context: Mapping[str, Any]) -> int:
@@ -114,9 +145,20 @@ class AdaptiveChatEngine:
     def run_turn(
         self, question: str, history: Mapping[str, Any], *, budget: ModelCallBudget | None = None,
     ) -> dict[str, Any]:
+        budget = budget or self._budget()
+        reserve = self._answer_token_reserve(budget)
+        budget.reserve_tokens(reserve)
+        try:
+            return self._run_turn_with_reservation(question, history, budget=budget)
+        finally:
+            # 会话摘要等后续普通调用不能继续使用回答器的专用额度。
+            budget.release_tokens(reserve)
+
+    def _run_turn_with_reservation(
+        self, question: str, history: Mapping[str, Any], *, budget: ModelCallBudget,
+    ) -> dict[str, Any]:
         if not isinstance(question, str) or not question.strip():
             raise ValueError("chat_question_requires_nonempty_string")
-        budget = budget or self._budget()
         plans: list[dict[str, Any]] = []
         contexts: list[dict[str, Any]] = []
         reviews: list[dict[str, Any]] = []
@@ -158,6 +200,7 @@ class AdaptiveChatEngine:
         view_chars = self.evidence_view_chars
         seen_rounds: set[tuple] = set()
         pending_open: list[dict] = []
+        final_open_ids: list[str] = []
         opened_evidence_ids: set[str] = set()
 
         for outer_round in range(self.max_replan_rounds + 1):
@@ -247,6 +290,22 @@ class AdaptiveChatEngine:
             reviews.append(review)
             latest_review = review
 
+            # 每次复核都先收集 Open：ready 和最后一轮不会再有下一次检索，但仍可把
+            # 已授权证据对应的真实图片直接交给最终回答器。need_more 保留旧文本注入。
+            known_rows = {
+                row["evidence_id"]: row
+                for context in contexts
+                for row in (context.get("evidence") or [])
+                if isinstance(row, dict) and isinstance(row.get("evidence_id"), str)
+            }
+            for evidence_id in review.get("open_evidence_ids") or []:
+                if evidence_id in opened_evidence_ids or evidence_id not in known_rows:
+                    continue
+                opened_evidence_ids.add(evidence_id)
+                final_open_ids.append(evidence_id)
+                if review["status"] == "need_more":
+                    pending_open.append(known_rows[evidence_id])
+
             if review["status"] == "ready":
                 # 模型不能用 ready 凭空绕过空证据门禁。
                 if not evidence_view["evidence"]:
@@ -261,19 +320,6 @@ class AdaptiveChatEngine:
                 stop_reason = "reviewer_impossible"
                 break
 
-            # 复核器可以点名打开当前视图里只给了资产清单、正文未进证据的图块。
-            known_rows = {
-                row["evidence_id"]: row
-                for context in contexts
-                for row in (context.get("evidence") or [])
-                if isinstance(row, dict) and isinstance(row.get("evidence_id"), str)
-            }
-            for evidence_id in review.get("open_evidence_ids") or []:
-                if evidence_id in opened_evidence_ids or evidence_id not in known_rows:
-                    continue
-                opened_evidence_ids.add(evidence_id)
-                pending_open.append(known_rows[evidence_id])
-
             after_ids = self._known_evidence_ids(contexts)
             if before_ids == after_ids and not pending_open:
                 stop_reason = "no_new_evidence_progress"
@@ -283,6 +329,7 @@ class AdaptiveChatEngine:
                 break
 
         evidence_view = evidence_prompt_view(contexts, max_chars=view_chars)
+        answer_only_ids: list[str] | None = None
         # 复核器选了给回答器看的 evidence 子集时，回答器只看这些；未给出或全无效则维持全量视图。
         if latest_review is not None and latest_review.get("status") == "ready":
             visible_ids = {row["evidence_id"] for row in evidence_view["evidence"]}
@@ -290,10 +337,30 @@ class AdaptiveChatEngine:
                 item for item in (latest_review.get("answer_evidence_ids") or [])
                 if isinstance(item, str) and item in visible_ids
             ]
+            if self.vision_asset_root is not None:
+                # 图片可能只在 open_evidence_ids 中点名；它仍需保留对应的资产证据，
+                # 否则回答器既看不到图，也不能合法引用该 evidence_id。
+                selected_ids.extend(item for item in final_open_ids if item in visible_ids)
+                selected_ids = list(dict.fromkeys(selected_ids))
             if selected_ids:
+                answer_only_ids = selected_ids
                 evidence_view = evidence_prompt_view(
-                    contexts, max_chars=view_chars, only_ids=selected_ids,
+                    contexts, max_chars=view_chars, only_ids=answer_only_ids,
                 )
+        if self.vision_asset_root is not None and final_open_ids:
+            # 图片及其 evidence_id 优先进视图，其余证据按原顺序补位；避免 partial
+            # 状态把大量全文和全部图片一起塞入最终回答，挤压输出与图片预算。
+            view_chars = max(1, view_chars // 2)
+            evidence_view = evidence_prompt_view(
+                contexts, max_chars=view_chars, only_ids=answer_only_ids,
+                priority_ids=final_open_ids,
+            )
+            visible_ids = {row["evidence_id"] for row in evidence_view["evidence"]}
+            result["answer_view"] = {
+                "mode": "vision_priority_compact", "limit_chars": view_chars,
+                "used_chars": evidence_view["used_chars"],
+                "priority_evidence_ids": [item for item in final_open_ids if item in visible_ids],
+            }
         result.update({
             "stop_reason": stop_reason,
             "model_usage": budget.snapshot(),
@@ -318,12 +385,24 @@ class AdaptiveChatEngine:
             return result
 
         answer_mode = "answered" if stop_reason == "ready" else "partial"
+        vision_images: list[dict[str, Any]] = []
+        if self.vision_asset_root is not None:
+            from .vision import build_final_open_images
+            visible_ids = {row["evidence_id"] for row in evidence_view["evidence"]}
+            vision_images, vision_trace = build_final_open_images(
+                contexts, [item for item in final_open_ids if item in visible_ids],
+                service=self.service, asset_root=self.vision_asset_root,
+                page_root=self.vision_page_root,
+                max_crops=self.vision_max_crops, max_pages=self.vision_max_pages,
+            )
+            result["vision_final_open"] = vision_trace
         answer: dict[str, Any] | None = None
         answer_error: Exception | None = None
+        answer_options = {"images": vision_images} if self.vision_asset_root is not None else {}
         try:
             answer = self.answerer.answer(
                 question, evidence_view, answer_mode=answer_mode,
-                gaps=contexts[-1].get("gaps") or [], budget=budget,
+                gaps=contexts[-1].get("gaps") or [], budget=budget, **answer_options,
             )
         except (ValueError, RuntimeError) as exc:
             if not self._retryable_model_response_error(exc):
@@ -332,23 +411,33 @@ class AdaptiveChatEngine:
                 # 与 reviewer 相同：模型把 token 预算耗在推理上导致正文为空／截断时，
                 # 减半证据视图重试一次，避免整题退化成 run_error。
                 view_chars = max(1, view_chars // 2)
-                evidence_view = evidence_prompt_view(contexts, max_chars=view_chars)
+                evidence_view = evidence_prompt_view(
+                    contexts, max_chars=view_chars, only_ids=answer_only_ids,
+                    priority_ids=final_open_ids if self.vision_asset_root is not None else None,
+                )
                 result["answer_retry_count"] = 1
                 try:
                     answer = self.answerer.answer(
                         question, evidence_view, answer_mode=answer_mode,
-                        gaps=contexts[-1].get("gaps") or [], budget=budget,
+                        gaps=contexts[-1].get("gaps") or [], budget=budget, **answer_options,
                     )
                 except (ValueError, RuntimeError) as retry_exc:
                     answer_error = retry_exc
         if answer is not None:
             try:
-                if answer["status"] != answer_mode:
+                promoted_by_vision = (
+                    answer_mode == "partial" and answer["status"] == "answered"
+                    and bool(vision_images)
+                )
+                if answer["status"] != answer_mode and not promoted_by_vision:
                     raise ValueError("chat_answer_status_does_not_match_runtime_mode")
                 result.update({
                     "status": answer["status"], "answer": answer["answer"],
                     "evidence_ids": answer["evidence_ids"],
                 })
+                if promoted_by_vision:
+                    # reviewer 未见过 Final Open 图片；允许回答器根据新证据解除文本阶段的 partial。
+                    result["answer_promoted_from_partial"] = True
                 if degraded_from is not None:
                     # 循环降级（重规划契约/裁判失败）但仍产出答案：调用方可据此按答案评分。
                     result["degraded_from"] = degraded_from

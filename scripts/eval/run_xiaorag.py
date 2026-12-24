@@ -40,6 +40,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bm25-weight", type=float, default=1.0, help="仅 local_hybrid 生效")
     parser.add_argument("--embedding-device", default="cpu", help="仅 local_hybrid 生效")
     parser.add_argument("--embedding-batch-size", type=int, default=16, help="仅 local_hybrid 生效")
+    parser.add_argument("--reranker-model", help="本地 Cross-Encoder；默认不启用，禁止隐式下载")
+    parser.add_argument("--reranker-device", default="cpu")
+    parser.add_argument("--reranker-batch-size", type=int, default=8)
+    parser.add_argument("--reranker-max-length", type=int, default=512)
+    parser.add_argument("--rerank-k", type=int, default=50, help="RRF 后进入 CE 的候选数")
+    parser.add_argument(
+        "--boilerplate-demotion", action="store_true",
+        help="在最终排序中稳定降权跨页重复脚注，不删除证据",
+    )
     parser.add_argument("--base-url", default=os.environ.get("XIAORAG_LLM_BASE_URL"))
     parser.add_argument("--model", default=os.environ.get("XIAORAG_LLM_MODEL"))
     parser.add_argument("--api-key-env", default="XIAORAG_LLM_API_KEY")
@@ -66,6 +75,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reviewer-max-tokens", type=int, default=2400)
     parser.add_argument("--answer-max-tokens", type=int, default=3200)
     parser.add_argument(
+        "--vision-final-open", action="store_true",
+        help="把 reviewer 点名的已授权图片裁块和整页图交给最终回答器；默认关闭",
+    )
+    parser.add_argument(
+        "--vision-page-root", type=Path,
+        help="解析批次 documents 根目录；按 document_id 安全解析整页图",
+    )
+    parser.add_argument("--vision-max-crops", type=int, default=4)
+    parser.add_argument("--vision-max-pages", type=int, default=2)
+    parser.add_argument(
         "--direct-plan", action="store_true",
         help="首计划使用确定性单组语义检索，不调用规划 LLM；用于检索／回答基线",
     )
@@ -88,12 +107,22 @@ def _config(args: argparse.Namespace) -> dict:
         "answer_max_tokens": args.answer_max_tokens,
         "concise_answers": args.concise_answers,
         "direct_plan": args.direct_plan,
+        "vision_final_open": args.vision_final_open,
+        "vision_page_root": str(args.vision_page_root) if args.vision_page_root else None,
+        "vision_max_crops": args.vision_max_crops,
+        "vision_max_pages": args.vision_max_pages,
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,
         "retrieval_bm25_weight": args.bm25_weight,
         "retrieval_device": args.embedding_device,
         "retrieval_embed_batch_size": args.embedding_batch_size,
+        "reranker_model": args.reranker_model,
+        "reranker_device": args.reranker_device,
+        "reranker_batch_size": args.reranker_batch_size,
+        "reranker_max_length": args.reranker_max_length,
+        "rerank_k": args.rerank_k,
+        "boilerplate_demotion": args.boilerplate_demotion,
         "guardrails": {
             "max_groups": args.max_groups, "max_top_k": args.max_top_k,
             "max_candidate_k": args.max_candidate_k,
@@ -117,6 +146,8 @@ def main() -> int:
         parser.error("--base_url_or_XIAORAG_LLM_BASE_URL_required")
     if not args.model:
         parser.error("--model_or_XIAORAG_LLM_MODEL_required")
+    if args.vision_page_root and not args.vision_final_open:
+        parser.error("--vision-page-root_requires_--vision-final-open")
     try:
         tasks = validate_eval_tasks(read_jsonl(args.tasks))
         task_manifest = read_json(args.task_manifest)

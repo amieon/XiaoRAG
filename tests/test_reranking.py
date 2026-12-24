@@ -12,6 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from hybrid_retrieval.noise import demote_boilerplate_hits, learn_boilerplate_lines
 from hybrid_retrieval.reranking import CrossEncoderReranker, rerank_rrf_hits
 
 
@@ -93,6 +94,51 @@ def test_rerank_rejects_duplicate_units_and_nonfinite_scores():
         )
     with pytest.raises(ValueError, match="nonfinite"):
         rerank_rrf_hits("查询", [hit("a", 1, "甲")], reranker=BadReranker())
+
+
+def test_boilerplate_demotion_is_after_rerank_and_preserves_all_candidates():
+    units = [
+        {"schema_version": "retrieval-unit.v1", "document_id": "doc1",
+         "body_text": "Source: Repeated Survey Footer", "page_numbers": [page]}
+        for page in (1, 2, 3)
+    ]
+    units.append({
+        "schema_version": "retrieval-unit.v1", "document_id": "doc1",
+        "body_text": "Source: Unique Evidence Institute\nYear | Value\n2024 | 42",
+        "page_numbers": [4],
+    })
+    units.append({
+        "schema_version": "retrieval-unit.v1", "document_id": "doc1",
+        "body_text": "跨页合并单元的有效正文不能被当成样板", "page_numbers": [5, 6],
+    })
+    repeated = learn_boilerplate_lines(units)
+    assert repeated == {"doc1": {"source: repeated survey footer"}}
+    rows = [
+        hit("footer", 1, "Source: Repeated Survey Footer"),
+        hit("evidence", 2, "Source: Unique Evidence Institute\nYear | Value\n2024 | 42"),
+        hit("other", 3, "普通正文"),
+    ]
+
+    class FakeReranker:
+        model_id = "fake"
+
+        def score_pairs(self, query, documents):
+            return np.asarray([3.0, 2.0, 1.0])
+
+    reranked = rerank_rrf_hits("调查", rows, reranker=FakeReranker(), top_k=3)
+    final = demote_boilerplate_hits("调查", reranked, repeated=repeated, top_k=3)
+    assert [row["unit_id"] for row in final] == ["evidence", "other", "footer"]
+    assert final[-1]["rrf_rank"] == 1 and final[-1]["rerank_rank"] == 1
+    assert final[-1]["pre_demotion_rank"] == 1 and final[-1]["final_rank"] == 3
+    assert final[0]["boilerplate_demoted"] is False
+    # 不删除证据；用户明确问来源时也完全保持 CE 顺序。
+    assert len(final) == 3
+    untouched = demote_boilerplate_hits("What is the source?", reranked, repeated=repeated)
+    assert [row["unit_id"] for row in untouched] == ["footer", "evidence", "other"]
+    named = demote_boilerplate_hits(
+        "How many people in the Repeated Survey Footer?", reranked, repeated=repeated,
+    )
+    assert named[0]["unit_id"] == "footer" and named[0]["boilerplate_demoted"] is False
 
 
 def test_interactive_uses_rrf_top30_before_final_reranked_top10(capsys):
