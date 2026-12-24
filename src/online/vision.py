@@ -62,6 +62,30 @@ def _encoded_image(
     return image, audit
 
 
+def _is_blank_or_flat_crop(path: Path) -> bool:
+    """识别空白或纯色装饰块；忽略细白边，低对比度小图案不因色差小而误删。
+
+    图片无法解码时返回 False，保持原有的编码与错误处理路径。
+    """
+    try:
+        from PIL import Image, ImageStat
+        with Image.open(path) as opened:
+            image = opened.convert("RGB")
+    except (OSError, ValueError):
+        return False
+    width, height = image.size
+    margin_x = max(1, int(width * 0.1))
+    margin_y = max(1, int(height * 0.1))
+    if width - 2 * margin_x >= 1 and height - 2 * margin_y >= 1:
+        interior = image.crop((margin_x, margin_y, width - margin_x, height - margin_y))
+    else:
+        interior = image
+    gray_extrema = interior.convert("L").getextrema()
+    gray_range = gray_extrema[1] - gray_extrema[0]
+    max_channel_stddev = max(ImageStat.Stat(interior).stddev)
+    return gray_range <= 10 and max_channel_stddev <= 4.0
+
+
 def _catalog_row(service: Any, row: Mapping[str, Any]) -> Mapping[str, Any]:
     source = row.get("evidence_source", "knowledge_units")
     session = getattr(service, "sessions", {}).get(source)
@@ -171,6 +195,15 @@ def build_final_open_images(
             ref = ref_by_block.get(block_id, {})
             try:
                 path = resolve_verified_asset_file(asset_root, ref.get("file"))
+                if _is_blank_or_flat_crop(path):
+                    rejected.append({
+                        **_audit(
+                            row, block_id=block_id, page_number=entry.get("page_number"),
+                            source_type="crop",
+                        ),
+                        "reason": "vision_crop_blank_or_flat",
+                    })
+                    continue
                 image, audit = _encoded_image(
                     path, row, block_id=block_id, page_number=entry.get("page_number"),
                     source_type="crop", max_file_bytes=max_file_bytes,

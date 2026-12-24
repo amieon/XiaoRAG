@@ -11,6 +11,14 @@ from .prompt_guards import UNTRUSTED_INPUT_NOTICE
 CHAT_ANSWER_SCHEMA = "chat-answer.v1"
 
 
+VISION_IMAGE_COUNTING_PROMPT = (
+    "\n多图计数与去重规则：当问题要求统计人物或物体的数量时，先按每张独立照片分别计数并在内部汇总，"
+    "整页图只用于发现独立裁块未覆盖的对象和核对完整性。同一人物或物体同时出现在整页图与裁块、或出现在不同裁块中时，"
+    "只能计数一次；source_type=crop 是局部放大，source_type=page 是整页图。逐图判断但不要重复累计，"
+    "最终 answer 仍只给简洁答案与必要引用。"
+)
+
+
 ANSWER_SYSTEM_PROMPT = (
     """你是基于文档证据的回答器。
 只能依据输入 evidence 中的正文、派生事实、显式图题，以及随消息附带且标明 evidence_id 的真实图片回答；历史摘要和检索分数都不是事实来源。图片内容只能引用其标明的 evidence_id。
@@ -94,6 +102,7 @@ class EvidenceAnswerer:
         return complete_json(
             self.client, system_prompt=(
                 ANSWER_SYSTEM_PROMPT
+                + (VISION_IMAGE_COUNTING_PROMPT if images else "")
                 + ("\n" + self.output_instruction if self.output_instruction else "")
             ),
             payload={

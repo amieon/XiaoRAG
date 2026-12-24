@@ -9,6 +9,7 @@ import sys
 from unittest.mock import patch
 
 import pytest
+from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -548,6 +549,9 @@ def test_answerer_final_open_prompt_allows_resolved_partial_answer():
     assert "Final Open 图片是 reviewer 尚未评估的新证据" in system_prompt
     assert "status 应改为 answered" in system_prompt
     assert "仍有实质缺口时才保持 partial" in system_prompt
+    assert "按每张独立照片分别计数" in system_prompt
+    assert "整页图只用于发现独立裁块未覆盖的对象和核对完整性" in system_prompt
+    assert "只能计数一次" in system_prompt
 
 
 def test_answerer_conflict_prompt_is_limited_to_answer_changing_conflicts():
@@ -565,6 +569,7 @@ def test_answerer_conflict_prompt_is_limited_to_answer_changing_conflicts():
     assert "会改变本题答案" in system_prompt
     assert "与问题无关的冲突" in system_prompt
     assert "不影响所问取值的其他时间、预测或口径信息" in system_prompt
+    assert "多图计数与去重规则" not in system_prompt
     assert "输入 conflicts 非空时，必须在 answer 中说明" not in system_prompt
     assert "status 必须与输入 answer_mode 完全一致" not in system_prompt
 
@@ -1173,6 +1178,68 @@ def test_final_open_ready_and_last_round_send_crop_and_page_to_answerer(
     assert budget.reserved_tokens == 0
     serialized = json.dumps(result, ensure_ascii=False)
     assert "ZmFrZS1jcm9wLXBuZw==" not in serialized and str(tmp_path) not in serialized
+
+
+def test_final_open_skips_flat_blocks_before_crop_quota_and_keeps_small_icon(tmp_path):
+    from online.vision import build_final_open_images
+
+    unit_id = "chapter_tree:doc1:visual-assets"
+    specs = [
+        ("b0", "flat-a", (0, 148, 152)),
+        ("b1", "icon", (255, 255, 255)),
+        ("b2", "flat-b", (2, 149, 155)),
+        ("b3", "photo-a", None),
+        ("b4", "photo-b", None),
+    ]
+    refs = []
+    for index, (block_id, kind, color) in enumerate(specs):
+        image = Image.new("RGB", (100, 120), color or (30, 60, 90))
+        draw = ImageDraw.Draw(image)
+        if kind.startswith("flat"):
+            draw.rectangle((0, 0, 99, 119), outline=(255, 255, 255), width=2)
+        elif kind == "icon":
+            draw.rectangle((35, 40, 65, 80), fill=(20, 20, 20))
+        else:
+            for x in range(4, 96, 8):
+                shade = 30 + ((x + index * 17) % 200)
+                draw.line((x, 4, x, 115), fill=(shade, shade // 2, 240 - shade // 2), width=4)
+        staging = tmp_path / f"{block_id}.png"
+        image.save(staging)
+        payload = staging.read_bytes()
+        digest = hashlib.sha256(payload).hexdigest()
+        relative = f"assets/{digest[:2]}/{digest}.png"
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        staging.unlink()
+        refs.append({
+            "block_id": block_id, "kind": "image", "path": relative,
+            "file": {
+                "schema_version": "asset-file.v1", "path": relative,
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "size_bytes": len(payload), "mime_type": "image/png",
+            },
+        })
+    catalog = {
+        "unit_id": unit_id, "asset_refs": refs, "block_metadata": [],
+        "source_refs": [], "page_numbers": [1],
+    }
+
+    class Service:
+        sessions = {"knowledge_units": type("Session", (), {"units_by_id": {unit_id: catalog}})()}
+
+    context = {
+        "evidence_id": "ev_assets", "unit_id": unit_id, "document_id": "doc1",
+        "asset_refs": refs, "source_refs": [], "page_numbers": [1],
+    }
+    images, trace = build_final_open_images(
+        [{"evidence_id": "ev_assets", "evidence": [context]}], ["ev_assets"],
+        service=Service(), asset_root=tmp_path, max_crops=3, max_pages=0,
+    )
+    assert [item["audit"]["block_id"] for item in images] == ["b1", "b3", "b4"], trace["rejected"]
+    assert trace["crop_count"] == 3
+    assert {item["block_id"] for item in trace["rejected"]} == {"b0", "b2"}
+    assert all(item["reason"] == "vision_crop_blank_or_flat" for item in trace["rejected"])
 
 
 def test_final_open_images_can_promote_resolved_partial_answer(tmp_path):
