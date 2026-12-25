@@ -110,12 +110,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="独立整页交付：off 关闭；conservative 保守门槛选页替换合并；conservative_append 同门槛只补缺失整页、只增不减；默认 off",
     )
     parser.add_argument(
+        "--answer-view-filter-mode", choices=("strict", "conservative_append"), default="strict",
+        help="reviewer ready 点名证据的过滤方式：strict 只保留点名项（默认）；conservative_append 点名优先并补入少量未点名证据",
+    )
+    parser.add_argument("--answer-view-filter-max-extra", type=int, default=8)
+    parser.add_argument(
         "--direct-plan", action="store_true",
         help="首计划使用确定性单组语义检索，不调用规划 LLM；用于检索／回答基线",
     )
     parser.add_argument(
         "--concise-answers", action="store_true",
-        help="按 answer_spec.type 要求简洁答案；不向模型提供金标准内容",
+        help="按用户问题本身的问法输出简洁答案；不读取 answer_spec 金标字段",
     )
     return parser
 
@@ -146,6 +151,8 @@ def _config(args: argparse.Namespace) -> dict:
         "evidence_synthesis": args.evidence_synthesis,
         "evidence_synthesis_max_tokens": args.evidence_synthesis_max_tokens,
         "answer_context_page_delivery": args.answer_context_page_delivery,
+        "answer_view_filter_mode": args.answer_view_filter_mode,
+        "answer_view_filter_max_extra": args.answer_view_filter_max_extra,
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,

@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from .answering import EvidenceAnswerer
-from .context_views import evidence_prompt_view
+from .context_views import ANSWER_VIEW_FILTER_MODES, build_reviewer_answer_view, evidence_prompt_view
 from .conversation import ConversationSession, principal_scope_hash
 from .model_client import ModelBudgetExceeded, ModelCallBudget
 from .query_cleaning import (
@@ -50,6 +50,7 @@ class AdaptiveChatEngine:
         vision_cascade_max_tokens: int = 1600, vision_cascade_unresolved: str = "partial",
         evidence_synthesis_mode: str = "off", evidence_synthesis_max_tokens: int = 1600,
         answer_context_page_delivery: str = "off",
+        answer_view_filter_mode: str = "strict", answer_view_filter_max_extra: int = 8,
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -120,6 +121,12 @@ class AdaptiveChatEngine:
         if answer_context_page_delivery not in {"off", "conservative", "conservative_append"}:
             raise ValueError("answer_context_page_delivery_invalid")
         self.answer_context_page_delivery = answer_context_page_delivery
+        if answer_view_filter_mode not in ANSWER_VIEW_FILTER_MODES:
+            raise ValueError("answer_view_filter_mode_invalid")
+        if type(answer_view_filter_max_extra) is not int or not 0 <= answer_view_filter_max_extra <= 50:
+            raise ValueError("answer_view_filter_max_extra_invalid")
+        self.answer_view_filter_mode = answer_view_filter_mode
+        self.answer_view_filter_max_extra = answer_view_filter_max_extra
 
     def _budget(self) -> ModelCallBudget:
         return ModelCallBudget(max_calls=self.max_model_calls, max_tokens=self.max_model_tokens)
@@ -568,39 +575,17 @@ class AdaptiveChatEngine:
                 stop_reason = "replan_budget_exhausted"
                 break
 
-        evidence_view = evidence_prompt_view(contexts, max_chars=view_chars)
-        answer_only_ids: list[str] | None = None
-        # 复核器选了给回答器看的 evidence 子集时，回答器只看这些；未给出或全无效则维持全量视图。
-        if latest_review is not None and latest_review.get("status") == "ready":
-            visible_ids = {row["evidence_id"] for row in evidence_view["evidence"]}
-            selected_ids = [
-                item for item in (latest_review.get("answer_evidence_ids") or [])
-                if isinstance(item, str) and item in visible_ids
-            ]
-            if self.vision_asset_root is not None:
-                # 图片可能只在 open_evidence_ids 中点名；它仍需保留对应的资产证据，
-                # 否则回答器既看不到图，也不能合法引用该 evidence_id。
-                selected_ids.extend(item for item in final_open_ids if item in visible_ids)
-                selected_ids = list(dict.fromkeys(selected_ids))
-            if selected_ids:
-                answer_only_ids = selected_ids
-                evidence_view = evidence_prompt_view(
-                    contexts, max_chars=view_chars, only_ids=answer_only_ids,
-                )
-        if self.vision_asset_root is not None and final_open_ids:
-            # 图片及其 evidence_id 优先进视图，其余证据按原顺序补位；避免 partial
-            # 状态把大量全文和全部图片一起塞入最终回答，挤压输出与图片预算。
-            view_chars = max(1, view_chars // 2)
-            evidence_view = evidence_prompt_view(
-                contexts, max_chars=view_chars, only_ids=answer_only_ids,
-                priority_ids=final_open_ids,
-            )
-            visible_ids = {row["evidence_id"] for row in evidence_view["evidence"]}
-            result["answer_view"] = {
-                "mode": "vision_priority_compact", "limit_chars": view_chars,
-                "used_chars": evidence_view["used_chars"],
-                "priority_evidence_ids": [item for item in final_open_ids if item in visible_ids],
-            }
+        # 复核器选了给回答器看的 evidence 子集时按 filter_mode 处理（strict 默认只保留点名；
+        # conservative_append 保留点名优先并少量补入未点名证据）；图片资产优先进紧凑视图。
+        evidence_view, answer_only_ids, view_chars, vision_trace, filter_trace = build_reviewer_answer_view(
+            contexts, view_chars=view_chars, latest_review=latest_review,
+            final_open_ids=final_open_ids, has_vision_assets=self.vision_asset_root is not None,
+            filter_mode=self.answer_view_filter_mode,
+            max_extra_items=self.answer_view_filter_max_extra,
+        )
+        result["answer_view_filter"] = filter_trace
+        if vision_trace is not None:
+            result["answer_view"] = vision_trace
         result.update({
             "stop_reason": stop_reason,
             "model_usage": budget.snapshot(),

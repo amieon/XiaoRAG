@@ -319,7 +319,12 @@ class EvidenceTaskService:
         candidate_k: int, source: str,
     ) -> list[dict[str, Any]]:
         top_k = limits["top_k"]
-        retrieval_k = max(top_k, self.rerank_k) if self.reranker is not None else top_k
+        # boilerplate_demotion 放在末端做稳定降权：即使不开 reranker，也必须先取回 rerank_k
+        # 候选池再降权截断到 top_k；否则只在已截断的 top_k 条内部换位，第 11+ 名的有效证据补不进来。
+        retrieval_k = (
+            max(top_k, self.rerank_k)
+            if (self.reranker is not None or self.boilerplate_demotion) else top_k
+        )
         candidate_k = max(candidate_k, retrieval_k)
         hits = self.sessions[source].search(
             query, top_k=retrieval_k, candidate_k=candidate_k,

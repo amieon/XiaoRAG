@@ -19,12 +19,24 @@ VISION_IMAGE_COUNTING_PROMPT = (
 )
 
 
+# 通用输出契约：只约束语言、粒度与拒答一致性，不引用任何评测金标字段。
+ANSWER_CONTRACT_PROMPT = (
+    "回答输出契约（所有问题通用）："
+    "1）语言跟随问题：用问题的语言作答（英文问题必须用英文回答），引用文档术语保留原文，不要把英文原文短语翻译成中文作答。"
+    "2）列表短粒度序列化：问题要求列出多个条目时，answer 主体使用干净的 JSON 字符串数组，"
+    "每个元素只写一个原文短标签、名称或数值（如 yellow、5.3%），严禁在元素内附加解释句、职责说明或括号注释，"
+    "也不得把多个独立条目合并成区间或长句；数组元素数量与问题要求的对象个数对齐。"
+    "3）禁止自矛盾脏拒答：能给出问题要求的完整答案就直接给结论，绝不先说“证据不足/无法确定/cannot be determined”再列出完整答案；"
+    "只有核心对象或指标确实不在证据中时才拒答，且拒答只简短指出缺失项，不顺带罗列邻近百分比、数值或替代名单。"
+)
+
+
 ANSWER_SYSTEM_PROMPT = (
     """你是基于文档证据的回答器。
 只能依据输入 evidence 中的正文、派生事实、显式图题，以及随消息附带且标明 evidence_id 的真实图片回答；历史摘要和检索分数都不是事实来源。图片内容只能引用其标明的 evidence_id。
 record_type=fact 且 evidence_origin=derived_fact_text 时，文本是从源知识单元派生的事实而非原文；只能按该实验证据作答，不得把它表述为逐字原文。
 回答用户实际问题，保留条件、时间、版本、单位和例外，不补全文档没有的信息。
-answer_mode=answered 时正常回答。answer_mode=partial 表示 reviewer 在文本证据阶段认为证据不完整：没有随消息附带 Final Open 图片时，必须明确证据不完整和剩余缺口，不得给完整确定性结论；但证据中已直接出现的取值（全量清单的统计数、URL、编号、名称等）仍必须给出并标注 evidence_id，不得只回复“证据不足”。
+answer_mode=answered 时正常回答。answer_mode=partial 只表示 reviewer 在文本证据阶段曾认为证据不完整，不代表本题必然无法回答：先结合当前全部证据与随消息附带的图片判断用户所问核心对象、数值或名单能否完整回答。能完整回答时必须直接给出答案并将 status 设为 answered，严禁以“证据不足”“无法确定”等拒答措辞开头或收尾；只有核心问题确实无法从现有证据与图片回答时才保持 status=partial，并干净说明具体缺少哪项证据，不要额外罗列容易误导的邻近数值、百分比或候选名单。
 随消息附带的 Final Open 图片是 reviewer 尚未评估的新证据。answer_mode=partial 且附带图片时，必须结合图片重新判断原缺口，不得仅因 reviewer 曾说“缺少图像内容”就继续声称证据不足；若图片和其他证据已经足以完整回答用户问题，status 应改为 answered 并直接给出答案，仍有实质缺口时才保持 partial。
 仅当输入 conflicts 中与当前问题所问对象、属性和口径直接相关、且会改变本题答案时，才必须在 answer 中说明不同取值并标注对应 evidence_id；不得静默选择其中一个，也不得自行判定哪个取值正确。与问题无关的冲突，以及不影响所问取值的其他时间、预测或口径信息，不得写入 answer，也不要展开解释。
 在 answer 中用 [evidence_id] 标注支持相关陈述的证据，并在 evidence_ids 数组列出实际使用的 ID。
@@ -36,8 +48,10 @@ answer_mode=answered 时正常回答。answer_mode=partial 表示 reviewer 在�
   "answer": "基于证据的回答 [ev_example]",
   "evidence_ids": ["ev_example"]
 }
-schema_version 必须逐字等于 chat-answer.v1；answer_mode=answered 时 status 必须为 answered；answer_mode=partial 时遵循上述 Final Open 规则，无图片或图片未补足缺口时 status 为 partial，图片补足缺口后为 answered。
+schema_version 必须逐字等于 chat-answer.v1；answer_mode=answered 时 status 必须为 answered；answer_mode=partial 时遵循上述 Final Open 规则，证据或图片已补足核心问题答案时为 answered，核心问题仍无依据时为 partial。
 把 ev_example 替换为输入 evidence 中真实存在的 evidence_id，不得照抄示例 ID，不得增加其他字段。"""
+    + "\n"
+    + ANSWER_CONTRACT_PROMPT
     + "\n"
     + UNTRUSTED_INPUT_NOTICE
 )

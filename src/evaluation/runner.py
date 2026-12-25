@@ -232,20 +232,17 @@ def run_from_chat_result(
 
 
 def _answer_output_instruction(task: Mapping[str, Any]) -> str:
-    kind = task["answer_spec"]["type"]
-    specific = {
-        "text": "答案主体使用最短充分的答案短语，不写背景、推理或替代解释。",
-        "integer": "答案主体只写一个整数；除题目必需单位外不写其他文字。",
-        "number": "答案主体只写数值及题目必需单位，不写计算过程。",
-        "list": "答案主体使用 JSON 数组列出全部答案项，不写解释。",
-        "claims": "逐项写简短结论，不增加无证据背景。",
-        "unanswerable": "证据不足时明确说明无法回答，不猜测答案。",
-    }[kind]
+    # 防金标泄漏：严禁读取 task["answer_spec"]（其 type 含金标 unanswerable/integer/list 标签）。
+    # 所有题型共用同一份只按“用户问题本身怎么问”约束格式的指令。
+    _ = task
     return (
-        "本次是结构化答案评测。在 answer_mode=answered 时，" + specific
-        + "若 answer_mode=partial 因 Final Open 图片补足证据而改为 status=answered，也必须按上述相同简洁格式输出，"
-        "不要保留“平台占比为”等解释性前缀。仍须追加真实 [evidence_id] 引用。"
-        "answer_mode=partial 时以“证据不足，无法确定”开头并简短说明缺口，但随后仍须写出证据里已直接给出的取值或统计（例如全量清单的计数、页面文本中的 URL／编号／名称）并标注 evidence_id，不得只写缺口；"
+        "本次是结构化答案评测。answer_mode=answered 时，答案主体使用最短充分的原文短语、数值或名称，"
+        "按用户问题本身问的语言、数量与对象作答：问数值给数值及必需单位，问名称给原文名称，"
+        "问多个条目时给干净的 JSON 字符串数组（每项一个短名词或数值，不合并独立项、不加解释或括号注释），"
+        "不写背景、推理或替代解释。若 answer_mode=partial 因 Final Open 图片补足证据而改为 status=answered，"
+        "也必须按上述相同简洁格式输出，不要保留“平台占比为”等解释性前缀。仍须追加真实 [evidence_id] 引用。"
+        "若核心问题确实无法从现有证据与图片回答，只用一句话简短说明无法回答的原因；"
+        "禁止以“证据不足，无法确定”开头后再罗列邻近数值或候选名单。"
         "若问题要求最大、最高、排名或完整比较，而证据未覆盖全部必要比较对象，"
         "不得给出确定答案、名次或唯一候选，也不得把当前唯一可见候选当成第一名。"
     )
@@ -327,6 +324,8 @@ def _engine_for_task(
         evidence_synthesis_mode=config.get("evidence_synthesis", "off"),
         evidence_synthesis_max_tokens=config.get("evidence_synthesis_max_tokens", 1600),
         answer_context_page_delivery=config.get("answer_context_page_delivery", "off"),
+        answer_view_filter_mode=config.get("answer_view_filter_mode", "strict"),
+        answer_view_filter_max_extra=config.get("answer_view_filter_max_extra", 8),
     )
 
 

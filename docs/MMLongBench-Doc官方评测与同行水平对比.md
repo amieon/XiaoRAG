@@ -333,7 +333,7 @@ if selected_ids:
 ### 6.3 离线就能改、离线就能验证准确率的"零 API 检索与解析改进"
 用户最关心"跑一次 10 块钱太贵"，所以要特别强调：**检索端指标（Recall@10、宏平均 Recall@10、完整必要证据召回率）是 100% 离线、0 模型 API 就能算出来的**（`score_run.py` 的检索部分不花一分钱模型 token，只需本地索引和已有或重新生成的检索结果；实际上改完索引重跑纯检索回放比完整问答便宜得多，甚至可以写纯检索回放脚本只跑 `session.search` 不调 LLM）。
 我们手头已有明确定位、还没修的两个离线问题（见 `docs/评测-MMLongBench-116题-v1与v2结果.md` §7.2 和本轮重读）：
-1. **样板脚注单元抢占 Top-10**：像 `"Pew Research Center's Internet Project ... tracking survey."` 这种 82 字脚注挂在每一页上，问题里只要带了调查全名，BM25 和向量都高分命中它——`000225` Top 命中里有 9 条是脚注、`000227` 有 7 条，把真正的附录表挤出 Top-10。项目里其实已经有 `boilerplate_demotion` 参数（v3 `run-manifest.json` 里 `"boilerplate_demotion": false`，**没开**！）。**先离线测一下打开 `boilerplate_demotion`（或调整脚注单元权重）对 116 题 Recall@10 的影响，0 API 就能出结果**。
+1. **样板脚注单元抢占 Top-10**（> **2026-12-26 离线回放已推翻“开启能提召回”的预期，见 §10.3**：修完无重排候选池截断 bug 后实测 116 题 Recall 变化为 0 胜 0 负，建议保持默认关闭）：像 `"Pew Research Center's Internet Project ... tracking survey."` 这种 82 字脚注挂在每一页上，问题里只要带了调查全名，BM25 和向量都高分命中它——早期 v1 检索里 `000225` Top 命中曾有大量脚注单元，但在 v3 当前 bge-m3 索引下 `000225`、`000227` 首轮 Top-10 页召回本就已全中。项目里已有 `boilerplate_demotion` 参数（v3 为 `false`）。
 2. **`<fcel>` 平铺表列错位 / 跨页表格结构丢失**：如 `000225`（p4/5 表 OCR 列错位）、`000396`（p13/14 平铺列表项交错，模型数出 22/14 而金标 23/21）、`000422`（表头 4 列值 5 格、表头 5 列值 4 格，模型只能数出错位的 18 而不是 20）。这些是"Context 金标页全齐却答错"那 24 题里的主力原因之一。改进表格行列对齐导出（`record_type=table_row` 补齐列对齐，或在导出时把错位块标记为低质量/触发局部表格重解析）也是**离线解析+建索引改动**，不花在线 API 钱就能看检索召回变化。
 
 ---
@@ -540,3 +540,57 @@ v3 交叉表（v2 类似）：
    - 开启/调优已有的 `boilerplate_demotion` 开关并用纯检索回放离线测 Recall@10 与完整组召回（治 82 字脚注抢位），全程 0 模型 API。
 4. **可选：若需投稿/正式对外对比，用 GPT-4o 重抽一次消除抽取器模型差异**
    - 本地 `extracted.jsonl` 已有 116 条，只需自备 OpenAI key 用官方 `extract_answer.py` 重抽（约一两元人民币），即可把 `extractor_is_official_default_gpt4o` 变为 `true`，彻底排除 DeepSeek 抽取器两例误抽的争议。
+
+---
+
+## 10 第二轮离线改进与评测有效性修复（2026-12-26，全程 0 模型 API）
+
+> **重要诚实声明（影响前文 v2/v3 所有分数的引用口径）**：本轮在准备改“回答契约三条”时发现了一个**金标标签泄漏 bug**，因此前文记录的 v2/v3 分数（Acc 55.55 / 57.24、UNA 83.33% 等）只能作为**历史含泄漏口径**参考，不能直接写进毕设作为无泄漏的干净对比结果。下一轮正式跑批（修复后代码）才能作为论文主结果。
+
+### 10.1 发现并修复两处回答器指令问题（含金标类型泄漏）
+
+1. **金标 `answer_spec.type` 泄漏进 system prompt（严重）**
+   - `src/evaluation/runner.py` 原 `_answer_output_instruction(task)` 读取金标 `task["answer_spec"]["type"]` 拼接专属指令；其中 `unanswerable` 分支会生成 `证据不足时明确说明无法回答，不猜测答案。`，而 `integer`/`list`/`text` 分支各用不同句式。
+   - 已核实 `mmlong-exp-116-v2-run` 与 `mmlong-v3-full116-run-v1` 的 `frozen.concise_answers` 均为 `true`：**v2、v3 的全部 116 题中，36 道 UNA 题的模型都能从 system prompt 里的专属句式 100% 反推出“这道题金标是不可回答”，其余题也能从句式提前知道金标格式是 integer/number/list/text**。
+   - 修复：`_answer_output_instruction` **彻底不再读取 `answer_spec`**，所有题型输出完全相同的指令文本（只按用户问题本身的问法约束语言与粒度）。新增单元测试断言 `unanswerable`/`integer`/`list` 等 6 种 `answer_spec.type` 产出的 prompt **逐字相同**，且不含金标值与别名。
+   - 影响范围排查：全仓 `src/` 检索确认 `answer_spec` 其余引用仅在 `judge.py`、`report.py`（离线评分器，合法）与任务适配/校验代码中；`DirectQueryPlanner` 只用 `documents`（文档范围门禁，官方允许每题给定单文档）。
+
+2. **`partial` 强制“以‘证据不足，无法确定’开头再罗列数值”的自矛盾指令**
+   - 原 `_answer_output_instruction` 第 248 行明确要求 `partial` 以该前缀开头并随后写出取值；`ANSWER_SYSTEM_PROMPT` 也要求 `partial` 必须给出部分取值。
+   - 对 v3 已有产物离线核对（0 API）：
+     - v3 在 **80 道可回答题上有 15 次被官方抽取器抽成 `Not answerable`，其中 12 次正是 `turn_status=partial` 且以“证据不足”开头**——不是答不出来，而是被强制拒答前缀“骗”了抽取器；
+     - v3 官方判对的 30 个 UNA 里，**22 个来自 `partial` 强制前缀**（部分回答后面其实附带了人名或百分比，被 DeepSeek 抽取器宽判洗成 `Not answerable`，存在水分）。
+   - 修复：重写 `ANSWER_SYSTEM_PROMPT` 的 `partial` 规则并加入通用 `ANSWER_CONTRACT_PROMPT`（即“回答契约三条”）：
+     - **语言跟随问题**：英文问题必须英文作答，文档原文术语保留原文，禁止整句中文翻译答英文金标；
+     - **列表短粒度序列化**：多条目答案主体写干净的 JSON 字符串数组，每项只放原文短标签/数值，严禁解释句、括号注释或把多个独立条目合并；
+     - **禁止自矛盾脏拒答**：能完整回答核心问题就直接给结论并设 `status=answered`；只有核心对象/指标确实不在证据与图片中时才 `partial` 干净拒答，一句话说明缺什么，**不附带邻近数值或候选名单**。
+   - 这两条修复只改 prompt 文本，**不增加任何模型调用次数**。
+
+### 10.2 新增 reviewer 过滤保守开关（默认仍 `strict` 不变）与离线回放结果
+
+- 新增可选参数：`--answer-view-filter-mode {strict,conservative_append}`（默认 `strict`）与 `--answer-view-filter-max-extra`（默认 8，范围 0～50）。
+- 共享生产实现：视图构造逻辑抽成 `src/online/context_views.py` 的 `build_reviewer_answer_view(...)`，线上 `chat.py` 与离线回放脚本调用同一函数；轨迹记录 `answer_view_filter`。
+- 离线回放脚本 `scripts/eval/replay_answer_view_filter.py` 在 v3 的 79 道可评页任务上的结果（`strict` 精确复现原审计值 13.94 条、0 越界引用、52/61、61/79）：
+
+| 过滤模式 | Context 必要证据组保留率（任务书目标 ≥95%） | Context 金标页全齐题数 | 平均视图证据条数 | 平均新增补入条数 | 补入项落在金标页比例 |
+|---|---:|---:|---:|---:|---:|
+| `strict`（基线） | 52/61 = **85.25%** | 61/79 | 13.94 | 0 | — |
+| `conservative_append`（max_extra=4） | 58/61 = **95.08%** | 68/79 | 16.87 | 2.94 | 21.1% |
+| `conservative_append`（max_extra=8） | 59/61 = **96.72%** | 69/79 | 19.67 | 5.73 | 21.0% |
+| `conservative_append`（max_extra=16） | 59/61 = **96.72%** | 69/79 | 24.05 | 10.11 | 19.3% |
+
+- **解读**：
+  - 相比 §6.2 不封顶的 `priority_ids` 模拟（保留率 98.36% 但平均每题多塞 27 条噪声），**封顶 4～8 条就能达标 ≥95% 保留率**，多塞的证据少得多（4 档只多 2.94 条，8 档多 5.73 条）；
+  - `max_extra=4` 的 95.08% 只压线 1 个组（再掉 1 组就回 57/61=93.4%），`max_extra=8` 的 59/61（96.72%）余量更稳，多补的噪声仅约 2.8 条/题；
+  - 被 `strict` 删掉金标组后又被补回的 7 题：`000225, 000385, 000386, 000446, 000529, 000734, 000738`，这些题的 Context 金标页全齐全部从 False 变 True；
+  - 补入项中约 21% 落在金标页上（页码命中不等于整页表格单元都对），仍需小批在线 off/on 验证净胜再考虑改默认值；产物在 `outputs/eval/reviewer-view-filter-replay-v1/`。
+
+### 10.3 `boilerplate_demotion` 离线纯检索回放：修复候选截断 bug，但结论是保持关闭
+
+- **修复的潜在 bug**：原 `src/online/service.py` 的 `_search` 在 `reranker is None` 时只向检索会话请求 `top_k`（10）条候选，再做 `demote_boilerplate_hits` 降权。这意味着不开 Cross-Encoder 时，降权只能在已经截断的 10 条内部换位，**第 11～50 名的正常证据根本进不来**。已改为 `reranker is not None or boilerplate_demotion` 时都先取 `rerank_k`（50）候选再降权截断到 `top_k`，并补了单元测试。
+- **0 API 纯检索回放**（`scripts/eval/replay_boilerplate_retrieval.py`，重放 v3 实际发出的全部检索计划，两臂共享 169 条唯一 RRF 候选查询缓存，模型调用次数为 0）结果（产物 `outputs/eval/retrieval-boilerplate-replay-116-v1/`）：
+  - 首轮 Top-10 micro 页召回：关 **82.40%** vs 开 **82.40%**（页级胜负 **0 胜 0 负**）；完整页召回均为 **61/79**；
+  - 全部检索尝试并集 Top-10：micro 均为 **86.40%**、宏平均均为 **85.93%**、完整召回均为 **64/79**；
+  - 首次检索 Top-10 单元列表仅 **5/116** 题发生变化；
+  - 根因：① v3 当前 bge-m3 索引下 `000225`、`000227` 首轮 Top-10 页召回本来就已经是 2/2 全中（早期脚注抢位问题在当前索引上已不存在于页级指标）；② `_query_mentions_footer` 对问题点名调查全名的 query 有意豁免降权；③ `learn_boilerplate_lines` 学到的“跨页重复行”混有 `city of oakland`、`chartered accountants` 等**跨页重复的表格地名/职业列值**，开降权有误伤风险。
+- **决定**：`boilerplate_demotion` **保持默认 `false` 不开**；候选池截断修复与离线回放脚本保留在仓库作为可复现证据。表格 `<fcel>` 列对齐问题属于后续解析端改进，本次未动索引。

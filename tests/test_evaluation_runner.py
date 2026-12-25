@@ -153,13 +153,30 @@ def test_direct_planner_uses_runtime_max_top_k_without_hardcoded_ten():
     assert plan["limits"]["context_budget_chars"] == 20000
 
 
-def test_concise_answer_instruction_uses_type_but_not_gold_value():
-    instruction = _answer_output_instruction(task())
+def test_concise_answer_instruction_never_leaks_gold_type_or_value():
+    import copy
+
+    instructions = []
+    for kind, gold in (
+        ("unanswerable", None), ("integer", 4087), ("number", 55.25),
+        ("text", "Secret Gold Phrase"), ("list", ["Alpha", "Beta"]), ("claims", ["ClaimX"]),
+    ):
+        row = copy.deepcopy(task())
+        row["answer_spec"] = {
+            **row["answer_spec"], "type": kind, "value": gold,
+            "aliases": ["UniqueAliasXYZ"] if gold is not None else [],
+        }
+        instructions.append(_answer_output_instruction(row))
+
+    # 不同金标类型（尤其 unanswerable）与金标值必须产出完全一致的 prompt，杜绝反推标签。
+    assert len(set(instructions)) == 1
+    instruction = instructions[0]
     assert "status=answered" in instruction and "Final Open" in instruction
     assert "最短充分" in instruction
     assert "不得给出确定答案、名次或唯一候选" in instruction
-    assert "HTML" not in instruction
-    assert "HyperText" not in instruction
+    assert "以“证据不足，无法确定”开头并" not in instruction
+    for leak in ("4087", "55.25", "Secret Gold Phrase", "Alpha", "ClaimX", "UniqueAliasXYZ", "证据不足时明确说明无法回答，不猜测答案"):
+        assert leak not in instruction
 
 
 def test_preflight_rejects_zero_eligible_candidates_before_model_call():

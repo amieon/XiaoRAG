@@ -179,6 +179,96 @@ def evidence_prompt_view(
     }
 
 
+ANSWER_VIEW_FILTER_MODES = ("strict", "conservative_append")
+
+
+def build_reviewer_answer_view(
+    contexts: Sequence[Mapping[str, Any]], *,
+    view_chars: int, latest_review: Mapping[str, Any] | None,
+    final_open_ids: Sequence[str] = (), has_vision_assets: bool,
+    filter_mode: str = "strict", max_extra_items: int = 8,
+) -> tuple[dict[str, Any], list[str] | None, int, dict[str, Any] | None, dict[str, Any]]:
+    """构造最终回答器的证据视图（线上 chat.py 与离线回放共用同一实现）。
+
+    - strict（默认）：reviewer=ready 且点名非空时，只保留点名证据（+ Final Open 资产证据）。
+    - conservative_append：reviewer 点名证据优先排在最前，同时允许最多 max_extra_items 条
+      当前基础视图里未点名的证据按原顺序补入剩余字符预算，避免“只点 1 条就只给看 1 条”。
+    返回 (evidence_view, answer_only_ids, final_view_chars, vision_trace, filter_trace)。
+    """
+    if filter_mode not in ANSWER_VIEW_FILTER_MODES:
+        raise ValueError("answer_view_filter_mode_invalid")
+    if type(max_extra_items) is not int or not 0 <= max_extra_items <= 50:
+        raise ValueError("answer_view_filter_max_extra_invalid")
+
+    evidence_view = evidence_prompt_view(contexts, max_chars=view_chars)
+    answer_only_ids: list[str] | None = None
+    selected_ids: list[str] = []
+    appended_ids: list[str] = []
+    applied = False
+
+    if latest_review is not None and latest_review.get("status") == "ready":
+        visible_ids = {row["evidence_id"] for row in evidence_view["evidence"]}
+        selected_ids = [
+            item for item in (latest_review.get("answer_evidence_ids") or [])
+            if isinstance(item, str) and item in visible_ids
+        ]
+        if has_vision_assets:
+            selected_ids.extend(item for item in final_open_ids if item in visible_ids)
+            selected_ids = list(dict.fromkeys(selected_ids))
+        if selected_ids:
+            answer_only_ids = selected_ids
+            if filter_mode == "conservative_append":
+                chosen = set(selected_ids)
+                for row in evidence_view["evidence"]:
+                    item = row["evidence_id"]
+                    if item not in chosen and len(appended_ids) < max_extra_items:
+                        appended_ids.append(item)
+                answer_only_ids = list(dict.fromkeys([*selected_ids, *appended_ids]))
+                # 点名证据永远排在补入证据前面；预算不足时只会省略补入项，绝不挤掉点名项。
+                build_priority = list(dict.fromkeys([*selected_ids, *final_open_ids]))
+                evidence_view = evidence_prompt_view(
+                    contexts, max_chars=view_chars,
+                    only_ids=answer_only_ids, priority_ids=build_priority,
+                )
+            else:
+                evidence_view = evidence_prompt_view(
+                    contexts, max_chars=view_chars, only_ids=answer_only_ids,
+                )
+            applied = True
+
+    final_view_chars = view_chars
+    vision_trace: dict[str, Any] | None = None
+    if has_vision_assets and final_open_ids:
+        # 图片及其 evidence_id 优先进视图，其余证据按原顺序补位。
+        final_view_chars = max(1, view_chars // 2)
+        compact_priority = (
+            list(dict.fromkeys([*final_open_ids, *selected_ids]))
+            if applied and filter_mode == "conservative_append" else list(final_open_ids)
+        )
+        evidence_view = evidence_prompt_view(
+            contexts, max_chars=final_view_chars,
+            only_ids=answer_only_ids, priority_ids=compact_priority,
+        )
+        visible_ids = {row["evidence_id"] for row in evidence_view["evidence"]}
+        vision_trace = {
+            "mode": "vision_priority_compact", "limit_chars": final_view_chars,
+            "used_chars": evidence_view["used_chars"],
+            "priority_evidence_ids": [item for item in final_open_ids if item in visible_ids],
+        }
+
+    final_ids = [row["evidence_id"] for row in evidence_view["evidence"]]
+    extra_included = [item for item in appended_ids if item in set(final_ids)]
+    filter_trace = {
+        "mode": filter_mode,
+        "applied": applied,
+        "reviewer_selected_count": len(selected_ids),
+        "extra_requested_count": len(appended_ids),
+        "extra_included_ids": extra_included,
+        "final_evidence_count": len(final_ids),
+    }
+    return evidence_view, answer_only_ids, final_view_chars, vision_trace, filter_trace
+
+
 def context_review_view(contexts: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     result = []
     for context in contexts:
