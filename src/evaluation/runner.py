@@ -232,18 +232,16 @@ def run_from_chat_result(
 
 
 def _answer_output_instruction(task: Mapping[str, Any]) -> str:
-    # 防金标泄漏：严禁读取 task["answer_spec"]（其 type 含金标 unanswerable/integer/list 标签）。
-    # 所有题型共用同一份只按“用户问题本身怎么问”约束格式的指令。
+    # 仅评测 --concise-answers 开启时注入；严禁读取 task["answer_spec"]（防金标类型/数值泄漏）。
+    # 通用拒答与 Final Open 规则已在基础 prompt 说明，这里只补评测格式契约与防猜极值约束。
+    from online.answering import EVAL_ANSWER_CONTRACT_PROMPT
+
     _ = task
     return (
-        "本次是结构化答案评测。answer_mode=answered 时，答案主体使用最短充分的原文短语、数值或名称，"
-        "按用户问题本身问的语言、数量与对象作答：问数值给数值及必需单位，问名称给原文名称，"
-        "问多个条目时给干净的 JSON 字符串数组（每项一个短名词或数值，不合并独立项、不加解释或括号注释），"
-        "不写背景、推理或替代解释。若 answer_mode=partial 因 Final Open 图片补足证据而改为 status=answered，"
-        "也必须按上述相同简洁格式输出，不要保留“平台占比为”等解释性前缀。仍须追加真实 [evidence_id] 引用。"
-        "若核心问题确实无法从现有证据与图片回答，只用一句话简短说明无法回答的原因；"
-        "禁止以“证据不足，无法确定”开头后再罗列邻近数值或候选名单。"
-        "若问题要求最大、最高、排名或完整比较，而证据未覆盖全部必要比较对象，"
+        "本次为基准评测，answer_mode=answered（含 Final Open 图片补足后改为 status=answered）时，"
+        "答案主体取最短充分的原文短语或数值，不写背景与计算过程，仍须追加真实 [evidence_id] 引用。"
+        + EVAL_ANSWER_CONTRACT_PROMPT
+        + "若问题要求最大、最高、排名或完整比较，而证据未覆盖全部必要比较对象，"
         "不得给出确定答案、名次或唯一候选，也不得把当前唯一可见候选当成第一名。"
     )
 

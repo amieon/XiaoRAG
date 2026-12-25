@@ -6,21 +6,56 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from online.answering import ANSWER_CONTRACT_PROMPT, ANSWER_SYSTEM_PROMPT, EvidenceAnswerer
+from online.answering import (
+    ANSWER_SYSTEM_PROMPT, EVAL_ANSWER_CONTRACT_PROMPT, EvidenceAnswerer,
+)
 from online.model_client import ModelCallBudget
 
 from test_online_chat import fake_client, model_response, QueueTransport
 
 
-def test_answer_contract_three_rules_are_in_system_prompt():
-    assert "语言跟随问题" in ANSWER_CONTRACT_PROMPT
-    assert "英文问题必须用英文回答" in ANSWER_CONTRACT_PROMPT
-    assert "JSON 字符串数组" in ANSWER_CONTRACT_PROMPT
-    assert "不得把多个独立条目合并" in ANSWER_CONTRACT_PROMPT
-    assert "禁止自矛盾脏拒答" in ANSWER_CONTRACT_PROMPT
-    assert ANSWER_CONTRACT_PROMPT in ANSWER_SYSTEM_PROMPT
-    # 旧的 partial 强制写出部分取值的指令不得回流。
+def test_default_system_prompt_is_natural_for_human_chat_not_eval_only():
+    # 默认面向人的对话 prompt：含语言跟随、干净拒答，但不含评测专属 JSON 字符串数组与评测腔。
+    assert "用用户的语言" in ANSWER_SYSTEM_PROMPT
+    assert "用一两句话清楚说明缺什么" in ANSWER_SYSTEM_PROMPT
+    assert "JSON 字符串数组" not in ANSWER_SYSTEM_PROMPT
+    assert "本次是" not in ANSWER_SYSTEM_PROMPT and "基准评测" not in ANSWER_SYSTEM_PROMPT
+    assert EVAL_ANSWER_CONTRACT_PROMPT not in ANSWER_SYSTEM_PROMPT
     assert "仍必须给出并标注 evidence_id，不得只回复“证据不足”" not in ANSWER_SYSTEM_PROMPT
+
+
+def test_eval_contract_only_injected_via_output_instruction():
+    assert "英文问题必须用英文短答案" in EVAL_ANSWER_CONTRACT_PROMPT
+    assert "JSON 字符串数组" in EVAL_ANSWER_CONTRACT_PROMPT
+    assert "禁止输出对象/字典数组" in EVAL_ANSWER_CONTRACT_PROMPT
+    assert "B —" in EVAL_ANSWER_CONTRACT_PROMPT  # 禁止选项字母前缀的示例
+    assert "下级部门/科室后缀" in EVAL_ANSWER_CONTRACT_PROMPT
+
+    # 默认对话回答器不注入评测契约；传入 output_instruction（评测开关）时才注入。
+    t_default = QueueTransport(model_response({
+        "schema_version": "chat-answer.v1", "status": "answered",
+        "answer": "44.0% [ev_a]", "evidence_ids": ["ev_a"],
+    }))
+    EvidenceAnswerer(fake_client(t_default)).answer(
+        "LinkedIn 占比多少？", {"evidence": [{"evidence_id": "ev_a", "text": "LinkedIn 44%"}]},
+        answer_mode="answered", gaps=[], budget=ModelCallBudget(),
+    )
+    prompt_default = t_default.payloads[0]["messages"][0]["content"]
+    assert "评测输出契约" not in prompt_default and "JSON 字符串数组" not in prompt_default
+
+    t_eval = QueueTransport(model_response({
+        "schema_version": "chat-answer.v1", "status": "answered",
+        "answer": "44.0% [ev_a]", "evidence_ids": ["ev_a"],
+    }))
+    from evaluation.runner import _answer_output_instruction
+    EvidenceAnswerer(
+        fake_client(t_eval), output_instruction=_answer_output_instruction({"answer_spec": {"type": "unanswerable"}}),
+    ).answer(
+        "LinkedIn 占比多少？", {"evidence": [{"evidence_id": "ev_a", "text": "LinkedIn 44%"}]},
+        answer_mode="answered", gaps=[], budget=ModelCallBudget(),
+    )
+    prompt_eval = t_eval.payloads[0]["messages"][0]["content"]
+    assert EVAL_ANSWER_CONTRACT_PROMPT in prompt_eval
 
 
 def test_partial_answerer_prompt_prioritizes_direct_answer_and_clean_refusal():
@@ -37,7 +72,6 @@ def test_partial_answerer_prompt_prioritizes_direct_answer_and_clean_refusal():
     )
     assert result["status"] == "partial"
     system_prompt = transport.payloads[0]["messages"][0]["content"]
-    assert "不代表本题必然无法回答" in system_prompt
-    assert "严禁以“证据不足”“无法确定”等拒答措辞开头或收尾" in system_prompt
-    assert "不要额外罗列容易误导的邻近数值、百分比或候选名单" in system_prompt
-    assert "干净 JSON 字符串数组" in system_prompt or "干净的 JSON 字符串数组" in system_prompt
+    assert "不等于本题答不了" in system_prompt
+    assert "用一两句话清楚说明缺什么" in system_prompt
+    assert "不要顺带堆砌无关数值或候选名单" in system_prompt

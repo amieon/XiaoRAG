@@ -120,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--concise-answers", action="store_true",
-        help="按用户问题本身的问法输出简洁答案；不读取 answer_spec 金标字段",
+        help="开启评测专用简洁结构化答案契约（默认关闭，日常自然语言对话不注入）；不读取 answer_spec 金标字段",
     )
     return parser
 

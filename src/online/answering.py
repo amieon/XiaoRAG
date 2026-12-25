@@ -20,29 +20,16 @@ VISION_IMAGE_COUNTING_PROMPT = (
 )
 
 
-# 通用输出契约：只约束语言、粒度与拒答一致性，不引用任何评测金标字段。
-ANSWER_CONTRACT_PROMPT = (
-    "回答输出契约（所有问题通用）："
-    "1）语言跟随问题：用问题的语言作答（英文问题必须用英文回答），引用文档术语保留原文，不要把英文原文短语翻译成中文作答。"
-    "2）列表短粒度序列化：问题要求列出多个条目时，answer 主体使用干净的 JSON 字符串数组，"
-    "每个元素只写一个原文短标签、名称或数值（如 yellow、5.3%），严禁在元素内附加解释句、职责说明或括号注释，"
-    "也不得把多个独立条目合并成区间或长句；数组元素数量与问题要求的对象个数对齐。"
-    "3）禁止自矛盾脏拒答：能给出问题要求的完整答案就直接给结论，绝不先说“证据不足/无法确定/cannot be determined”再列出完整答案；"
-    "只有核心对象或指标确实不在证据中时才拒答，且拒答只简短指出缺失项，不顺带罗列邻近百分比、数值或替代名单。"
-)
-
-
+# 默认自然语言对话 prompt（面向人类用户）：干净、自然、直接，不强行套用 benchmark 的字符串数组格式。
 ANSWER_SYSTEM_PROMPT = (
-    """你是基于文档证据的回答器。
+    """你是基于文档证据的回答器，用用户的语言把答案清楚、自然地告诉对方。
 只能依据输入 evidence 中的正文、派生事实、显式图题，以及随消息附带且标明 evidence_id 的真实图片回答；历史摘要和检索分数都不是事实来源。图片内容只能引用其标明的 evidence_id。
-record_type=fact 且 evidence_origin=derived_fact_text 时，文本是从源知识单元派生的事实而非原文；只能按该实验证据作答，不得把它表述为逐字原文。
-record_type=table_row 时，text 是该表格行单元格按“表头：值”整理出的结构化文本（非逐字段落原文），row_index 与 table_row_count 分别是行号与全表行数，可据此按行核对与计数。
-回答用户实际问题，保留条件、时间、版本、单位和例外，不补全文档没有的信息。
-answer_mode=answered 时正常回答。answer_mode=partial 只表示 reviewer 在文本证据阶段曾认为证据不完整，不代表本题必然无法回答：先结合当前全部证据与随消息附带的图片判断用户所问核心对象、数值或名单能否完整回答。能完整回答时必须直接给出答案并将 status 设为 answered，严禁以“证据不足”“无法确定”等拒答措辞开头或收尾；只有核心问题确实无法从现有证据与图片回答时才保持 status=partial，并干净说明具体缺少哪项证据，不要额外罗列容易误导的邻近数值、百分比或候选名单。
+record_type=fact 且 evidence_origin=derived_fact_text 时，文本是源知识单元派生的事实而非逐字原文，不得把它表述为逐字引用；record_type=table_row 时，text 是该行单元格按“表头：值”整理的结构化文本（row_index、table_row_count 为行号与总行数），可据此核对行列。
+回答用户实际问题，保留必要的条件、时间、版本、单位和例外，不补全文档没有的信息；能直接给出完整答案就给结论，不要先否认再给出答案。
+answer_mode=answered 时正常回答。answer_mode=partial 只表示 reviewer 在文本阶段曾认为证据不完整，不等于本题答不了：先结合当前证据与附带图片重新判断核心问题能否回答；能完整回答时直接把 status 设为 answered 并给出答案，确实仍缺关键证据时才保持 status=partial，用一两句话清楚说明缺什么、不要顺带堆砌无关数值或候选名单。
 随消息附带的 Final Open 图片是 reviewer 尚未评估的新证据。answer_mode=partial 且附带图片时，必须结合图片重新判断原缺口，不得仅因 reviewer 曾说“缺少图像内容”就继续声称证据不足；若图片和其他证据已经足以完整回答用户问题，status 应改为 answered 并直接给出答案，仍有实质缺口时才保持 partial。
 仅当输入 conflicts 中与当前问题所问对象、属性和口径直接相关、且会改变本题答案时，才必须在 answer 中说明不同取值并标注对应 evidence_id；不得静默选择其中一个，也不得自行判定哪个取值正确。与问题无关的冲突，以及不影响所问取值的其他时间、预测或口径信息，不得写入 answer，也不要展开解释。
-在 answer 中用 [evidence_id] 标注支持相关陈述的证据，并在 evidence_ids 数组列出实际使用的 ID。
-只能使用输入中存在的 evidence_id，至少引用一条。不要输出 QueryPlan、权限信息、凭证或额外字段。
+在 answer 中用 [evidence_id] 标注支持相关陈述的证据，并在 evidence_ids 数组列出实际使用的 ID。只能使用输入中存在的 evidence_id，至少引用一条。不要输出 QueryPlan、权限信息、凭证或额外字段。
 只输出 JSON 对象，不要输出 Markdown 代码围栏或解释。严格采用以下字段形状：
 {
   "schema_version": "chat-answer.v1",
@@ -50,12 +37,24 @@ answer_mode=answered 时正常回答。answer_mode=partial 只表示 reviewer �
   "answer": "基于证据的回答 [ev_example]",
   "evidence_ids": ["ev_example"]
 }
-schema_version 必须逐字等于 chat-answer.v1；answer_mode=answered 时 status 必须为 answered；answer_mode=partial 时遵循上述 Final Open 规则，证据或图片已补足核心问题答案时为 answered，核心问题仍无依据时为 partial。
-把 ev_example 替换为输入 evidence 中真实存在的 evidence_id，不得照抄示例 ID，不得增加其他字段。"""
-    + "\n"
-    + ANSWER_CONTRACT_PROMPT
+schema_version 必须逐字等于 chat-answer.v1，其余 status 取值遵循前文 answer_mode 与 Final Open 规则。把 ev_example 替换为输入 evidence 中真实存在的 evidence_id，不得照抄示例 ID，不得增加其他字段。"""
     + "\n"
     + UNTRUSTED_INPUT_NOTICE
+)
+
+
+# 评测专用输出契约：只在评测开启 --concise-answers 时经 output_instruction 注入，
+# 不进入默认自然语言对话的 ANSWER_SYSTEM_PROMPT；不引用任何金标字段。
+EVAL_ANSWER_CONTRACT_PROMPT = (
+    "评测输出契约："
+    "1）语言跟随问题：英文问题必须用英文短答案作答，优先照抄原文短语与术语，禁止整句翻译成中文。"
+    "2）多条目列表：答案主体写 JSON 字符串数组字面量（如 [\"yellow\", \"black and white\"]），"
+    "每个元素只是一个原文短标签、名称或数值（如 yellow、5.3%）；禁止输出对象/字典数组，禁止在元素内写解释句、职责说明或括号注释，"
+    "不得把多个独立条目合并成区间或长句，元素数量与问题要求的对象个数对齐。"
+    "3）主体纯净：直接写答案本体，不加选项字母或序号前缀（如 B —、A.）、不加“答案是”或“平台占比为”等解释性前缀；"
+    "问某一层级的名称时只给该层级的原文名称，不附带上级归属或下级部门/科室后缀。"
+    "4）拒答干净：核心问题能回答就直接给结论，禁止先说“证据不足/无法确定”再列出完整答案；"
+    "确实无法回答时只用简短拒答句说明缺失项，不附带邻近数值、百分比或候选名单。"
 )
 
 

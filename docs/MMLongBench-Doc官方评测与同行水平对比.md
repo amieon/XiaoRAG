@@ -622,3 +622,9 @@ v3 交叉表（v2 类似）：
 - 紧凑化本身是纯收益：**同样视图选择下平均 evidence token 减少约 60%，彻底消灭坐标/长 ID 噪声和空 text 表格行，真实预算严格达标**；同时每次模型调用的输入 token 显著下降（审稿器重试与回答器都受益），直接降低后续跑批成本。
 - 由于现在按真实 JSON 体积记账，默认 `strict` 在 1 万字符看图紧凑预算里能额外容纳的未点名证据变少（保留率 52/61 → 50/61）；搭配 `--answer-view-filter-mode conservative_append --answer-view-filter-max-extra 8` 后，Context 组保留率回到 **95.08%（≥95% 任务书线）**、金标页全齐升到 66/79，且平均 token 仍比旧版省 43%。继续加到 10/12 条只增加噪声、保留率不再涨，因此 8 条是最优点。
 - 注意：上文 §10.2 表格是在旧预算记账下回放的（当时 8 条为 59/61、69/79），上线采用真实预算后应以本节表格（8 条为 58/61、66/79）为准。是否默认开启 `conservative_append`，留待下一次干净 prompt 小批/全量在线实验验证答对率后决定。
+
+### 10.5 提示词整洁化：日常自然对话 prompt 与评测格式契约彻底分离
+
+- 定位区分：产品最终目标是与人自然语言交流，默认 `ANSWER_SYSTEM_PROMPT` 面向人类对话，只保留通用好习惯（用用户的语言自然作答、结论清晰、引用真实证据、能答就直答不“先说不知道又列答案”、真缺信息干净说明缺什么），不再强制“answer 主体写 JSON 字符串数组”等 benchmark 格式。
+- 评测契约独立：新 `EVAL_ANSWER_CONTRACT_PROMPT`（英文短答照抄原文、JSON 字符串数组禁对象数组、主体不加选项字母/引出前缀、机构名称不带下级部门后缀、拒答干净不带邻近数值）**只在评测开启 `--concise-answers` 时**通过 `EvidenceAnswerer.output_instruction` 注入；默认 `output_instruction` 为空时不注入。`_answer_output_instruction` 同时精简掉与基础 prompt 重复的拒答说明。
+- 因此评估历史或新跑结果时需注意口径：`concise_answers=true` 是“面向官方抽取器的评测输出模式”，产品默认对话则是自然语言风格；两套 prompt 都严禁读取 `answer_spec` 金标字段。
