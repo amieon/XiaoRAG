@@ -192,8 +192,13 @@ def test_prompt_view_drops_conflicts_whose_evidence_was_cut_by_budget():
             evidence_source="knowledge_units",
         )["conflicts"],
     }
-    # 预算只够保留一条证据：冲突无法被完整引用，必须从提示中移除。
-    view = evidence_prompt_view([context], max_chars=len("当前版本：2"))
+    # 预算只够保留一条紧凑模型证据（按真实 JSON 字符成本计）：冲突无法被完整引用，必须从提示中移除。
+    import json
+    from online.context_views import model_evidence_row
+
+    probe = evidence_prompt_view([context], max_chars=10000)
+    one_cost = len(json.dumps(model_evidence_row(probe["evidence"][0]), ensure_ascii=False)) + 2
+    view = evidence_prompt_view([context], max_chars=one_cost)
     assert [row["evidence_id"] for row in view["evidence"]] == ["ev_a"]
     assert view["conflicts"] == []
     assert view["omitted_evidence_ids"] == ["ev_b"]

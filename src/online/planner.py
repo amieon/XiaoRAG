@@ -5,7 +5,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from .context_views import context_review_view
+from .context_views import context_review_view, model_evidence_view
 from .model_client import ModelCallBudget, OpenAICompatibleChatClient, complete_json
 from .planning import TASK_TYPES, canonical_plan_json, validate_query_plan
 from .prompt_guards import UNTRUSTED_INPUT_NOTICE
@@ -380,7 +380,7 @@ class EvidenceReviewer:
             payload={
                 "question": question,
                 "contexts": context_review_view(contexts),
-                "evidence": deepcopy(evidence_view),
+                "evidence": model_evidence_view(evidence_view),
                 "previous_reviews": deepcopy(list(previous_reviews)),
             },
             validator=validate_evidence_review, budget=budget,

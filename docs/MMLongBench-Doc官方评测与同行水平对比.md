@@ -594,3 +594,31 @@ v3 交叉表（v2 类似）：
   - 首次检索 Top-10 单元列表仅 **5/116** 题发生变化；
   - 根因：① v3 当前 bge-m3 索引下 `000225`、`000227` 首轮 Top-10 页召回本来就已经是 2/2 全中（早期脚注抢位问题在当前索引上已不存在于页级指标）；② `_query_mentions_footer` 对问题点名调查全名的 query 有意豁免降权；③ `learn_boilerplate_lines` 学到的“跨页重复行”混有 `city of oakland`、`chartered accountants` 等**跨页重复的表格地名/职业列值**，开降权有误伤风险。
 - **决定**：`boilerplate_demotion` **保持默认 `false` 不开**；候选池截断修复与离线回放脚本保留在仓库作为可复现证据。表格 `<fcel>` 列对齐问题属于后续解析端改进，本次未动索引。
+
+### 10.4 第一梯队：回答器/审稿器证据视图紧凑化与真实预算记账（2026-12-26 第二轮追加）
+
+> 口径纠正说明：本节之前对话中提到的“106/116 题实际发送超过 2 万字符、平均虚胖 7.63 倍”，实测对象是**进入审稿器过滤和看图紧凑分支之前的候选大视图**；本节正式对比按 v3 **最终进入回答器的路径**重建旧载荷，以此为准。
+
+**问题根因（0 API 实测 v3 产物）**
+1. `service.py` 物化证据时只对 `asset` 保留 `search_text`，把 `table_row` 的 `search_text`（索引侧原本已由 `render_row_text` 生成“表头：值”文本）置为 `None`，而 `body_text` 按设计为空 → `evidence_prompt_view` 导出的 `table_row` 行 **`text` 字段 100% 为空**（1616/1616），模型得在嵌套 `table_row.cells` 字典里捞文字。
+2. 旧 `evidence_prompt_view` 预算只按 `len(context_prefix) + len(text)` 记账，漏算了 JSON 字段名、`source_refs`（bbox/polygon 坐标，占模型载荷约 27%）、`unit_id`/`parent_id` 长内部 ID 等体积。进入最终回答器的旧富 JSON 实测：平均 **14,825 字符 / 6,505 tokens**（本地 bge-m3 tokenizer 实测），仍有 **33/116** 题超过 20,000 字符（最大单题 evidence JSON 达 14,222 tokens），并送出 **761 条 `text` 为空的表格行**。
+
+**改法（内部富视图不动，只在模型请求边界紧凑化 + 真实预算记账）**
+- `context_views.py` 新增 `model_evidence_row` / `model_evidence_view`：只导出 `evidence_id`、`text`、`page_numbers`、`record_type`、非默认 `evidence_origin`、`title_path`、`retrieval_mode`/`full_scan_kind`（审稿 prompt 引用）以及表格行的 `row_index`/`table_row_count`；剔除 `source_refs` 坐标、`unit_id`/`parent_id` 长内部 ID、嵌套 `table_row` 大字典与 `omitted_evidence_ids` 审计列表。内部级联、页面交付、SLIDERS 继续读富视图和原始 `contexts`，完全不受影响。
+- 表格行 `text` 用 `_table_row_display_text` 按“表头：值”规则重新渲染（与索引 `render_row_text` 口径一致，换行规整为空格），并在 `ANSWER_SYSTEM_PROMPT` 加一句字段说明。
+- `evidence_prompt_view` 的 `cost` 改为 `len(json.dumps(model_evidence_row(item), ensure_ascii=False)) + 2`（含 JSON 键名与转义的真实成本），保证紧凑后的 `evidence` 数组序列化长度 `<= max_chars`（有单测断言该不变量）。
+- `answering.py` 与 `planner.py`（审稿器）发往模型的 `evidence` 载荷统一经 `model_evidence_view` 紧凑化；内部 `chat.py` 在最终裁剪后写 `answer_view_evidence_ids` 并以其作为引用白名单，线上引用契约自洽。引用校验逻辑（`validate_chat_answer` 只认 `evidence_id`）无需任何改动。
+
+**离线实测对比（`scripts/eval/measure_view_compaction.py`，116 题全量，bge-m3 tokenizer 实测，0 API）**
+产物 `outputs/eval/view-compaction-measurement-v2/summary.json`：
+
+| 方案 | 平均 evidence 条目 | 平均 JSON 字符 | 超 2 万字符题数 | 平均 evidence token | 116 题 evidence 总 token | 空 text 表格行 | 可评 79 题 Context 组保留率 | 金标页全齐 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `old_rich`（v3 旧实际载荷） | 18.09 | 14,825 | 33 | **6,505** | **754,594** | 761 | 52/61 = 85.25% | 61/79 |
+| `new_strict_compact`（默认新行为） | 13.32 | 6,372 | **0** | **2,592（-60.2%）** | **300,629（-60.2%）** | **0** | 50/61 = 81.97% | 58/79 |
+| `new_append8_compact`（配 `conservative_append` 8 条） | 18.10 | 9,570 | **0** | **3,731（-42.6%）** | **432,751（-42.6%）** | **0** | **58/61 = 95.08%（达标 ≥95%）** | **66/79** |
+
+**结论与后续建议**
+- 紧凑化本身是纯收益：**同样视图选择下平均 evidence token 减少约 60%，彻底消灭坐标/长 ID 噪声和空 text 表格行，真实预算严格达标**；同时每次模型调用的输入 token 显著下降（审稿器重试与回答器都受益），直接降低后续跑批成本。
+- 由于现在按真实 JSON 体积记账，默认 `strict` 在 1 万字符看图紧凑预算里能额外容纳的未点名证据变少（保留率 52/61 → 50/61）；搭配 `--answer-view-filter-mode conservative_append --answer-view-filter-max-extra 8` 后，Context 组保留率回到 **95.08%（≥95% 任务书线）**、金标页全齐升到 66/79，且平均 token 仍比旧版省 43%。继续加到 10/12 条只增加噪声、保留率不再涨，因此 8 条是最优点。
+- 注意：上文 §10.2 表格是在旧预算记账下回放的（当时 8 条为 59/61、69/79），上线采用真实预算后应以本节表格（8 条为 58/61、66/79）为准。是否默认开启 `conservative_append`，留待下一次干净 prompt 小批/全量在线实验验证答对率后决定。

@@ -509,12 +509,13 @@ def test_evidence_prompt_view_prioritizes_final_open_without_bypassing_only_ids(
             {"evidence_id": "ev_open", "body_text": "图片资产", "context_prefix": ""},
         ],
     }
-    view = evidence_prompt_view([context], max_chars=20, priority_ids=["ev_open"])
+    # 预算按紧凑模型 JSON 真实字符数计费（含字段名与括号），60 字符够放 1 条短证据、放不下长证据。
+    view = evidence_prompt_view([context], max_chars=65, priority_ids=["ev_open"])
     assert [row["evidence_id"] for row in view["evidence"]] == ["ev_open"]
     assert view["omitted_evidence_ids"] == ["ev_long"]
 
     restricted = evidence_prompt_view(
-        [context], max_chars=100, only_ids=["ev_long"], priority_ids=["ev_open"],
+        [context], max_chars=200, only_ids=["ev_long"], priority_ids=["ev_open"],
     )
     assert [row["evidence_id"] for row in restricted["evidence"]] == ["ev_long"]
 

@@ -48,16 +48,16 @@ def test_conservative_append_prioritizes_selected_and_caps_extra_items():
     assert len(trace["extra_included_ids"]) == 4
     assert "ev_17" in (only_ids or [])
     # 字符预算不够装下全部补入项时，补入项可以被省略，但点名项绝不能被挤掉。
-    # 选 ev_3 保证它在基础视图（180 字符能装约 7 条）内可见，而 max_extra=20 会明显超预算。
-    review_tight = {"status": "ready", "answer_evidence_ids": ["ev_3"]}
+    # 选基础视图里靠后的 ev_1（170 字符紧凑预算约装前 2 条），验证优先级保护的是点名项而非靠后顺序。
+    review_tight = {"status": "ready", "answer_evidence_ids": ["ev_1"]}
     tight_view, _o, _c, _v, _t = build_reviewer_answer_view(
-        _contexts(30), view_chars=180, latest_review=review_tight,
+        _contexts(30), view_chars=170, latest_review=review_tight,
         final_open_ids=[], has_vision_assets=False,
         filter_mode="conservative_append", max_extra_items=20,
     )
     tight_ids = {row["evidence_id"] for row in tight_view["evidence"]}
-    assert "ev_3" in tight_ids
-    assert tight_view["used_chars"] <= 180
+    assert "ev_1" in tight_ids
+    assert tight_view["used_chars"] <= 170
 
 
 def test_non_ready_review_keeps_full_view_in_both_modes():

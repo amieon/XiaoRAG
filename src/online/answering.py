@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping, Sequence
 
+from .context_views import model_evidence_view
 from .model_client import ModelCallBudget, OpenAICompatibleChatClient, complete_json
 from .prompt_guards import UNTRUSTED_INPUT_NOTICE
 
@@ -35,6 +36,7 @@ ANSWER_SYSTEM_PROMPT = (
     """你是基于文档证据的回答器。
 只能依据输入 evidence 中的正文、派生事实、显式图题，以及随消息附带且标明 evidence_id 的真实图片回答；历史摘要和检索分数都不是事实来源。图片内容只能引用其标明的 evidence_id。
 record_type=fact 且 evidence_origin=derived_fact_text 时，文本是从源知识单元派生的事实而非原文；只能按该实验证据作答，不得把它表述为逐字原文。
+record_type=table_row 时，text 是该表格行单元格按“表头：值”整理出的结构化文本（非逐字段落原文），row_index 与 table_row_count 分别是行号与全表行数，可据此按行核对与计数。
 回答用户实际问题，保留条件、时间、版本、单位和例外，不补全文档没有的信息。
 answer_mode=answered 时正常回答。answer_mode=partial 只表示 reviewer 在文本证据阶段曾认为证据不完整，不代表本题必然无法回答：先结合当前全部证据与随消息附带的图片判断用户所问核心对象、数值或名单能否完整回答。能完整回答时必须直接给出答案并将 status 设为 answered，严禁以“证据不足”“无法确定”等拒答措辞开头或收尾；只有核心问题确实无法从现有证据与图片回答时才保持 status=partial，并干净说明具体缺少哪项证据，不要额外罗列容易误导的邻近数值、百分比或候选名单。
 随消息附带的 Final Open 图片是 reviewer 尚未评估的新证据。answer_mode=partial 且附带图片时，必须结合图片重新判断原缺口，不得仅因 reviewer 曾说“缺少图像内容”就继续声称证据不足；若图片和其他证据已经足以完整回答用户问题，status 应改为 answered 并直接给出答案，仍有实质缺口时才保持 partial。
@@ -133,7 +135,7 @@ class EvidenceAnswerer:
                 "不要因附带整页而强行使用无关信息。答案仍只能引用当前 evidence 中真实存在的 evidence_id。"
             )
         evidence_prompt = {
-            key: value for key, value in evidence_view.items()
+            key: value for key, value in model_evidence_view(evidence_view).items()
             if key not in {"evidence_synthesis", "answer_context_page_delivery"}
         }
         payload: dict[str, Any] = {

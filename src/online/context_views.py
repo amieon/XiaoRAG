@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from typing import Any, Iterable, Mapping, Sequence
 
 
@@ -131,12 +132,8 @@ def evidence_prompt_view(
             continue
         text = row.get("body_text") or row.get("search_text") or ""
         prefix = row.get("context_prefix") or ""
-        cost = len(prefix) + len(text)
-        if used + cost > max_chars:
-            omitted.add(evidence_id)
-            continue
         prompt_refs, omitted_ref_count = _prompt_source_refs(row.get("source_refs"))
-        selected[evidence_id] = {
+        candidate = {
             "evidence_id": evidence_id,
             "document_id": row.get("document_id"),
             "unit_id": row.get("unit_id"),
@@ -160,13 +157,19 @@ def evidence_prompt_view(
         }
         retrieval = row.get("retrieval") if isinstance(row.get("retrieval"), Mapping) else {}
         if isinstance(retrieval.get("mode"), str) and retrieval["mode"]:
-            selected[evidence_id]["retrieval_mode"] = retrieval["mode"]
+            candidate["retrieval_mode"] = retrieval["mode"]
         if isinstance(retrieval.get("full_scan_kind"), str) and retrieval["full_scan_kind"]:
-            selected[evidence_id]["full_scan_kind"] = retrieval["full_scan_kind"]
+            candidate["full_scan_kind"] = retrieval["full_scan_kind"]
         if row.get("record_type") == "table_row":
-            # 表格行需要把表头与单元格结构一并给模型，否则无法核对行列定位。
-            selected[evidence_id]["table_row"] = deepcopy(row.get("table_row") or {})
-            selected[evidence_id]["derivation"] = row.get("derivation")
+            candidate["table_row"] = deepcopy(row.get("table_row") or {})
+            candidate["derivation"] = row.get("derivation")
+        # 真实预算记账：按最终发给模型的紧凑 JSON 字符数（含键名、标点与转义）计费，
+        # 而不是只记 text 长度导致表格行/坐标元数据把实际载荷撑到预算的 7～25 倍。
+        cost = len(json.dumps(model_evidence_row(candidate), ensure_ascii=False)) + 2
+        if used + cost > max_chars:
+            omitted.add(evidence_id)
+            continue
+        selected[evidence_id] = candidate
         used += cost
     return {
         "evidence_source": evidence_source,
@@ -176,6 +179,82 @@ def evidence_prompt_view(
         "omitted_evidence_ids": sorted(omitted),
         "conflicts": _visible_conflicts(contexts, set(selected)),
         "conflict_policy": "retain_all_values_no_silent_selection",
+    }
+
+
+def _table_row_display_text(table_row: Mapping[str, Any]) -> str:
+    """把 table_row.cells 按“表头：值”渲染成单行可读文本（与索引侧 render_row_text 口径一致）。"""
+    headers: dict[int, str] = {}
+    for header in table_row.get("headers") or []:
+        if isinstance(header, Mapping) and type(header.get("col_index")) is int and isinstance(header.get("text"), str):
+            headers[header["col_index"]] = header["text"].strip()
+    cells = [
+        cell for cell in (table_row.get("cells") or []) if isinstance(cell, Mapping)
+    ]
+    cells.sort(key=lambda c: c.get("col_index") if type(c.get("col_index")) is int else 0)
+    parts: list[str] = []
+    for cell in cells:
+        raw_text = cell.get("text")
+        if not isinstance(raw_text, str):
+            continue
+        value = " ".join(raw_text.split())
+        if not value:
+            continue
+        col = cell.get("col_index") if type(cell.get("col_index")) is int else 0
+        label = headers.get(col, "") or f"第{col + 1}列"
+        parts.append(f"{label}：{value}")
+    return "；".join(parts)
+
+
+def model_evidence_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """把富视图行转换为真正发给模型的紧凑 JSON 行（内部消费仍用富视图，不丢字段）。
+
+    - 去掉模型用不上的 bbox/polygon 坐标、超长内部 unit_id/parent_id、嵌套 table_row 大字典；
+    - 表格行把 cells 渲染成可读的“表头：值”文本放进 text，并附 row_index/table_row_count 供对齐计数；
+    - 保留引用与 prompt 明确引用的字段：evidence_id、text、page_numbers、record_type、
+      非默认 evidence_origin、title_path 以及 full_scan 的 retrieval_mode/full_scan_kind。
+    """
+    record_type = row.get("record_type")
+    text = row.get("text") or ""
+    out: dict[str, Any] = {"evidence_id": row.get("evidence_id")}
+    if record_type:
+        out["record_type"] = record_type
+    origin = row.get("evidence_origin")
+    if isinstance(origin, str) and origin and origin != "original_document_text":
+        out["evidence_origin"] = origin
+    if record_type == "table_row" and isinstance(row.get("table_row"), Mapping):
+        tr = row["table_row"]
+        rendered = _table_row_display_text(tr)
+        if rendered:
+            text = rendered
+        if type(tr.get("row_index")) is int:
+            out["row_index"] = tr["row_index"]
+        if type(tr.get("table_row_count")) is int:
+            out["table_row_count"] = tr["table_row_count"]
+    out["text"] = text
+    pages = row.get("page_numbers")
+    if isinstance(pages, list) and pages:
+        out["page_numbers"] = list(pages)
+    title_path = row.get("title_path")
+    if isinstance(title_path, list) and title_path:
+        out["title_path"] = list(title_path)
+    for key in ("retrieval_mode", "full_scan_kind"):
+        value = row.get(key)
+        if isinstance(value, str) and value:
+            out[key] = value
+    return out
+
+
+def model_evidence_view(view: Mapping[str, Any]) -> dict[str, Any]:
+    """把富 evidence_view 转为发给模型的紧凑视图（去掉 omitted_evidence_ids 等内部审计列表）。"""
+    return {
+        "evidence_source": view.get("evidence_source", "knowledge_units"),
+        "evidence": [
+            model_evidence_row(row) for row in (view.get("evidence") or [])
+            if isinstance(row, Mapping)
+        ],
+        "conflicts": deepcopy(view.get("conflicts") or []),
+        "conflict_policy": view.get("conflict_policy", "retain_all_values_no_silent_selection"),
     }
 
 
@@ -232,18 +311,19 @@ def build_reviewer_answer_view(
                 )
             else:
                 evidence_view = evidence_prompt_view(
-                    contexts, max_chars=view_chars, only_ids=answer_only_ids,
+                    contexts, max_chars=view_chars,
+                    only_ids=answer_only_ids, priority_ids=answer_only_ids,
                 )
             applied = True
 
     final_view_chars = view_chars
     vision_trace: dict[str, Any] | None = None
     if has_vision_assets and final_open_ids:
-        # 图片及其 evidence_id 优先进视图，其余证据按原顺序补位。
+        # 图片及其 evidence_id 优先进视图，随后是 reviewer 点名证据，其余按原顺序补位。
         final_view_chars = max(1, view_chars // 2)
         compact_priority = (
             list(dict.fromkeys([*final_open_ids, *selected_ids]))
-            if applied and filter_mode == "conservative_append" else list(final_open_ids)
+            if applied else list(dict.fromkeys(final_open_ids))
         )
         evidence_view = evidence_prompt_view(
             contexts, max_chars=final_view_chars,
