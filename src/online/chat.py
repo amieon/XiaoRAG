@@ -289,10 +289,10 @@ class AdaptiveChatEngine:
             params = inspect.signature(func).parameters
         except (TypeError, ValueError):
             return dict(kwargs)
-        supports = "disable_thinking" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
-        out = dict(kwargs)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        supports = "disable_thinking" in params or has_var_kw
+        # 对不支持 VAR_KEYWORD 的替身/外部实现，过滤掉它不认识的可选参数（如 extra_instruction）。
+        out = dict(kwargs) if has_var_kw else {k: v for k, v in kwargs.items() if k in params}
         if supports:
             out["disable_thinking"] = True
         return out
@@ -724,15 +724,19 @@ class AdaptiveChatEngine:
                 gaps=answer_gaps, budget=budget, **answer_options,
             )
         except (ValueError, RuntimeError) as exc:
-            if not self._retryable_model_response_error(exc):
+            is_transient = self._retryable_model_response_error(exc)
+            is_contract = isinstance(exc, ValueError) and "chat_model_contract_validation_failed" in str(exc)
+            if not (is_transient or is_contract):
                 answer_error = exc
             else:
-                # 模型把 token 预算耗在推理（length）导致正文为空时，关思考并保留完整证据视图重试；
-                # 非 length 空正文则关思考并减半证据视图重试。重试视图中的图片/说明仍做一致性裁剪。
+                # length 空正文：关思考保完整视图；非 length 空正文：关思考减半视图；
+                # JSON/引用契约校验反复失败：关思考保留完整视图，并附直白纠错提示再试一次。
                 is_length = self._is_length_empty_error(exc)
-                retry_view_chars = view_chars if is_length else max(1, view_chars // 2)
+                is_contract_only = is_contract and not is_transient
+                retry_view_chars = view_chars if (is_length or is_contract_only) else max(1, view_chars // 2)
                 result["answer_retry_strategy"] = (
-                    "disable_thinking_keep_view" if is_length else "disable_thinking_shrink_view"
+                    "disable_thinking_contract_hint" if is_contract_only
+                    else ("disable_thinking_keep_view" if is_length else "disable_thinking_shrink_view")
                 )
                 delivery_ids = (
                     list(delivery_prompt.get("attached_delivery_evidence_ids") or [])
@@ -783,6 +787,12 @@ class AdaptiveChatEngine:
                     "answer_mode": answer_mode, "gaps": answer_gaps, "budget": budget,
                     **retry_options,
                 }
+                if is_contract_only:
+                    retry_call_kwargs["extra_instruction"] = (
+                        "重要纠错提示：上一次回答未通过引用一致性校验。请确保 answer 正文中写出的每一个 [ev_...] "
+                        "引用都真实存在于输入 evidence 中，且 evidence_ids 数组严格等于正文中出现过的全部 ev_ 编号"
+                        "（去重后一个不多一个不少，正文没引用的 ID 不要放进数组）。"
+                    )
                 try:
                     answer = self.answerer.answer(
                         question, evidence_view,
@@ -796,12 +806,19 @@ class AdaptiveChatEngine:
                     answer_mode == "partial" and answer["status"] == "answered"
                     and bool(vision_images)
                 )
-                if answer["status"] != answer_mode and not promoted_by_vision:
+                # 门控只拦截无图片支撑的上浮（partial 运行时返回 answered）；模型诚实降级为 partial 拒答允许通过。
+                unverified_promotion = (
+                    answer_mode == "partial" and answer["status"] == "answered"
+                    and not promoted_by_vision
+                )
+                if unverified_promotion:
                     raise ValueError("chat_answer_status_does_not_match_runtime_mode")
                 result.update({
                     "status": answer["status"], "answer": answer["answer"],
                     "evidence_ids": answer["evidence_ids"],
                 })
+                if answer_mode == "answered" and answer["status"] == "partial":
+                    result["answer_downgraded_from_ready"] = True
                 if promoted_by_vision:
                     # reviewer 未见过 Final Open 图片；允许回答器根据新证据解除文本阶段的 partial。
                     result["answer_promoted_from_partial"] = True

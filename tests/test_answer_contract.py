@@ -75,3 +75,67 @@ def test_partial_answerer_prompt_prioritizes_direct_answer_and_clean_refusal():
     assert "不等于本题答不了" in system_prompt
     assert "用一两句话清楚说明缺什么" in system_prompt
     assert "不要顺带堆砌无关数值或候选名单" in system_prompt
+
+
+def test_engine_allows_model_honest_downgrade_to_partial_on_ready_runtime():
+    from test_online_chat import FakeSession, StubPlanner, StubReviewer, make_engine, make_plan, review, text_unit
+
+    class HonestRefusalAnswerer:
+        def answer(self, question, evidence_view, *, answer_mode, gaps, budget, images=()):
+            eid = evidence_view["evidence"][0]["evidence_id"]
+            return {
+                "schema_version": "chat-answer.v1", "status": "partial",
+                "answer": f"现有证据没有该机构的地址 [{eid}]", "evidence_ids": [eid],
+            }
+
+    engine = make_engine(
+        FakeSession([text_unit("u1", "正文")]), StubPlanner(make_plan()),
+        StubReviewer(review("ready")), HonestRefusalAnswerer(),
+    )
+    result = engine.run_turn("某机构地址是多少？", {})
+    assert result["status"] == "partial"
+    assert result.get("error") is None
+    assert result.get("answer_downgraded_from_ready") is True
+    assert "现有证据没有该机构的地址" in result["answer"]
+
+
+def test_citation_mismatch_contract_slip_recovers_via_one_outer_retry():
+    import json
+    from test_online_chat import FakeSession, StubPlanner, StubReviewer, make_engine, make_plan, review, text_unit, model_response, fake_client
+
+    class MismatchThenOkTransport:
+        def __init__(self):
+            self.payloads = []
+            self.eid = None
+
+        def __call__(self, payload):
+            self.payloads.append(payload)
+            if self.eid is None:
+                user_text = payload["messages"][1]["content"]
+                self.eid = json.loads(user_text)["evidence"]["evidence"][0]["evidence_id"]
+            eid = self.eid
+            if len(self.payloads) <= 2:
+                # complete_json 内部首次 + 1 次纠错都故意漏写正文引用，触发 must_match
+                return model_response({
+                    "schema_version": "chat-answer.v1", "status": "answered",
+                    "answer": "没有标注引用", "evidence_ids": [eid],
+                })
+            return model_response({
+                "schema_version": "chat-answer.v1", "status": "answered",
+                "answer": f"恢复答案 [{eid}]", "evidence_ids": [eid],
+            })
+
+    transport = MismatchThenOkTransport()
+    answerer = EvidenceAnswerer(fake_client(transport))
+    engine = make_engine(
+        FakeSession([text_unit("u1", "正文")]), StubPlanner(make_plan()),
+        StubReviewer(review("ready")), answerer,
+    )
+    result = engine.run_turn("问题", {})
+    assert result["status"] == "answered"
+    assert result.get("error") is None
+    assert result.get("answer_retry_count") == 1
+    assert result.get("answer_retry_strategy") == "disable_thinking_contract_hint"
+    assert len(transport.payloads) == 3
+    assert "重要纠错提示" in transport.payloads[-1]["messages"][0]["content"]
+    assert "千分位逗号" in EVAL_ANSWER_CONTRACT_PROMPT

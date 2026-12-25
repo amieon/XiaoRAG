@@ -628,3 +628,33 @@ v3 交叉表（v2 类似）：
 - 定位区分：产品最终目标是与人自然语言交流，默认 `ANSWER_SYSTEM_PROMPT` 面向人类对话，只保留通用好习惯（用用户的语言自然作答、结论清晰、引用真实证据、能答就直答不“先说不知道又列答案”、真缺信息干净说明缺什么），不再强制“answer 主体写 JSON 字符串数组”等 benchmark 格式。
 - 评测契约独立：新 `EVAL_ANSWER_CONTRACT_PROMPT`（英文短答照抄原文、JSON 字符串数组禁对象数组、主体不加选项字母/引出前缀、机构名称不带下级部门后缀、拒答干净不带邻近数值）**只在评测开启 `--concise-answers` 时**通过 `EvidenceAnswerer.output_instruction` 注入；默认 `output_instruction` 为空时不注入。`_answer_output_instruction` 同时精简掉与基础 prompt 重复的拒答说明。
 - 因此评估历史或新跑结果时需注意口径：`concise_answers=true` 是“面向官方抽取器的评测输出模式”，产品默认对话则是自然语言风格；两套 prompt 都严禁读取 `answer_spec` 金标字段。
+
+### 10.6 36 题干净提示词诊断实测（2026-12-26 真跑 deepseek-flash，付费约 1～2 元量级）
+
+子集由 `scripts/eval/build_clean_contract36_subset.py` 按纯规则冻结（`outputs/eval/mmlong-clean-contract36-v1/`，A/B/C 三组互斥各 12 题）；一键 Python 批跑入口 `scripts/eval/run_clean36_validation.py`（不走 `.ps1`，带断点防重扣）。主跑参数与 v3 完全一致（`answer_view_filter_mode=strict`），仅使用无泄漏评测契约 + 紧凑视图。
+
+**前后官方规则分对比（同用 `deepseek-flash` 抽取器，产物 `outputs/eval/mmlong-clean36-compare-v1/`）**
+
+| 分组 | 题数 | v3 均分 → 新均分 | 满分（v3→新） | `Not answerable`（v3→新） | 胜负 |
+|---|---:|---:|---:|---:|---:|
+| A 误拒可回答组 | 12 | 0.000 → **0.167** | 0 → **2** | 12 → **7** | 2 胜 0 负 |
+| B UNA 校准组 | 12 | 0.750 → 0.417 | 9 → 5 | 9 → 5 | 0 胜 4 负 |
+| C 格式损失组 | 12 | 0.283 → **0.365** | 0 → 0 | 1 → 1 | 1 胜 0 负 |
+
+**逐项归因（诚实拆解）**
+1. **提示词生效的直接证据**：
+   - `000399`（跨页两类人数求和）：v3 列了 4 人却说无法确定得 0 → 新版直接答 `7` 得满分；
+   - `000451`（4-shot top-5 提升）：v3 拒答得 0 → 新版计算 `82.1 vs 63.2` 给出 `18.9 percentage points`，抽取得满分；
+   - `000386`：中文翻译 + `B —` 前缀完全消失，改为英文原句，得分 **0 → 0.98**（仅差逗号后一个空格）。
+2. **B 组 4 个失分里 2 个是“挤水分”而非能力退步**：`000906`（给了电话号码曾被抽取器误抽成 `Not answerable`）与 `000220`（给了 68% 曾被误抽成 `Not answerable`）在 v3 属于抽取器宽判水分（§9.3 已标记），新版模型直接给出答案、抽取器如实抽出后判 0 分——这是口径变干净的表现。剔除这 2 分水分后，v3 在这 12 题的真实干净 UNA 原本是 **7/12**。
+3. **但 B 组另外 2 题（`000365`、`000395`）和 C 组 1 题（`000909`）是被我们自己的工程校验误伤的（非模型答错）**，导致 B 组新实测 5/12 低于真实干净基线 7/12：
+   - `000365`、`000395` 报 `chat_answer_status_does_not_match_runtime_mode`：运行时为 `answer_mode=answered`（reviewer ready），模型诚实返回 `status="partial"` 的干净英文拒答；旧 `chat.py:799` 对称门控把“向下诚实拒答”也拦截，丢弃模型回答换成兜底句，判 0 分。这两题原本在 v3 是真实判对的干净拒答。
+   - `000909` 报 `chat_answer_body_and_evidence_id_list_must_match`：正文 `[ev_...]` 引用与数组差一项，`complete_json` 内部泛化纠错两次未过，外层无重试直接兜底。
+4. **已离线修复这三处（0 API，全量测试 966 passed）**：
+   - 状态门控改为只拦截“无 Final Open 图片时从 `partial` 运行时上浮成 `answered`”的过度自信输出，允许模型诚实降级为 `partial` 拒答（记录 `answer_downgraded_from_ready`）；
+   - `must_match` 报错补充直白说明（保留错误码子串，供 `complete_json` 免费纠错轮读懂）；若仍失败，`chat.py` 增加一次关思考 + 明确纠错提示 `extra_instruction` 的外层兜底重试（`answer_retry_strategy=disable_thinking_contract_hint`），严格引用白名单与数组一致性校验本身不放松；
+   - 评测契约补“数值不加千分位逗号”（`000522` 本次答 `4,257` 与金标 `4257` 数值相同，却因官方 `Int` 评分 `int("4,257")` 异常得 0）与“列表元素不抄时间状语”（`000730` 未满分原因）两条通用细则。
+5. **仍未靠 prompt 解决的部分**：A 组其余 7 题干净拒答但官方仍 0 分（金标值不在当前检索文本/页面内，属检索与图内覆盖问题）；`000377`（财年标签 `1981-82` vs 4 个日历年标注歧义）；`000511` 模型两次都一字不差答 `Start new search`，均被 DeepSeek 抽取器误抽成 `Fail to answer`（抽取器把按钮文字当指令的老毛病，非系统缺陷）。
+
+**效率收益（本地实测 token）**
+- 同一 36 题模型总 token：**v3 为 2,449,733（100 次调用）→ 本次为 725,359（111 次调用），下降 70.4%**（调用次数微增但视图紧凑化大幅削减每次输入 token）。这直接压低了后续正式跑批的 API 成本。

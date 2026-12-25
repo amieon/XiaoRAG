@@ -47,9 +47,10 @@ schema_version 必须逐字等于 chat-answer.v1，其余 status 取值遵循前
 # 不进入默认自然语言对话的 ANSWER_SYSTEM_PROMPT；不引用任何金标字段。
 EVAL_ANSWER_CONTRACT_PROMPT = (
     "评测输出契约："
-    "1）语言跟随问题：英文问题必须用英文短答案作答，优先照抄原文短语与术语，禁止整句翻译成中文。"
+    "1）语言与数值：英文问题必须用英文短答案作答，优先照抄原文短语与术语，禁止整句翻译成中文；"
+    "整数和数值不要加千分位逗号（写 4257 不写 4,257）。"
     "2）多条目列表：答案主体写 JSON 字符串数组字面量（如 [\"yellow\", \"black and white\"]），"
-    "每个元素只是一个原文短标签、名称或数值（如 yellow、5.3%）；禁止输出对象/字典数组，禁止在元素内写解释句、职责说明或括号注释，"
+    "每个元素只是一个原文短标签、名称或数值（如 yellow、5.3%）；禁止输出对象/字典数组，禁止在元素内写解释句、职责说明、括号注释或把问题的时间状语抄进元素，"
     "不得把多个独立条目合并成区间或长句，元素数量与问题要求的对象个数对齐。"
     "3）主体纯净：直接写答案本体，不加选项字母或序号前缀（如 B —、A.）、不加“答案是”或“平台占比为”等解释性前缀；"
     "问某一层级的名称时只给该层级的原文名称，不附带上级归属或下级部门/科室后缀。"
@@ -82,7 +83,10 @@ def validate_chat_answer(value: Any, *, allowed_evidence_ids: set[str]) -> dict[
     # 数组与正文必须表达同一组引用；正文额外伪造或漏报 evidence_id 也不能通过。
     cited_ids = set(re.findall(r"\[(ev_[A-Za-z0-9_-]+)\]", answer))
     if cited_ids != set(ids):
-        raise ValueError("chat_answer_body_and_evidence_id_list_must_match")
+        raise ValueError(
+            "chat_answer_body_and_evidence_id_list_must_match"
+            "（正文中的 [ev_...] 引用与 evidence_ids 数组必须完全相同、一个不多一个不少）"
+        )
     return {
         "schema_version": CHAT_ANSWER_SCHEMA,
         "status": value["status"],
@@ -107,6 +111,7 @@ class EvidenceAnswerer:
         self, question: str, evidence_view: Mapping[str, Any], *,
         answer_mode: str, gaps: Sequence[Mapping[str, Any]], budget: ModelCallBudget,
         images: Sequence[Mapping[str, Any]] = (), disable_thinking: bool | None = None,
+        extra_instruction: str = "",
     ) -> dict[str, Any]:
         if answer_mode not in {"answered", "partial"}:
             raise ValueError("answer_mode_must_be_answered_or_partial")
@@ -152,6 +157,7 @@ class EvidenceAnswerer:
                 + synthesis_prompt
                 + delivery_prompt
                 + ("\n" + self.output_instruction if self.output_instruction else "")
+                + ("\n" + extra_instruction if extra_instruction else "")
             ),
             payload=payload,
             validator=lambda value: validate_chat_answer(value, allowed_evidence_ids=allowed_ids),
