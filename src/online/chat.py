@@ -36,6 +36,9 @@ class AdaptiveChatEngine:
         max_model_calls: int = 12, max_model_tokens: int = 30000,
         vision_asset_root: str | None = None, vision_page_root: str | None = None,
         vision_max_crops: int = 4, vision_max_pages: int = 2,
+        vision_cascade_mode: str = "off", vision_cascade_max_images: int = 8,
+        vision_cascade_max_calls: int = 10, vision_cascade_max_verifier_calls: int = 2,
+        vision_cascade_max_tokens: int = 1600, vision_cascade_unresolved: str = "partial",
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -75,6 +78,28 @@ class AdaptiveChatEngine:
         self.vision_page_root = vision_page_root
         self.vision_max_crops = vision_max_crops
         self.vision_max_pages = vision_max_pages
+        if vision_cascade_mode not in {"off", "a", "b", "d"}:
+            raise ValueError("vision_cascade_mode_invalid")
+        for value, name, minimum in (
+            (vision_cascade_max_images, "max_images", 0),
+            (vision_cascade_max_calls, "max_calls", 1),
+            (vision_cascade_max_verifier_calls, "max_verifier_calls", 0),
+            (vision_cascade_max_tokens, "max_tokens", 128),
+        ):
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"vision_cascade_{name}_invalid")
+        if vision_cascade_unresolved not in {"partial", "keep_original"}:
+            raise ValueError("vision_cascade_unresolved_invalid")
+        if vision_cascade_mode != "off" and vision_asset_root is None:
+            raise ValueError("vision_cascade_requires_vision_asset_root")
+        if vision_cascade_mode in {"a", "d"} and vision_page_root is None:
+            raise ValueError("vision_cascade_mode_requires_vision_page_root")
+        self.vision_cascade_mode = vision_cascade_mode
+        self.vision_cascade_max_images = vision_cascade_max_images
+        self.vision_cascade_max_calls = vision_cascade_max_calls
+        self.vision_cascade_max_verifier_calls = vision_cascade_max_verifier_calls
+        self.vision_cascade_max_tokens = vision_cascade_max_tokens
+        self.vision_cascade_unresolved = vision_cascade_unresolved
 
     def _budget(self) -> ModelCallBudget:
         return ModelCallBudget(max_calls=self.max_model_calls, max_tokens=self.max_model_tokens)
@@ -89,6 +114,35 @@ class AdaptiveChatEngine:
             image_estimate = (self.vision_max_crops + self.vision_max_pages) * 1024
         # 保留回答所需空间，但不给普通阶段设置超过总预算三分之一的硬约束。
         return min(answer_max_tokens + text_estimate + image_estimate, budget.max_tokens // 3)
+
+    def _run_cascade(
+        self, *, result: Mapping[str, Any], question: str, contexts: list[Mapping[str, Any]],
+        evidence_view: Mapping[str, Any], final_open_ids: list[str], answer_mode: str,
+        budget: ModelCallBudget,
+    ) -> dict[str, Any]:
+        from .visual_cascade import apply_visual_cascade
+        client = getattr(self.answerer, "client", None) or getattr(self.planner, "client", None)
+        return apply_visual_cascade(
+            result=result, question=question, contexts=contexts,
+            evidence_view=evidence_view, final_open_ids=final_open_ids,
+            answer_mode=answer_mode, budget=budget, service=self.service,
+            principals=self.principals, vision_asset_root=self.vision_asset_root,
+            vision_page_root=self.vision_page_root, client=client,
+            response_format=getattr(self.answerer, "response_format", True),
+            mode=self.vision_cascade_mode,
+            max_images=self.vision_cascade_max_images,
+            max_local_calls=self.vision_cascade_max_calls,
+            max_verifier_calls=self.vision_cascade_max_verifier_calls,
+            max_tokens=self.vision_cascade_max_tokens,
+            unresolved=self.vision_cascade_unresolved,
+        )
+
+    @staticmethod
+    def _accept_cascade_output(output: dict[str, Any], trace: Mapping[str, Any]) -> bool:
+        return bool(
+            trace.get("decision") in {"answered", "partial"}
+            and trace.get("applied") and output.get("answer")
+        )
 
     @staticmethod
     def _search_count(context: Mapping[str, Any]) -> int:
@@ -151,8 +205,9 @@ class AdaptiveChatEngine:
         try:
             return self._run_turn_with_reservation(question, history, budget=budget)
         finally:
-            # 会话摘要等后续普通调用不能继续使用回答器的专用额度。
-            budget.release_tokens(reserve)
+            # 会话摘要等后续普通调用不能继续使用回答器的专用额度；级联若已提前释放则不重复释放。
+            if budget.reserved_tokens:
+                budget.release_tokens(budget.reserved_tokens)
 
     def _run_turn_with_reservation(
         self, question: str, history: Mapping[str, Any], *, budget: ModelCallBudget,
@@ -202,6 +257,8 @@ class AdaptiveChatEngine:
         pending_open: list[dict] = []
         final_open_ids: list[str] = []
         opened_evidence_ids: set[str] = set()
+        cascade_attempted = False
+        early_cascade_trace: dict[str, Any] | None = None
 
         for outer_round in range(self.max_replan_rounds + 1):
             try:
@@ -261,6 +318,36 @@ class AdaptiveChatEngine:
             if context["status"] == "forbidden":
                 stop_reason = "forbidden"
                 break
+
+            # 视觉计数级联快速通道：文本审稿器看不到未打开的图片，先审三轮只会烧掉大量
+            # 预算并把 stop_reason 推向 reviewer_impossible。首轮检索已拿到候选资产时
+            # 直接尝试 A/B；成功即交卷，失败则回退正常审稿流程且不重复跑第二次级联。
+            if outer_round == 0 and self.vision_cascade_mode in {"a", "b"}:
+                early_view = evidence_prompt_view(contexts, max_chars=view_chars)
+                early_open_ids = [
+                    row["evidence_id"] for row in (early_view.get("evidence") or [])
+                    if isinstance(row, dict) and isinstance(row.get("evidence_id"), str)
+                ]
+                early_base = dict(result)
+                early_base.update({"status": "not_run", "answer": "", "evidence_ids": []})
+                early_output = self._run_cascade(
+                    result=early_base, question=question, contexts=contexts,
+                    evidence_view=early_view, final_open_ids=early_open_ids,
+                    answer_mode="answered", budget=budget,
+                )
+                early_trace = early_output.get("vision_cascade") or {}
+                early_cascade_trace = dict(early_trace)
+                if early_trace.get("applied"):
+                    cascade_attempted = True
+                if self._accept_cascade_output(early_output, early_trace):
+                    early_output["stop_reason"] = (
+                        "vision_cascade_answered"
+                        if early_output["status"] == "answered"
+                        else "vision_cascade_partial"
+                    )
+                    early_output["vision_cascade"]["fast_path"] = "first_retrieval"
+                    early_output["model_usage"] = budget.snapshot()
+                    return early_output
 
             evidence_view = evidence_prompt_view(contexts, max_chars=view_chars)
             try:
@@ -396,6 +483,30 @@ class AdaptiveChatEngine:
                 max_crops=self.vision_max_crops, max_pages=self.vision_max_pages,
             )
             result["vision_final_open"] = vision_trace
+        cascade_trace: dict[str, Any] | None = None
+        # 首轮快速通道未实际尝试过的 A/B 才在这里补跑一次（例如首轮 open_ids 为空被跳过）。
+        # 回答器走 use_reserved=True，不依赖预留额度；进入级联前释放预留避免挤压非预留额度。
+        if self.vision_cascade_mode in {"a", "b"} and not cascade_attempted:
+            if budget.reserved_tokens:
+                budget.release_tokens(budget.reserved_tokens)
+            pre_result = dict(result)
+            pre_result.update({"status": "not_run", "answer": "", "evidence_ids": []})
+            pre_output = self._run_cascade(
+                result=pre_result, question=question, contexts=contexts,
+                evidence_view=evidence_view, final_open_ids=final_open_ids,
+                answer_mode=answer_mode, budget=budget,
+            )
+            cascade_trace = pre_output.get("vision_cascade")
+            if cascade_trace is not None:
+                cascade_trace["fast_path"] = "post_review"
+            if self._accept_cascade_output(pre_output, cascade_trace or {}):
+                pre_output["stop_reason"] = (
+                    "vision_cascade_answered"
+                    if pre_output["status"] == "answered"
+                    else "vision_cascade_partial"
+                )
+                pre_output["model_usage"] = budget.snapshot()
+                return pre_output
         answer: dict[str, Any] | None = None
         answer_error: Exception | None = None
         answer_options = {"images": vision_images} if self.vision_asset_root is not None else {}
@@ -452,6 +563,20 @@ class AdaptiveChatEngine:
                 "evidence_ids": [],
                 "error": str(answer_error),
             })
+        if self.vision_cascade_mode == "d":
+            # 原回答已经生成，原预留额度不应继续挤压级联的非预留调用空间。
+            if budget.reserved_tokens:
+                budget.release_tokens(budget.reserved_tokens)
+            result = self._run_cascade(
+                result=result, question=question, contexts=contexts,
+                evidence_view=evidence_view, final_open_ids=final_open_ids,
+                answer_mode=answer_mode, budget=budget,
+            )
+        else:
+            fallback_trace = cascade_trace if cascade_trace is not None else early_cascade_trace
+            if fallback_trace is not None:
+                fallback_trace["final_answer_source"] = "original_answerer"
+                result["vision_cascade"] = fallback_trace
         result["model_usage"] = budget.snapshot()
         return result
 

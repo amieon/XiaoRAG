@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
 from hybrid_retrieval.assets import (
@@ -588,19 +589,50 @@ def build_visual_candidate_pool(
     seen_crop_sha: dict[tuple[int, str], str] = {}
     seen_page_sha: set[tuple[int, str]] = set()
 
+    def merge_source_ref(target: dict[str, Any], item: Mapping[str, Any]) -> None:
+        for field_name, field_value in item.items():
+            if target.get(field_name) is None and field_value is not None:
+                target[field_name] = field_value
+
+    # 清单类证据可能带整页 asset_refs，但 source_refs 只含自身 block。
+    # 先跨所有已授权行汇总 source_refs，避免排在前面的行把缺 bbox 的几何信息固化进候选池。
+    shared_source_refs: dict[tuple[Any, str, Any], dict[str, Any]] = {}
+    for row in rows.values():
+        catalog = _catalog_row(service, row)
+        document_id = row.get("document_id") if isinstance(row.get("document_id"), str) else None
+        for source in (catalog.get("source_refs"), row.get("source_refs")):
+            if not isinstance(source, list):
+                continue
+            for item in source:
+                if not isinstance(item, Mapping) or not isinstance(item.get("block_id"), str):
+                    continue
+                shared_key = (document_id, item["block_id"], item.get("page_number"))
+                merge_source_ref(shared_source_refs.setdefault(shared_key, {}), item)
+
     for evidence_id, row in rows.items():
         catalog = _catalog_row(service, row)
         asset_refs = _merged_values(
             catalog, row, "asset_refs",
             lambda item: item.get("block_id") if isinstance(item.get("block_id"), str) else None,
         )
-        source_refs_list = _merged_values(
-            catalog, row, "source_refs",
-            lambda item: (
-                item.get("block_id"), item.get("page_number")
-            ) if isinstance(item.get("block_id"), str) else None,
-        )
-        source_refs = list(source_refs_list.values())
+        source_refs_map: dict[Any, dict[str, Any]] = {}
+        row_document_id = row.get("document_id") if isinstance(row.get("document_id"), str) else None
+        for source in (catalog.get("source_refs"), row.get("source_refs")):
+            if not isinstance(source, list):
+                continue
+            for item in source:
+                if not isinstance(item, Mapping) or not isinstance(item.get("block_id"), str):
+                    continue
+                key = (item.get("block_id"), item.get("page_number"))
+                merge_source_ref(source_refs_map.setdefault(key, {}), item)
+        # 再用同文档跨行汇总的完整 source_ref 补齐当前行缺失的 bbox / page_image_ref 等字段。
+        for (shared_doc, shared_block, shared_page), shared_ref in shared_source_refs.items():
+            if shared_doc != row_document_id:
+                continue
+            merge_source_ref(
+                source_refs_map.setdefault((shared_block, shared_page), {}), shared_ref,
+            )
+        source_refs = list(source_refs_map.values())
         source_by_block: dict[str, dict[str, Any]] = {}
         for source_ref in source_refs:
             block_id = source_ref.get("block_id")
@@ -947,6 +979,8 @@ OBSERVATION_SYSTEM_PROMPT = (
     "你是单图结构化视觉观察器。每次输入只有一张图片，只观察这张图片中的内容。"
     "根据用户原问题，逐一列出本图片中符合题目要求的真实视觉对象；每个独立实例给一项，"
     "不要给一组对象只给一个合并框，也不要把图片外或文档其他图片中的对象算进来。"
+    "当前输入里只有这一张图片，不存在“下一项”或后续图片；禁止把本图对象留到下一项再列。"
+    "objects 的条目数就是本图计数，notes 中的数量表述必须与 objects 条目数一致。"
     "部分可见但能辨认的对象按原问题口径处理。没有目标对象时 objects 必须为空数组，这表示已观察且为 0。"
     "bbox_2d 使用相对于当前输入图片的 0~1000 归一化坐标，格式为 [x1,y1,x2,y2]，满足 0<=x1<x2<=1000、0<=y1<y2<=1000。"
     "若遮挡、分辨率、目标指代或对象边界使计数可能不可靠，将 uncertain 设为 true；否则设为 false。"
@@ -954,6 +988,11 @@ OBSERVATION_SYSTEM_PROMPT = (
     "objects 每项严格为 {\"bbox_2d\":[x1,y1,x2,y2],\"label\":\"简短对象名\",\"description\":\"简短位置或外观描述\"}。"
     "notes 为一句简短说明。不要输出 Markdown 代码围栏或额外字段。\n"
     + UNTRUSTED_INPUT_NOTICE
+)
+
+
+_NOTES_DEFER_PATTERN = re.compile(
+    r"下一项|下一条|下一张|下个图|下幅图|next\s+(?:item|image|photo|picture)", re.IGNORECASE,
 )
 
 
@@ -968,9 +1007,13 @@ def _validate_model_observation(value: Any) -> dict[str, Any]:
     raw_objects = value["objects"]
     if not isinstance(raw_objects, list):
         raise ValueError("visual_observation_model_objects_must_be_list")
+    notes = value["notes"].strip()
+    if _NOTES_DEFER_PATTERN.search(notes):
+        # 模型承认还有对象未放进 objects（推给下一项），属于契约自相矛盾；交给 complete_json 纠错重问。
+        raise ValueError("visual_observation_notes_defers_objects_to_next_item")
     objects = [validate_visual_object(item) for item in raw_objects]
     return {
-        "objects": objects, "uncertain": value["uncertain"], "notes": value["notes"].strip(),
+        "objects": objects, "uncertain": value["uncertain"], "notes": notes,
     }
 
 

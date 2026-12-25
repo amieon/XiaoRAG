@@ -85,6 +85,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--vision-max-crops", type=int, default=4)
     parser.add_argument("--vision-max-pages", type=int, default=2)
     parser.add_argument(
+        "--vision-cascade-mode", choices=("off", "a", "b", "d"), default="off",
+        help="实验性单图 bbox 观察与级联；默认 off 完全保持原行为",
+    )
+    parser.add_argument("--vision-cascade-max-images", type=int, default=8)
+    parser.add_argument("--vision-cascade-max-calls", type=int, default=10)
+    parser.add_argument("--vision-cascade-max-verifier-calls", type=int, default=2)
+    parser.add_argument("--vision-cascade-max-tokens", type=int, default=1600)
+    parser.add_argument(
+        "--vision-cascade-unresolved", choices=("partial", "keep_original"), default="partial",
+    )
+    parser.add_argument(
         "--direct-plan", action="store_true",
         help="首计划使用确定性单组语义检索，不调用规划 LLM；用于检索／回答基线",
     )
@@ -111,6 +122,12 @@ def _config(args: argparse.Namespace) -> dict:
         "vision_page_root": str(args.vision_page_root) if args.vision_page_root else None,
         "vision_max_crops": args.vision_max_crops,
         "vision_max_pages": args.vision_max_pages,
+        "vision_cascade_mode": args.vision_cascade_mode,
+        "vision_cascade_max_images": args.vision_cascade_max_images,
+        "vision_cascade_max_calls": args.vision_cascade_max_calls,
+        "vision_cascade_max_verifier_calls": args.vision_cascade_max_verifier_calls,
+        "vision_cascade_max_tokens": args.vision_cascade_max_tokens,
+        "vision_cascade_unresolved": args.vision_cascade_unresolved,
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,
@@ -139,6 +156,21 @@ def _config(args: argparse.Namespace) -> dict:
     }
 
 
+def validate_vision_cascade_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    if args.vision_cascade_mode != "off" and not args.vision_final_open:
+        parser.error("--vision-cascade-mode_requires_--vision-final-open")
+    if args.vision_cascade_mode in {"a", "d"} and not args.vision_page_root:
+        parser.error("--vision-cascade-mode_a_or_d_requires_--vision-page-root")
+    for value, option, minimum in (
+        (args.vision_cascade_max_images, "--vision-cascade-max-images", 0),
+        (args.vision_cascade_max_calls, "--vision-cascade-max-calls", 1),
+        (args.vision_cascade_max_verifier_calls, "--vision-cascade-max-verifier-calls", 0),
+        (args.vision_cascade_max_tokens, "--vision-cascade-max-tokens", 128),
+    ):
+        if value < minimum:
+            parser.error(f"{option}_must_be_at_least_{minimum}")
+
+
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
@@ -148,6 +180,7 @@ def main() -> int:
         parser.error("--model_or_XIAORAG_LLM_MODEL_required")
     if args.vision_page_root and not args.vision_final_open:
         parser.error("--vision-page-root_requires_--vision-final-open")
+    validate_vision_cascade_args(args, parser)
     try:
         tasks = validate_eval_tasks(read_jsonl(args.tasks))
         task_manifest = read_json(args.task_manifest)

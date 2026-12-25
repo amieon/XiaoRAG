@@ -22,6 +22,55 @@ from .visual_observations import (
 
 _CITATION = re.compile(r"\[ev_[A-Za-z0-9_-]+\]")
 _CITABLE_ID = re.compile(r"ev_[A-Za-z0-9_-]+\Z")
+_ASSET_COUNT_EN = re.compile(
+    r"\b(?:how many|number of)\s+(?:pages?|figures?|images?|pictures?|tables?|charts?|"
+    r"paragraphs?|sections?|chapters?|words?|characters?|rows?|columns?)\b",
+    re.IGNORECASE,
+)
+_ASSET_COUNT_ZH = re.compile(
+    r"(?:多少|几个)(?:张|个|幅|页|行|列)?(?:图片?|照片|图|表格|图表|页|段落|章节|文字|字)"
+)
+_TIMES_COUNT_EN = re.compile(
+    r"\b(?:how many|number of)\s+(?:times|occurrences|mentions)\b", re.IGNORECASE,
+)
+
+
+_VISUAL_SCENE_LOCATOR = re.compile(
+    r"\bin\s+(?:the\s+)?(?:example\s+|following\s+|given\s+)?(?:images?|photos?|pictures?|figures?|illustrations?)\b"
+    r"|\bon\s+(?:the\s+)?(?:cover|title\s+page)\b"
+    r"|图中|图里|图片中|图片里|照片里|封面(?:上|中|里)",
+    re.IGNORECASE,
+)
+_MULTI_PAGE_SCOPE = re.compile(
+    r"\bpages?\s+\d+\s*(?:-|–|—|,|and)\s*\d+\b|第\s*\d+\s*(?:-|–|—|、|至|到)\s*\d+\s*页",
+    re.IGNORECASE,
+)
+_COMPOUND_COUNT_EN = re.compile(r"\bhow\s+many\b[^?]{0,160}\band\b", re.IGNORECASE)
+_COMPOUND_COUNT_ZH = re.compile(r"(?:多少|几个)[^?？]{0,40}(?:和|与|以及)")
+
+
+def visual_count_intent(question: Any) -> dict[str, Any]:
+    """保守识别“单页场景实例计数”；统计读数、文本枚举、复合求和与跨页求和不接管。
+
+    只做路由门禁：A/B/D 依赖把物体框出来计数，不能去数柱状图对应的抽象人口统计数，
+    也不能把跨页或复合多组问题强行压成单页一次求和。
+    """
+    if not isinstance(question, str) or not question.strip():
+        return {"supported": False, "reason": "question_empty"}
+    text = question.strip()
+    if _ASSET_COUNT_EN.search(text) or _ASSET_COUNT_ZH.search(text) or _TIMES_COUNT_EN.search(text):
+        return {"supported": False, "reason": "document_or_occurrence_count_not_visual_content"}
+    lower = text.casefold()
+    has_count = "how many" in lower or "number of" in lower or bool(re.search(r"多少|几个|数量", text))
+    if not has_count:
+        return {"supported": False, "reason": "no_count_pattern"}
+    if _MULTI_PAGE_SCOPE.search(text):
+        return {"supported": False, "reason": "multi_page_scope_exceeds_single_page_sum"}
+    if _COMPOUND_COUNT_EN.search(text) or _COMPOUND_COUNT_ZH.search(text):
+        return {"supported": False, "reason": "compound_multi_group_count_exceeds_single_sum"}
+    if not _VISUAL_SCENE_LOCATOR.search(text):
+        return {"supported": False, "reason": "count_without_visual_scene_locator"}
+    return {"supported": True, "reason": "visual_scene_instance_count"}
 
 
 def _citable(evidence_id: Any) -> bool:

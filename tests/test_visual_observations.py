@@ -400,6 +400,65 @@ def test_multipage_scope_cannot_be_summed_even_when_all_assets_observed(tmp_path
     assert not can_sum_independent_assets(pool, observations)
 
 
+def test_source_ref_merge_keeps_complete_bbox_when_other_row_omits_fields(tmp_path):
+    fixture = _make_fixture(tmp_path, [
+        {"id": "b0", "bbox": [10, 20, 40, 50], "data": _png_bytes(mark=(2, 2, 20, 20))},
+    ])
+    base = _base_evidence(fixture, fixture.units[0]["unit_id"], evidence_id_override="ev_source")
+    # context 行不带 bbox 和 page_image_ref，catalog 行仍完整；模拟多个来源行的覆盖顺序。
+    incomplete_ref = dict(base["source_refs"][0])
+    incomplete_ref.pop("bbox", None)
+    incomplete_ref.pop("page_image_ref", None)
+    context_row = dict(base, source_refs=[incomplete_ref])
+    pool = build_visual_candidate_pool(
+        [{"evidence": [context_row]}], allowed_evidence_ids={"ev_source"},
+        service=fixture.service, asset_root=fixture.asset_root, page_root=fixture.page_root,
+        target_page_number=1,
+    )
+    candidate = pool.crop_candidates[0]
+    assert candidate.scope.page_rect == (10.0, 20.0, 40.0, 50.0)
+    assert candidate.page_rect_norm is not None
+
+
+def test_source_ref_merge_across_rows_when_inventory_row_lacks_block_srefs(tmp_path):
+    blocks = [
+        {"id": "b0", "bbox": [0, 0, 40, 40], "data": _png_bytes(mark=(2, 2, 20, 20))},
+        {"id": "b1", "bbox": [50, 0, 90, 40], "data": _png_bytes(mark=(4, 4, 25, 25), color=(210, 225, 200))},
+    ]
+    fixture = _make_fixture(tmp_path, blocks, group_size=1)
+    unit0, unit1 = fixture.units
+    # 排在前面的 b0 清单证据：asset_refs 带整页两张图，但 source_refs 只含 b0。
+    inv_b0 = dict(
+        unit0, unit_id="unit-inventory-b0", parent_id="parent-inventory-b0",
+        asset_refs=list(unit0["asset_refs"]) + list(unit1["asset_refs"]),
+        block_metadata=list(unit0["block_metadata"]) + list(unit1["block_metadata"]),
+        source_refs=list(unit0["source_refs"]),
+    )
+    fixture.catalog[inv_b0["unit_id"]] = inv_b0
+    row0 = _base_evidence(fixture, inv_b0["unit_id"])
+    row1 = _base_evidence(fixture, unit1["unit_id"])
+    assert [ref["block_id"] for ref in row0["asset_refs"]] == ["b0", "b1"]
+    assert [ref["block_id"] for ref in row0["source_refs"]] == ["b0"]
+
+    pool = build_visual_candidate_pool(
+        [{"evidence": [row0, row1]}],
+        allowed_evidence_ids={row0["evidence_id"], row1["evidence_id"]},
+        service=fixture.service, asset_root=fixture.asset_root, page_root=fixture.page_root,
+        target_page_number=1,
+    )
+    assert len(pool.crop_candidates) == 2
+    by_block = {candidate.scope.block_id: candidate for candidate in pool.crop_candidates}
+    b1 = by_block["b1"]
+    assert b1.scope.page_rect == (50.0, 0.0, 90.0, 40.0)
+    assert b1.page_rect_norm is not None
+    assert b1.page_image_ref == "pages/0001.png"
+    assert b1.scope.page_image_sha256
+
+    observations = {item.key: _observation_for(item, 1) for item in pool.crop_candidates}
+    gate = evaluate_independent_sum_gate(pool, observations)
+    assert gate["can_sum"] is True and gate["overlap_pairs"] == []
+
+
 def test_page_rect_norm_uses_verified_page_metadata_and_aspect(tmp_path):
     blocks = [{"id": "b0", "bbox": [50, 40, 100, 80], "data": _png_bytes(mark=(2, 2, 20, 20))}]
     fixture = _make_fixture(
@@ -607,3 +666,38 @@ def test_observer_budget_exceeded_propagates_and_scope_mismatch_never_calls(tmp_
             image=wrong_image, budget=ModelCallBudget(max_tokens=10000),
         )
     assert transport.payloads == []
+
+
+def test_observer_notes_deferring_to_next_item_triggers_correction(tmp_path):
+    candidate, image = _one_candidate(tmp_path)
+    transport = _Transport(
+        {
+            "objects": [_model_object(20)], "uncertain": False,
+            "notes": "画面中共有两名儿童，右侧一名在下一项列出。",
+        },
+        {
+            "objects": [_model_object(20), _model_object(600)], "uncertain": False,
+            "notes": "画面中共有两名儿童。",
+        },
+    )
+    run = observe_objects_on_image(
+        _client(transport), question="How many people?", scope=candidate.scope,
+        image=image, budget=ModelCallBudget(max_tokens=10000), max_tokens=1600,
+    )
+    assert run.observation.status == "observed" and len(run.observation.objects) == 2
+    assert len(transport.payloads) == 2  # 第一次校验失败触发一次自动纠错重问
+    correction_messages = transport.payloads[1]["messages"]
+    last_text = correction_messages[-1]["content"]
+    assert "visual_observation_notes_defers_objects_to_next_item" in last_text
+
+
+def test_observer_persistent_deferral_becomes_invalid_not_zero_or_sum(tmp_path):
+    candidate, image = _one_candidate(tmp_path)
+    bad = {"objects": [], "uncertain": False, "notes": "另一个人见下一张图。"}
+    transport = _Transport(bad, bad)
+    run = observe_objects_on_image(
+        _client(transport), question="How many people?", scope=candidate.scope,
+        image=image, budget=ModelCallBudget(max_tokens=10000), max_tokens=1600,
+    )
+    assert run.observation.status == "invalid"
+    assert run.observation.objects == () and run.observation.error is not None

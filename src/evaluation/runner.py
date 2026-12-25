@@ -314,6 +314,12 @@ def _engine_for_task(
         vision_page_root=config.get("vision_page_root"),
         vision_max_crops=config.get("vision_max_crops", 4),
         vision_max_pages=config.get("vision_max_pages", 2),
+        vision_cascade_mode=config.get("vision_cascade_mode", "off"),
+        vision_cascade_max_images=config.get("vision_cascade_max_images", 8),
+        vision_cascade_max_calls=config.get("vision_cascade_max_calls", 10),
+        vision_cascade_max_verifier_calls=config.get("vision_cascade_max_verifier_calls", 2),
+        vision_cascade_max_tokens=config.get("vision_cascade_max_tokens", 1600),
+        vision_cascade_unresolved=config.get("vision_cascade_unresolved", "partial"),
     )
 
 
