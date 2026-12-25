@@ -578,3 +578,53 @@ def test_resolve_target_page_handles_cover_explicit_page_and_multipage_vote():
     # 无显式提示且多页命中时，按带 bbox 的图像块投票选一页，绝不返回 None 跨页混算。
     voted = _resolve_target_page("How many people?", rows * 2 + rows[:1], pages)
     assert voted[0] in {1, 6} and voted[1] == "image_block_vote"
+
+
+def test_cascade_declines_unanchored_multipage_vote_without_vlm_calls(tmp_path):
+    fixture = _make_service_and_assets(tmp_path)
+    transport = _Transport(_payload_objects(2))
+    # 构造跨第 1、5 页的证据，问题只提 images 不提页码/封面：不允许靠投票猜页去求和。
+    base = fixture.units[0]
+    ev1, _ = fixture.service._accept({"unit_id": "u1"}, {"u1"}, "knowledge_units")
+    unit5 = dict(
+        base, unit_id="u-page5", parent_id="parent-page5",
+        page_numbers=[5],
+        source_refs=[{"block_id": "b_p5", "page_number": 5, "bbox": [0, 0, 40, 40], "page_image_ref": "pages/0005.png"}],
+        asset_refs=[{"block_id": "b_p5"}],
+    )
+    fixture.session.units_by_id["u-page5"] = unit5
+    ev5, _ = fixture.service._accept({"unit_id": "u-page5"}, {"u-page5"}, "knowledge_units")
+    contexts = [{"evidence": [ev1, ev5]}]
+    evidence_view = {"evidence": contexts[0]["evidence"]}
+    result = {
+        "schema_version": "chat-answer.v1", "status": "answered",
+        "answer": "7 [ev]", "evidence_ids": [],
+    }
+    out = apply_visual_cascade(
+        result=result, question="How many people are there in the images?",
+        contexts=contexts, evidence_view=evidence_view,
+        final_open_ids=[ev1["evidence_id"], ev5["evidence_id"]], answer_mode="answered",
+        budget=ModelCallBudget(max_tokens=50000), service=fixture.service,
+        principals={"group:dev"}, vision_asset_root=str(fixture.asset_root),
+        vision_page_root=str(fixture.page_root), client=_client(transport),
+        response_format=True, mode="b", max_images=10, max_local_calls=10,
+        max_verifier_calls=2, max_tokens=1600, unresolved="partial",
+    )
+    assert out["vision_cascade"]["decision"] == "not_applicable"
+    assert out["vision_cascade"]["reason"] == "target_page_not_explicitly_scoped"
+    assert out["vision_cascade"]["target_page_source"] == "image_block_vote"
+    assert transport.payloads == []  # 未发出任何视觉观察调用
+
+
+def test_engine_mode_b_partial_does_not_skip_original_answerer_and_runs_once(tmp_path):
+    fixture = _make_service_and_assets(tmp_path)
+    uncertain_payload = dict(_payload_objects(1), uncertain=True)
+    transport = _Transport(_payload_objects(2), uncertain_payload)
+    engine = _make_engine(fixture, _client(transport), mode="b", text="7")
+    result = engine.run_turn("How many people are in the images?", {})
+    # B 有一个候选 uncertain，给出 unresolved partial；引擎不采用它，回退原回答器且不重复跑 B。
+    assert len(transport.payloads) == 2
+    assert len(engine.answerer.calls) == 1
+    assert result["status"] == "answered" and result["answer"].startswith("7 ")
+    assert result["vision_cascade"]["decision"] == "partial"
+    assert result["vision_cascade"]["final_answer_source"] == "original_answerer"

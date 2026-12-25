@@ -139,8 +139,10 @@ class AdaptiveChatEngine:
 
     @staticmethod
     def _accept_cascade_output(output: dict[str, Any], trace: Mapping[str, Any]) -> bool:
+        # 只有级联给出完整且通过引用校验的 answered 才允许跳过原回答器；
+        # partial 代表级联自己也没数全，必须回退原视觉问答流程，避免把基线能答对的题变成 partial。
         return bool(
-            trace.get("decision") in {"answered", "partial"}
+            trace.get("decision") == "answered"
             and trace.get("applied") and output.get("answer")
         )
 

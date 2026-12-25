@@ -141,6 +141,14 @@ def apply_visual_cascade(
     initial_target_page, page_source = _resolve_target_page(question, base_rows, base_pages)
     trace["target_page_number"] = initial_target_page
     trace["target_page_source"] = page_source
+    # 多页场景下靠图像块投票猜出的页可能根本不是题目指的页；猜错页得到的 0 也是自信的错答案。
+    # 只有页范围由问题显式锚定（封面/具体页码）或所有证据本身同页时才允许级联接管。
+    if page_source not in {
+        "question_explicit_page", "question_cover_page1", "single_base_page",
+    }:
+        return keep_original(
+            "target_page_not_explicitly_scoped", decision="not_applicable",
+        )
     try:
         additional_rows, expansion_trace = expand_same_page_evidence_rows(
             contexts, allowed_evidence_ids=set(open_ids), service=service,

@@ -46,8 +46,13 @@ def _strip_prediction(value: Any) -> str:
 def normalize_text(value: Any) -> str:
     text = unicodedata.normalize("NFKC", _strip_prediction(value)).casefold()
     text = " ".join(text.split())
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in {'"', "'", "“", "‘"}:
-        text = text[1:-1].strip()
+    # 弯引号左右是不同字符（“...”／‘...’），不能只比较首尾字符是否相等。
+    quote_pairs = {('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’")}
+    for _ in range(2):
+        if len(text) >= 2 and (text[0], text[-1]) in quote_pairs:
+            text = text[1:-1].strip().rstrip("。；; ").strip()
+        else:
+            break
     return text
 
 

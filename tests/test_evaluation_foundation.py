@@ -502,3 +502,16 @@ def test_unknown_selected_document_id_is_not_silently_ignored(tmp_path):
     samples, documents = _write_upstream(tmp_path)
     with pytest.raises(ValueError, match="selected_doc_id_missing"):
         adapt_mmlongbench_doc(samples, documents, selected_doc_ids=["missing.pdf"])
+
+
+def test_normalize_text_strips_curly_quote_pairs_and_nested_quotes():
+    from evaluation.answers import normalize_text
+    spec = {
+        "type": "text", "value": "Start new search", "aliases": [],
+        "ordered": False, "relative_tolerance": 0.0, "absolute_tolerance": 0.0,
+        "unit": "", "required_claims": [],
+    }
+    for pred in ("“Start new search”", "‘Start new search’", "“ ‘Start new search’ ”", '"Start new search"'):
+        result = score_answer(spec, pred)
+        assert result["score"] == 1.0 and result["correct"] is True, pred
+    assert normalize_text("“别的内容”") == "别的内容"

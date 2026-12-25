@@ -20,6 +20,7 @@ from online.visual_count import (
     run_mode_a,
     run_mode_b,
     run_mode_d,
+    visual_count_intent,
 )
 from online.visual_observations import (
     VisualCandidate,
@@ -439,3 +440,26 @@ def test_map_a_objects_to_assets_requires_verified_normalized_rects(tmp_path):
     obs = VisualObservation(candidate.scope, "observed", (VisualObject("person", [0, 0, 100, 100]),))
     mapping = map_a_objects_to_assets(obs, [candidate])
     assert mapping["mapping_complete"] is False
+
+
+@pytest.mark.parametrize("question", [
+    "How many people are there in the images on the cover?",
+    "How many cats are there in the images on page 1?",
+    "In the example image, how many bounding boxes are there?",
+    "封面上的照片里有几个人？",
+])
+def test_visual_count_intent_accepts_scene_instance_counts(question):
+    assert visual_count_intent(question)["supported"] is True
+
+
+@pytest.mark.parametrize("question,expected_reason", [
+    ("How many people who do not go online in the 2013 survey?", "count_without_visual_scene_locator"),
+    ("What's the phone number of Office of Residential Life?", "count_without_visual_scene_locator"),
+    ("Give me a number of its square.", "count_without_visual_scene_locator"),
+    ("How many people can be found in the figures in Pages 18-19?", "multi_page_scope_exceeds_single_page_sum"),
+    ("How many 'Pioneers' and people on the cover of the slides are there in total?", "compound_multi_group_count_exceeds_single_sum"),
+    ("How many figures are there in total in the article?", "document_or_occurrence_count_not_visual_content"),
+])
+def test_visual_count_intent_rejects_statistical_multipage_and_nonvisual_counts(question, expected_reason):
+    intent = visual_count_intent(question)
+    assert intent["supported"] is False and intent["reason"] == expected_reason
