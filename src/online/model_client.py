@@ -4,11 +4,13 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
+import time
 from typing import Any, Callable, Mapping, Sequence
-from urllib import error, request
+from urllib import error, parse, request
 
 
 class ModelBudgetExceeded(RuntimeError):
@@ -145,14 +147,23 @@ def _message_content(payload: dict[str, Any]) -> tuple[str, Any]:
     return content.strip(), payload.get("usage")
 
 
+_RETRYABLE_HTTP_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+
+
 class OpenAICompatibleChatClient:
-    """同步 chat/completions 客户端；传输不做隐式重试，修正次数由上层契约控制。"""
+    """同步 chat/completions 客户端。
+
+    传输层只对瞬时网络错误与可重试 HTTP 状态码做有界重试（默认最多重试 2 次），
+    业务 JSON 契约错误不做隐式重试，修正次数由上层契约控制。
+    """
 
     def __init__(
         self, *, base_url: str, model: str, api_key_env: str = "XIAORAG_LLM_API_KEY",
         timeout: float = 120.0, require_api_key: bool = True,
         disable_thinking: bool = False,
         transport: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        max_transport_retries: int = 2, transport_backoff_seconds: float = 1.0,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("chat_model_requires_nonempty_model")
@@ -160,6 +171,10 @@ class OpenAICompatibleChatClient:
             raise ValueError("chat_model_api_key_env_requires_environment_variable_name")
         if timeout <= 0:
             raise ValueError("chat_model_timeout_must_be_positive")
+        if type(max_transport_retries) is not int or not 0 <= max_transport_retries <= 5:
+            raise ValueError("chat_model_max_transport_retries_invalid")
+        if transport_backoff_seconds < 0:
+            raise ValueError("chat_model_transport_backoff_seconds_invalid")
         self.url = _endpoint(base_url)
         self.model = model.strip()
         self.api_key_env = api_key_env
@@ -167,10 +182,30 @@ class OpenAICompatibleChatClient:
         self.require_api_key = bool(require_api_key)
         self.disable_thinking = bool(disable_thinking)
         self.transport = transport
+        self.max_transport_retries = max_transport_retries
+        self.transport_backoff_seconds = float(transport_backoff_seconds)
+        self._sleep_fn = sleep_fn
+        self.transport_retries_total = 0
+        self.transport_attempts_total = 0
+
+    @property
+    def _is_official_deepseek_endpoint(self) -> bool:
+        host = (parse.urlparse(self.url).hostname or "").casefold()
+        return "deepseek" in host
+
+    def _apply_disable_thinking(self, payload: dict[str, Any]) -> None:
+        if self._is_official_deepseek_endpoint:
+            # DeepSeek 官方 Chat Completions 开关为 {"thinking": {"type": "disabled"}}
+            # （见 api-docs.deepseek.com/guides/thinking_mode）；不发 Qwen 专有字段。
+            payload["thinking"] = {"type": "disabled"}
+        else:
+            payload["enable_thinking"] = False
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     def complete(
         self, messages: list[dict[str, Any]], *, budget: ModelCallBudget,
         max_tokens: int, response_format: bool = True, use_reserved: bool = False,
+        disable_thinking: bool | None = None,
     ) -> str:
         if type(max_tokens) is not int or max_tokens < 128:
             raise ValueError("chat_model_max_tokens_must_be_integer_at_least_128")
@@ -180,9 +215,9 @@ class OpenAICompatibleChatClient:
         }
         if response_format:
             payload["response_format"] = {"type": "json_object"}
-        if self.disable_thinking:
-            payload["enable_thinking"] = False
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        effective_disable = self.disable_thinking if disable_thinking is None else bool(disable_thinking)
+        if effective_disable:
+            self._apply_disable_thinking(payload)
         prompt_estimate = budget.begin(messages, max_tokens, use_reserved=use_reserved)
         try:
             response = self._post(payload)
@@ -193,7 +228,12 @@ class OpenAICompatibleChatClient:
         budget.finish(prompt_estimate, content, usage)
         return content
 
-    def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _sleep(self, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        (self._sleep_fn or time.sleep)(seconds)
+
+    def _post_once(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self.transport is not None:
             result = self.transport(payload)
             if not isinstance(result, dict):
@@ -209,18 +249,44 @@ class OpenAICompatibleChatClient:
             self.url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers=headers, method="POST",
         )
-        try:
-            with request.urlopen(req, timeout=self.timeout) as response:
-                result = json.loads(response.read().decode("utf-8"))
-        except error.HTTPError as exc:
-            # 不回显请求头或环境变量；服务端响应只保留有限诊断文本。
-            detail = exc.read().decode("utf-8", errors="replace")[:1000]
-            raise RuntimeError(f"chat_model_http_{exc.code}:{detail}") from exc
-        except (error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"chat_model_request_failed:{exc}") from exc
+        with request.urlopen(req, timeout=self.timeout) as response:
+            result = json.loads(response.read().decode("utf-8"))
         if not isinstance(result, dict):
             raise ValueError("chat_model_response_requires_json_object")
         return result
+
+    def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        attempt = 0
+        while True:
+            self.transport_attempts_total += 1
+            try:
+                return self._post_once(payload)
+            except error.HTTPError as exc:
+                # 不回显请求头或环境变量；服务端响应只保留有限诊断文本。
+                code = exc.code
+                detail = exc.read().decode("utf-8", errors="replace")[:1000]
+                if code not in _RETRYABLE_HTTP_CODES or attempt >= self.max_transport_retries:
+                    raise RuntimeError(f"chat_model_http_{code}:{detail}") from exc
+                retry_after = None
+                if exc.headers is not None:
+                    raw_after = exc.headers.get("Retry-After")
+                    try:
+                        retry_after = min(5.0, max(0.0, float(raw_after))) if raw_after is not None else None
+                    except ValueError:
+                        retry_after = None
+                delay = (
+                    retry_after if retry_after is not None
+                    else self.transport_backoff_seconds * (2 ** attempt)
+                )
+            except (error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, json.JSONDecodeError) as exc:
+                # ConnectionResetError 属于 ConnectionError；RemoteDisconnected 属于 HTTPException。
+                # json.JSONDecodeError 只可能来自 HTTP 原始响应体不完整/非 JSON，尚未进入业务校验。
+                if attempt >= self.max_transport_retries:
+                    raise RuntimeError(f"chat_model_request_failed:{type(exc).__name__}:{exc}") from exc
+                delay = self.transport_backoff_seconds * (2 ** attempt)
+            attempt += 1
+            self.transport_retries_total += 1
+            self._sleep(delay)
 
 
 def complete_json(
@@ -228,6 +294,7 @@ def complete_json(
     validator: Callable[[Any], dict[str, Any]], budget: ModelCallBudget,
     max_tokens: int, response_format: bool = True, max_corrections: int = 1,
     images: Sequence[Mapping[str, Any]] = (), use_reserved: bool = False,
+    disable_thinking: bool | None = None,
 ) -> dict[str, Any]:
     """严格 JSON 调用；校验失败只做有限纠错，不静默修补模型语义。"""
     if type(max_corrections) is not int or not 0 <= max_corrections <= 1:
@@ -260,10 +327,11 @@ def complete_json(
         {"role": "user", "content": user_content},
     ]
     content = ""
+    extra_complete_kwargs = {} if disable_thinking is None else {"disable_thinking": disable_thinking}
     for attempt in range(max_corrections + 1):
         content = client.complete(
             messages, budget=budget, max_tokens=max_tokens, response_format=response_format,
-            use_reserved=use_reserved,
+            use_reserved=use_reserved, **extra_complete_kwargs,
         )
         try:
             return validator(parse_json_content(content))

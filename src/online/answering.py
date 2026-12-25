@@ -91,7 +91,7 @@ class EvidenceAnswerer:
     def answer(
         self, question: str, evidence_view: Mapping[str, Any], *,
         answer_mode: str, gaps: Sequence[Mapping[str, Any]], budget: ModelCallBudget,
-        images: Sequence[Mapping[str, Any]] = (),
+        images: Sequence[Mapping[str, Any]] = (), disable_thinking: bool | None = None,
     ) -> dict[str, Any]:
         if answer_mode not in {"answered", "partial"}:
             raise ValueError("answer_mode_must_be_answered_or_partial")
@@ -110,8 +110,17 @@ class EvidenceAnswerer:
                 "source_mode=verified_page_images 时，records 为空是正常的：直接阅读随消息附带的整页图和 target_scope，以图中明确印出的数值为准；"
                 "但答案只能引用当前 evidence 中的真实 evidence_id，且不得把表中不存在的对象写入答案。"
             )
+        delivery = evidence_view.get("answer_context_page_delivery")
+        delivery_prompt = ""
+        if isinstance(delivery, Mapping):
+            delivery_prompt = (
+                "\nanswer_context_page_delivery 说明随消息附带的候选整页图来自哪些证据页。"
+                "它们用于核对原文与跨页信息，不是独立的新事实来源；只采用符合问题目标平台、期间、对象和指标的图内内容，"
+                "不要因附带整页而强行使用无关信息。答案仍只能引用当前 evidence 中真实存在的 evidence_id。"
+            )
         evidence_prompt = {
-            key: value for key, value in evidence_view.items() if key != "evidence_synthesis"
+            key: value for key, value in evidence_view.items()
+            if key not in {"evidence_synthesis", "answer_context_page_delivery"}
         }
         payload: dict[str, Any] = {
             "question": question, "answer_mode": answer_mode,
@@ -119,15 +128,18 @@ class EvidenceAnswerer:
         }
         if synthesis_prompt:
             payload["evidence_synthesis"] = synthesis
+        if delivery_prompt:
+            payload["answer_context_page_delivery"] = delivery
         return complete_json(
             self.client, system_prompt=(
                 ANSWER_SYSTEM_PROMPT
                 + (VISION_IMAGE_COUNTING_PROMPT if images else "")
                 + synthesis_prompt
+                + delivery_prompt
                 + ("\n" + self.output_instruction if self.output_instruction else "")
             ),
             payload=payload,
             validator=lambda value: validate_chat_answer(value, allowed_evidence_ids=allowed_ids),
             budget=budget, max_tokens=self.max_tokens, response_format=self.response_format,
-            images=images, use_reserved=True,
+            images=images, use_reserved=True, disable_thinking=disable_thinking,
         )

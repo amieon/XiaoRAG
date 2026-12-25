@@ -27,6 +27,15 @@ from .service import EvidenceTaskService
 CHAT_TURN_RESULT_SCHEMA = "chat-turn-result.v1"
 
 
+def _view_evidence_ids(evidence_view: Mapping[str, Any]) -> list[str]:
+    """提取本次实际送入回答器/级联器视图中的证据 ID（纯观测元数据，不参与模型输入）。"""
+    return [
+        row["evidence_id"]
+        for row in (evidence_view.get("evidence") or [])
+        if isinstance(row, Mapping) and isinstance(row.get("evidence_id"), str) and row.get("evidence_id")
+    ]
+
+
 class AdaptiveChatEngine:
     def __init__(
         self, *, service: EvidenceTaskService, principals: set[str],
@@ -40,6 +49,7 @@ class AdaptiveChatEngine:
         vision_cascade_max_calls: int = 10, vision_cascade_max_verifier_calls: int = 2,
         vision_cascade_max_tokens: int = 1600, vision_cascade_unresolved: str = "partial",
         evidence_synthesis_mode: str = "off", evidence_synthesis_max_tokens: int = 1600,
+        answer_context_page_delivery: str = "off",
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -107,6 +117,9 @@ class AdaptiveChatEngine:
             raise ValueError("evidence_synthesis_max_tokens_invalid")
         self.evidence_synthesis_mode = evidence_synthesis_mode
         self.evidence_synthesis_max_tokens = evidence_synthesis_max_tokens
+        if answer_context_page_delivery not in {"off", "conservative", "conservative_append"}:
+            raise ValueError("answer_context_page_delivery_invalid")
+        self.answer_context_page_delivery = answer_context_page_delivery
 
     def _budget(self) -> ModelCallBudget:
         return ModelCallBudget(max_calls=self.max_model_calls, max_tokens=self.max_model_tokens)
@@ -129,7 +142,7 @@ class AdaptiveChatEngine:
     ) -> dict[str, Any]:
         from .visual_cascade import apply_visual_cascade
         client = getattr(self.answerer, "client", None) or getattr(self.planner, "client", None)
-        return apply_visual_cascade(
+        out = apply_visual_cascade(
             result=result, question=question, contexts=contexts,
             evidence_view=evidence_view, final_open_ids=final_open_ids,
             answer_mode=answer_mode, budget=budget, service=self.service,
@@ -143,6 +156,9 @@ class AdaptiveChatEngine:
             max_tokens=self.vision_cascade_max_tokens,
             unresolved=self.vision_cascade_unresolved,
         )
+        if isinstance(out, dict):
+            out["answer_view_evidence_ids"] = _view_evidence_ids(evidence_view)
+        return out
 
     def _run_synthesis_with_visual_check(
         self, *, question: str, contexts: list[Mapping[str, Any]],
@@ -250,9 +266,29 @@ class AdaptiveChatEngine:
 
     @staticmethod
     def _retryable_model_response_error(exc: BaseException) -> bool:
-        """模型空响应／推理截断属瞬时失败：缩小证据视图重试一次，不让整轮直接降级。"""
+        """模型空响应／推理截断属瞬时失败：重试一次（length 关思考保视图，其余关思考缩视图）。"""
         message = str(exc).casefold()
         return "chat_model_response_content_empty" in message or "finish_reason='length'" in message
+
+    @staticmethod
+    def _is_length_empty_error(exc: BaseException) -> bool:
+        return "finish_reason='length'" in str(exc).casefold()
+
+    @staticmethod
+    def _disable_thinking_call_kwargs(func: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """仅当被调函数显式支持 disable_thinking 或 **kwargs 时才注入，兼容测试替身与外部实现。"""
+        import inspect
+        try:
+            params = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            return dict(kwargs)
+        supports = "disable_thinking" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        out = dict(kwargs)
+        if supports:
+            out["disable_thinking"] = True
+        return out
 
     @staticmethod
     def _gap_text(contexts: list[Mapping[str, Any]]) -> str:
@@ -328,12 +364,26 @@ class AdaptiveChatEngine:
         try:
             next_plan = self.planner.plan(question, history, budget=budget)
         except (ValueError, RuntimeError) as exc:
-            result.update({
-                "status": "error", "answer": "本轮问题规划失败，请调整问题或检查模型配置。",
-                "stop_reason": "planner_error", "error": str(exc),
-                "model_usage": budget.snapshot(),
-            })
-            return result
+            retry_exc: Exception | None = None
+            if self._retryable_model_response_error(exc):
+                try:
+                    next_plan = self.planner.plan(
+                        question, history,
+                        **self._disable_thinking_call_kwargs(self.planner.plan, {"budget": budget}),
+                    )
+                    result["planner_retry_count"] = 1
+                    result["planner_retry_strategy"] = "disable_thinking"
+                except (ValueError, RuntimeError) as exc2:
+                    retry_exc = exc2
+            else:
+                retry_exc = exc
+            if retry_exc is not None:
+                result.update({
+                    "status": "error", "answer": "本轮问题规划失败，请调整问题或检查模型配置。",
+                    "stop_reason": "planner_error", "error": str(retry_exc),
+                    "model_usage": budget.snapshot(),
+                })
+                return result
 
         seen_plans: set[str] = set()
         seen_queries: set[tuple[str, tuple[str, ...]]] = set()
@@ -456,13 +506,20 @@ class AdaptiveChatEngine:
                     degraded_from = stop_reason
                     result["error"] = str(exc)
                     break
-                # 证据视图过大导致复核模型返回空内容／截断：减半后重试一次。
-                view_chars = max(1, view_chars // 2)
+                # length 空正文多为思考耗尽 max_tokens：关思考且保留完整视图重试；
+                # 非 length 空正文：关思考并减半视图后重试一次。
+                is_length = self._is_length_empty_error(exc)
+                if not is_length:
+                    view_chars = max(1, view_chars // 2)
                 retry_view = evidence_prompt_view(contexts, max_chars=view_chars)
                 result["reviewer_retry_count"] = 1
+                result["reviewer_retry_strategy"] = (
+                    "disable_thinking_keep_view" if is_length else "disable_thinking_shrink_view"
+                )
                 try:
                     review = self.reviewer.review(
-                        question, contexts, retry_view, reviews, budget=budget,
+                        question, contexts, retry_view, reviews,
+                        **self._disable_thinking_call_kwargs(self.reviewer.review, {"budget": budget}),
                     )
                     evidence_view = retry_view
                 except (ValueError, RuntimeError) as retry_exc:
@@ -547,6 +604,7 @@ class AdaptiveChatEngine:
         result.update({
             "stop_reason": stop_reason,
             "model_usage": budget.snapshot(),
+            "answer_view_evidence_ids": _view_evidence_ids(evidence_view),
         })
         if stop_reason == "clarification_required" and latest_review is not None:
             result.update({
@@ -656,6 +714,22 @@ class AdaptiveChatEngine:
                 "reason": "目标平台的整页数值复核未能完成，不能采用可能错配的 OCR 数值直接作答。",
             })
 
+        delivery_prompt: dict[str, Any] | None = None
+        if self.answer_context_page_delivery != "off":
+            from .answer_context_delivery import apply_answer_context_delivery
+            vision_images, delivery_trace, delivery_prompt = apply_answer_context_delivery(
+                mode=self.answer_context_page_delivery, question=question, contexts=contexts,
+                evidence_view=evidence_view, reviews=reviews, current_images=vision_images,
+                service=self.service, asset_root=self.vision_asset_root,
+                page_root=self.vision_page_root, max_crops=self.vision_max_crops,
+                max_pages=self.vision_max_pages,
+            )
+            result["answer_context_page_delivery"] = delivery_trace
+            if delivery_prompt is not None:
+                evidence_view = {
+                    **evidence_view, "answer_context_page_delivery": delivery_prompt,
+                }
+
         answer: dict[str, Any] | None = None
         answer_error: Exception | None = None
         answer_options = {"images": vision_images} if self.vision_asset_root is not None else {}
@@ -668,22 +742,66 @@ class AdaptiveChatEngine:
             if not self._retryable_model_response_error(exc):
                 answer_error = exc
             else:
-                # 与 reviewer 相同：模型把 token 预算耗在推理上导致正文为空／截断时，
-                # 减半证据视图重试一次，避免整题退化成 run_error。
-                view_chars = max(1, view_chars // 2)
+                # 模型把 token 预算耗在推理（length）导致正文为空时，关思考并保留完整证据视图重试；
+                # 非 length 空正文则关思考并减半证据视图重试。重试视图中的图片/说明仍做一致性裁剪。
+                is_length = self._is_length_empty_error(exc)
+                retry_view_chars = view_chars if is_length else max(1, view_chars // 2)
+                result["answer_retry_strategy"] = (
+                    "disable_thinking_keep_view" if is_length else "disable_thinking_shrink_view"
+                )
+                delivery_ids = (
+                    list(delivery_prompt.get("attached_delivery_evidence_ids") or [])
+                    if delivery_prompt is not None else []
+                )
+                retry_only_ids = answer_only_ids
+                if answer_only_ids is not None and delivery_ids:
+                    retry_only_ids = list(dict.fromkeys([*answer_only_ids, *delivery_ids]))
+                retry_priority_ids = (
+                    list(dict.fromkeys([*final_open_ids, *delivery_ids]))
+                    if self.vision_asset_root is not None else None
+                )
                 evidence_view = evidence_prompt_view(
-                    contexts, max_chars=view_chars, only_ids=answer_only_ids,
-                    priority_ids=final_open_ids if self.vision_asset_root is not None else None,
+                    contexts, max_chars=retry_view_chars, only_ids=retry_only_ids,
+                    priority_ids=retry_priority_ids,
                 )
                 if synthesis_prompt is not None:
                     evidence_view = {
                         **evidence_view, "evidence_synthesis": synthesis_prompt,
                     }
+                retry_visible_ids = {
+                    row["evidence_id"] for row in evidence_view["evidence"]
+                }
+                retry_options = dict(answer_options)
+                if self.vision_asset_root is not None:
+                    # 视图减半后若仍有图片 evidence_id 被挤出，同步剔除对应图片与交付说明，
+                    # 避免模型引用一个不在当前 evidence 里的图片 evidence_id。
+                    retry_images = [
+                        item for item in vision_images
+                        if (item.get("audit") or {}).get("evidence_id") in retry_visible_ids
+                    ]
+                    retry_options = {"images": retry_images}
+                if delivery_prompt is not None:
+                    kept_delivery_ids = [
+                        item for item in delivery_ids if item in retry_visible_ids
+                    ]
+                    if kept_delivery_ids:
+                        evidence_view = {
+                            **evidence_view,
+                            "answer_context_page_delivery": {
+                                **delivery_prompt,
+                                "attached_delivery_evidence_ids": kept_delivery_ids,
+                            },
+                        }
                 result["answer_retry_count"] = 1
+                result["answer_view_evidence_ids"] = _view_evidence_ids(evidence_view)
+                retry_call_kwargs = {
+                    "answer_mode": answer_mode, "gaps": answer_gaps, "budget": budget,
+                    **retry_options,
+                }
                 try:
                     answer = self.answerer.answer(
-                        question, evidence_view, answer_mode=answer_mode,
-                        gaps=answer_gaps, budget=budget, **answer_options,
+                        question, evidence_view,
+                        **self._disable_thinking_call_kwargs(self.answerer.answer, retry_call_kwargs),
                     )
                 except (ValueError, RuntimeError) as retry_exc:
                     answer_error = retry_exc

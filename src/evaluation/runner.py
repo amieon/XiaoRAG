@@ -144,7 +144,10 @@ def _context_observations(result: Mapping[str, Any]) -> list[dict[str, Any]]:
         if isinstance(row, Mapping)
     }
     rows = []
-    for evidence_id in result.get("evidence_ids") or []:
+    # answer_view_evidence_ids 是实际送入回答器的视图证据；旧 result 或测试桩没有该字段时回退引用 ID。
+    raw_ids = result.get("answer_view_evidence_ids")
+    source_ids = raw_ids if isinstance(raw_ids, list) else (result.get("evidence_ids") or [])
+    for evidence_id in dict.fromkeys(item for item in source_ids if isinstance(item, str)):
         row = evidence.get(evidence_id)
         if not row:
             continue
@@ -323,6 +326,7 @@ def _engine_for_task(
         vision_cascade_unresolved=config.get("vision_cascade_unresolved", "partial"),
         evidence_synthesis_mode=config.get("evidence_synthesis", "off"),
         evidence_synthesis_max_tokens=config.get("evidence_synthesis_max_tokens", 1600),
+        answer_context_page_delivery=config.get("answer_context_page_delivery", "off"),
     )
 
 

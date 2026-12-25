@@ -182,6 +182,7 @@ class QueryPlanner:
 
     def plan(
         self, question: str, history: Mapping[str, Any], *, budget: ModelCallBudget,
+        disable_thinking: bool | None = None,
     ) -> dict[str, Any]:
         if not isinstance(question, str) or not question.strip():
             raise ValueError("chat_question_requires_nonempty_string")
@@ -194,6 +195,7 @@ class QueryPlanner:
             payload={"latest_question": cleaned, "history": deepcopy(history)},
             validator=self.guardrails.constrain, budget=budget,
             max_tokens=self.max_tokens, response_format=self.response_format,
+            disable_thinking=disable_thinking,
         )
 
 
@@ -371,7 +373,7 @@ class EvidenceReviewer:
     def review(
         self, question: str, contexts: Sequence[Mapping[str, Any]],
         evidence_view: Mapping[str, Any], previous_reviews: Sequence[Mapping[str, Any]],
-        *, budget: ModelCallBudget,
+        *, budget: ModelCallBudget, disable_thinking: bool | None = None,
     ) -> dict[str, Any]:
         review = complete_json(
             self.client, system_prompt=self.system_prompt,
@@ -383,6 +385,7 @@ class EvidenceReviewer:
             },
             validator=validate_evidence_review, budget=budget,
             max_tokens=self.max_tokens, response_format=self.response_format,
+            disable_thinking=disable_thinking,
         )
         if self.guardrails is not None and review["status"] == "need_more":
             # 补检是为了找回上一轮漏掉的证据；固定用满运行时检索预算，

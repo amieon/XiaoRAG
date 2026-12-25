@@ -49,6 +49,33 @@ def test_chat_result_maps_answer_citations_and_context_pages():
     assert run["context_evidence"][0]["rank"] is None
 
 
+def test_context_observations_use_full_answer_view_not_only_cited_ids():
+    # 回答器视图里有 ev_a(页3) 与 ev_b(页9)，模型正文只引用了 ev_a；
+    # context_evidence 应记录全部送入模型的证据（页3和页9），而不是只有被引用的页3。
+    result = {
+        "status": "answered", "stop_reason": "ready",
+        "answer": "HTML [ev_a]", "evidence_ids": ["ev_a"],
+        "answer_view_evidence_ids": ["ev_a", "ev_b"],
+        "task_contexts": [{"evidence": [
+            {"evidence_id": "ev_a", "document_id": "doc_test", "unit_id": "u3",
+             "page_numbers": [3]},
+            {"evidence_id": "ev_b", "document_id": "doc_test", "unit_id": "u9",
+             "page_numbers": [9]},
+        ]}],
+    }
+    run = run_from_chat_result(task(), result, [
+        {"document_id": "doc_test", "page_number": 3, "unit_id": "u3", "rank": 1},
+    ])
+    assert [row["page_number"] for row in run["context_evidence"]] == [3, 9]
+
+    # 显式空视图列表代表回答器确实没看到证据，不应回退成引用列表
+    empty_view = dict(result, answer_view_evidence_ids=[])
+    run_empty = run_from_chat_result(task(), empty_view, [
+        {"document_id": "doc_test", "page_number": 3, "unit_id": "u3", "rank": 1},
+    ])
+    assert run_empty["context_evidence"] == []
+
+
 def test_insufficient_is_refusal_but_runtime_failure_is_error():
     insufficient = run_from_chat_result(task(), {
         "status": "insufficient", "stop_reason": "no_new_evidence_progress",

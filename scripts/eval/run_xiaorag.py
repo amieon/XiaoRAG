@@ -105,6 +105,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--evidence-synthesis-max-tokens", type=int, default=1600)
     parser.add_argument(
+        "--answer-context-page-delivery", choices=("off", "conservative", "conservative_append"),
+        default="off",
+        help="独立整页交付：off 关闭；conservative 保守门槛选页替换合并；conservative_append 同门槛只补缺失整页、只增不减；默认 off",
+    )
+    parser.add_argument(
         "--direct-plan", action="store_true",
         help="首计划使用确定性单组语义检索，不调用规划 LLM；用于检索／回答基线",
     )
@@ -140,6 +145,7 @@ def _config(args: argparse.Namespace) -> dict:
         "neighbor_expansion": args.neighbor_expansion,
         "evidence_synthesis": args.evidence_synthesis,
         "evidence_synthesis_max_tokens": args.evidence_synthesis_max_tokens,
+        "answer_context_page_delivery": args.answer_context_page_delivery,
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,

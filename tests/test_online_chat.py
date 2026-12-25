@@ -182,6 +182,22 @@ def make_engine(session, planner, reviewer, answerer=None, **options):
     )
 
 
+def test_chat_turn_records_answer_view_ids_beyond_cited_ids():
+    # 检索到 2 条证据，StubAnswerer 只引用第 1 条；answer_view_evidence_ids 必须保留全部 2 条视图证据。
+    u1 = text_unit("u1", "正文第一段", document_id="doc1")
+    u2 = dict(text_unit("u2", "补充第二段", document_id="doc1"), page_numbers=[5],
+              source_refs=[{"block_id": "block:u2", "page_number": 5}])
+    engine = make_engine(
+        FakeSession([u1, u2]), StubPlanner(make_plan("问题")), StubReviewer(review("ready")),
+        StubAnswerer(),
+    )
+    result = engine.run_turn("问题", {}, budget=ModelCallBudget())
+    assert result["status"] == "answered"
+    assert len(result["evidence_ids"]) == 1
+    assert set(result["answer_view_evidence_ids"]) == {row["evidence_id"] for row in result["task_contexts"][-1]["evidence"]}
+    assert len(result["answer_view_evidence_ids"]) >= 2
+
+
 def test_planner_accepts_generic_and_runtime_document_scope_without_model_privileges():
     raw = make_plan("开放任务", docs=["doc1"])
     raw["task_type"] = "generic"
