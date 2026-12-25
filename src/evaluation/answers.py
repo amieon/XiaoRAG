@@ -18,7 +18,7 @@ _PREFIX_RE = re.compile(
 )
 _NUMBER_RE = re.compile(
     r"^(?P<number>[+-]?(?:\d+(?:\.\d*)?|\.\d+))"
-    r"(?:\s*(?P<suffix>%|percent|percentage|million|billion|thousand|miles?|usd))?$",
+    r"(?:\s*(?P<suffix>%|percent|percentage|percentage\s+points?|million|billion|thousand|miles?|usd))?$",
     re.IGNORECASE,
 )
 _UNANSWERABLE_MARKERS = (
@@ -99,7 +99,7 @@ def _parse_number(value: Any) -> tuple[float, bool] | None:
     if not math.isfinite(number):
         return None
     suffix = (match.group("suffix") or "").casefold()
-    return number, suffix in {"%", "percent", "percentage"}
+    return number, suffix in {"%", "percent", "percentage", "percentage point", "percentage points"}
 
 
 def _close(gold: float, prediction: float, spec: Mapping[str, Any]) -> bool:

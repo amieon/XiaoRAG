@@ -240,7 +240,8 @@ def _answer_output_instruction(task: Mapping[str, Any]) -> str:
     }[kind]
     return (
         "本次是结构化答案评测。在 answer_mode=answered 时，" + specific
-        + "仍须追加真实 [evidence_id] 引用。"
+        + "若 answer_mode=partial 因 Final Open 图片补足证据而改为 status=answered，也必须按上述相同简洁格式输出，"
+        "不要保留“平台占比为”等解释性前缀。仍须追加真实 [evidence_id] 引用。"
         "answer_mode=partial 时以“证据不足，无法确定”开头并简短说明缺口，但随后仍须写出证据里已直接给出的取值或统计（例如全量清单的计数、页面文本中的 URL／编号／名称）并标注 evidence_id，不得只写缺口；"
         "若问题要求最大、最高、排名或完整比较，而证据未覆盖全部必要比较对象，"
         "不得给出确定答案、名次或唯一候选，也不得把当前唯一可见候选当成第一名。"
@@ -320,6 +321,8 @@ def _engine_for_task(
         vision_cascade_max_verifier_calls=config.get("vision_cascade_max_verifier_calls", 2),
         vision_cascade_max_tokens=config.get("vision_cascade_max_tokens", 1600),
         vision_cascade_unresolved=config.get("vision_cascade_unresolved", "partial"),
+        evidence_synthesis_mode=config.get("evidence_synthesis", "off"),
+        evidence_synthesis_max_tokens=config.get("evidence_synthesis_max_tokens", 1600),
     )
 
 
@@ -402,6 +405,7 @@ def run_xiaorag_evaluation(
         boilerplate_demotion=settings.get("boilerplate_demotion", False),
         accepted_quality_statuses=tuple(config["accepted_quality_statuses"]),
         evidence_source="knowledge_units",
+        routing={"neighbor_expansion": config.get("neighbor_expansion", "off")},
     )
     frozen = {
         **settings, "task_set_sha256": task_hash,

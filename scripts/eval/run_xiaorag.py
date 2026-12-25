@@ -96,6 +96,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--vision-cascade-unresolved", choices=("partial", "keep_original"), default="partial",
     )
     parser.add_argument(
+        "--neighbor-expansion", choices=("off", "auto"), default="off",
+        help="MAGE-Lite：固定预算内以相关邻页证据置换低分尾部；默认 off",
+    )
+    parser.add_argument(
+        "--evidence-synthesis", choices=("off", "auto"), default="off",
+        help="SLIDERS-Lite：对数值/比较/列表证据做结构化调和与保守计算；默认 off",
+    )
+    parser.add_argument("--evidence-synthesis-max-tokens", type=int, default=1600)
+    parser.add_argument(
         "--direct-plan", action="store_true",
         help="首计划使用确定性单组语义检索，不调用规划 LLM；用于检索／回答基线",
     )
@@ -128,6 +137,9 @@ def _config(args: argparse.Namespace) -> dict:
         "vision_cascade_max_verifier_calls": args.vision_cascade_max_verifier_calls,
         "vision_cascade_max_tokens": args.vision_cascade_max_tokens,
         "vision_cascade_unresolved": args.vision_cascade_unresolved,
+        "neighbor_expansion": args.neighbor_expansion,
+        "evidence_synthesis": args.evidence_synthesis,
+        "evidence_synthesis_max_tokens": args.evidence_synthesis_max_tokens,
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,
@@ -166,6 +178,7 @@ def validate_vision_cascade_args(args: argparse.Namespace, parser: argparse.Argu
         (args.vision_cascade_max_calls, "--vision-cascade-max-calls", 1),
         (args.vision_cascade_max_verifier_calls, "--vision-cascade-max-verifier-calls", 0),
         (args.vision_cascade_max_tokens, "--vision-cascade-max-tokens", 128),
+        (args.evidence_synthesis_max_tokens, "--evidence-synthesis-max-tokens", 128),
     ):
         if value < minimum:
             parser.error(f"{option}_must_be_at_least_{minimum}")

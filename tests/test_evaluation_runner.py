@@ -128,6 +128,7 @@ def test_direct_planner_uses_runtime_max_top_k_without_hardcoded_ten():
 
 def test_concise_answer_instruction_uses_type_but_not_gold_value():
     instruction = _answer_output_instruction(task())
+    assert "status=answered" in instruction and "Final Open" in instruction
     assert "最短充分" in instruction
     assert "不得给出确定答案、名次或唯一候选" in instruction
     assert "HTML" not in instruction

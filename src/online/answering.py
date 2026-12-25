@@ -99,16 +99,34 @@ class EvidenceAnswerer:
         if not evidence:
             raise ValueError("answerer_requires_retained_evidence")
         allowed_ids = {row["evidence_id"] for row in evidence}
+        synthesis = evidence_view.get("evidence_synthesis")
+        synthesis_prompt = ""
+        if isinstance(synthesis, Mapping):
+            synthesis_prompt = (
+                "\nevidence_synthesis 是程序对当前证据做去重和原文定位后的结构化记录，不是额外事实来源。"
+                "每条记录必须回查其 quote 和 evidence_id；conflict 非空或记录标为 conflict 时，不得静默选择冲突值。"
+                "calculation_results 中给出了通过数值与单位检查的确定性计算，只有其输入记录确实对应问题所问对象、平台、期间和口径时才采用；"
+                "quote_source=page_image 的记录来自程序核验后附带的整页图，quote 不要求能在 OCR 文本中找到，可用于补足或纠正该页 OCR 缺漏／错配。"
+                "source_mode=verified_page_images 时，records 为空是正常的：直接阅读随消息附带的整页图和 target_scope，以图中明确印出的数值为准；"
+                "但答案只能引用当前 evidence 中的真实 evidence_id，且不得把表中不存在的对象写入答案。"
+            )
+        evidence_prompt = {
+            key: value for key, value in evidence_view.items() if key != "evidence_synthesis"
+        }
+        payload: dict[str, Any] = {
+            "question": question, "answer_mode": answer_mode,
+            "evidence": evidence_prompt, "gaps": list(gaps),
+        }
+        if synthesis_prompt:
+            payload["evidence_synthesis"] = synthesis
         return complete_json(
             self.client, system_prompt=(
                 ANSWER_SYSTEM_PROMPT
                 + (VISION_IMAGE_COUNTING_PROMPT if images else "")
+                + synthesis_prompt
                 + ("\n" + self.output_instruction if self.output_instruction else "")
             ),
-            payload={
-                "question": question, "answer_mode": answer_mode,
-                "evidence": evidence_view, "gaps": list(gaps),
-            },
+            payload=payload,
             validator=lambda value: validate_chat_answer(value, allowed_evidence_ids=allowed_ids),
             budget=budget, max_tokens=self.max_tokens, response_format=self.response_format,
             images=images, use_reserved=True,

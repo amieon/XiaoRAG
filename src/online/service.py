@@ -238,6 +238,18 @@ class EvidenceTaskService:
             raise ValueError("routing_full_scan_max_records_must_be_positive_integer")
         self.full_scan_mode = full_scan_mode
         self.full_scan_max_records = full_scan_max_records
+        neighbor_mode = config.get("neighbor_expansion", "off")
+        if neighbor_mode not in {"off", "auto"}:
+            raise ValueError("routing_neighbor_expansion_must_be_off_or_auto")
+        neighbor_max_added = config.get("neighbor_max_added", 4)
+        neighbor_max_pages = config.get("neighbor_max_pages", 2)
+        if type(neighbor_max_added) is not int or neighbor_max_added < 1:
+            raise ValueError("routing_neighbor_max_added_must_be_positive_integer")
+        if type(neighbor_max_pages) is not int or neighbor_max_pages < 1:
+            raise ValueError("routing_neighbor_max_pages_must_be_positive_integer")
+        self.routing_neighbor_expansion = neighbor_mode
+        self.neighbor_max_added = neighbor_max_added
+        self.neighbor_max_pages = neighbor_max_pages
         self._sibling_cache: dict[str, dict[str, list[str]]] = {}
         self._inventory_cache: dict[str, set[str]] = {}
 
@@ -535,7 +547,9 @@ class EvidenceTaskService:
         # 扩展上下文是补充材料，不参与覆盖计数：否则整节全文一进来就"覆盖"了。
         rows = [
             row for row in evidence
-            if row.get("derivation") != "expanded_parent_context"
+            if row.get("derivation") not in {
+                "expanded_parent_context", "page_neighbor_expansion",
+            }
         ]
         documents = {row["document_id"] for row in rows}
         return (
@@ -1018,8 +1032,11 @@ class EvidenceTaskService:
     def build_task_context(
         self, plan: Mapping[str, Any], *, principals: Iterable[str],
         open_evidence: Iterable[Mapping[str, Any]] = (),
+        question: str | None = None,
     ) -> dict[str, Any]:
         plan = validate_query_plan(plan)
+        if question is not None and (not isinstance(question, str) or not question.strip()):
+            raise ValueError("task_context_question_must_be_nonempty_string")
         if isinstance(principals, (str, bytes)):
             raise ValueError("caller_principals_requires_string_iterable_not_single_string")
         caller = {value.strip() for value in principals if isinstance(value, str) and value.strip()}
@@ -1283,12 +1300,16 @@ class EvidenceTaskService:
                     base_k * (2 ** round_no), scoped=False,
                 )
         self._inject_opened_evidence(plan, groups, states, decisions, caller, open_evidence)
-        return self._context(plan, groups, states, decisions, principals=caller)
+        return self._context(
+            plan, groups, states, decisions, principals=caller,
+            original_question=question,
+        )
 
     def _context(
         self, plan: dict[str, Any], groups: list[dict[str, Any]],
         states: dict[str, dict[str, Any]], decisions: Mapping[str, dict[str, Any]],
         *, status: str | None = None, principals: set[str] | None = None,
+        original_question: str | None = None,
     ) -> dict[str, Any]:
         group_order = {group["group_id"]: index for index, group in enumerate(groups)}
         evidence_by_id: dict[str, dict[str, Any]] = {}
@@ -1347,6 +1368,115 @@ class EvidenceTaskService:
             )
             for group in groups
         }
+        # MAGE-Lite：固定预算内做一对一邻页置换，不用邻页凑检索覆盖数。
+        neighbor_added_by_group: dict[str, set[str]] = {
+            group["group_id"]: set() for group in groups
+        }
+        neighbor_trace: dict[str, Any] = {
+            "mode": self.routing_neighbor_expansion,
+            "added_count": 0, "replaced_count": 0,
+            "added_evidence_ids": [], "replaced_evidence_ids": [],
+            "skipped_budget": 0,
+        }
+        if (
+            status != "forbidden" and self.routing_neighbor_expansion == "auto"
+            and principals
+        ):
+            from .neighbor_expansion import collect_neighbor_candidates
+
+            candidates, neighbor_trace = collect_neighbor_candidates(
+                question=original_question or plan["query"], plan=plan, groups=groups, states=states,
+                retained_ids=retained_ids, evidence_by_id=evidence_by_id,
+                retained_by_group=retained_by_group, service=self,
+                principals=principals,
+            )
+            neighbor_trace.update({
+                "mode": self.routing_neighbor_expansion,
+                "added_count": 0, "replaced_count": 0,
+                "added_evidence_ids": [], "replaced_evidence_ids": [],
+                "skipped_budget": 0,
+            })
+            anchor_ids = set(neighbor_trace.get("anchor_ids") or [])
+            base_pages = {
+                (row.get("document_id"), page)
+                for row in evidence_by_id.values() if row.get("evidence_id") in retained_ids
+                for page in (row.get("page_numbers") or []) if type(page) is int
+            }
+            added_pages: set[tuple[str, int]] = set()
+
+            def context_cost(row: Mapping[str, Any]) -> int:
+                text = row.get("body_text") or row.get("search_text") or ""
+                return len(row.get("context_prefix") or "") + len(text)
+
+            for candidate in candidates:
+                group_id = candidate["group_id"]
+                page_key = (candidate["document_id"], candidate["page_number"])
+                if len(neighbor_trace["added_evidence_ids"]) >= self.neighbor_max_added:
+                    break
+                if (
+                    page_key not in base_pages and page_key not in added_pages
+                    and len(added_pages) >= self.neighbor_max_pages
+                ):
+                    continue
+                # 只从同组、非锚点、非派生且不被其他组共享的尾部置换，避免跨组误删。
+                tails = [
+                    item for item in retained_by_group[group_id]
+                    if item in evidence_by_id and item not in anchor_ids
+                    and item not in neighbor_added_by_group[group_id]
+                    and not evidence_by_id[item].get("derivation")
+                    and group_ids_by_evidence.get(item, {group_id}) <= {group_id}
+                ]
+                tails.sort(key=lambda item: self._evidence_priority(evidence_by_id[item]), reverse=True)
+                expanded = deepcopy(candidate["evidence"])
+                expanded.update({
+                    "derivation": "page_neighbor_expansion",
+                    "expansion_kind": "page_neighbor",
+                    "expanded_from": sorted(candidate["anchor_ids"]),
+                    "neighbor_page_number": candidate["page_number"],
+                })
+                retrieval = dict(expanded.get("retrieval") or {})
+                retrieval["mode"] = "neighbor_expansion"
+                expanded["retrieval"] = retrieval
+                cost = context_cost(expanded)
+                replacement = next((
+                    tail for tail in tails
+                    if used_chars - context_cost(evidence_by_id[tail]) + cost
+                    <= plan["limits"]["context_budget_chars"]
+                ), None)
+                if replacement is None:
+                    neighbor_trace["skipped_budget"] += 1
+                    continue
+                old_cost = context_cost(evidence_by_id[replacement])
+                retained_ids.remove(replacement)
+                retained_by_group[group_id].discard(replacement)
+                used_chars -= old_cost
+                evidence_id = expanded["evidence_id"]
+                evidence_by_id[evidence_id] = expanded
+                retained_ids.add(evidence_id)
+                retained_by_group[group_id].add(evidence_id)
+                neighbor_added_by_group[group_id].add(evidence_id)
+                group_ids_by_evidence.setdefault(evidence_id, set()).add(group_id)
+                used_chars += cost
+                if page_key not in base_pages:
+                    added_pages.add(page_key)
+                neighbor_trace["added_evidence_ids"].append(evidence_id)
+                neighbor_trace["replaced_evidence_ids"].append(replacement)
+
+            neighbor_trace["added_count"] = len(neighbor_trace["added_evidence_ids"])
+            neighbor_trace["replaced_count"] = len(neighbor_trace["replaced_evidence_ids"])
+            # 置换可能移除原组的多余保留项；按原始非派生证据重新核算上下文覆盖。
+            context_coverage = {
+                group["group_id"]: self._covered(
+                    group,
+                    [
+                        evidence_by_id[evidence_id]
+                        for evidence_id in retained_by_group[group["group_id"]]
+                        if evidence_id in evidence_by_id
+                    ],
+                )
+                for group in groups
+            }
+
         # 覆盖满足之后，用剩余预算按"同父相邻 → parent 全文"阶梯补充上下文；
         # 扩展记录不参与覆盖计数，也不会挤掉必选组的原始证据。
         expansion_added: dict[str, list[str]] = {group["group_id"]: [] for group in groups}
@@ -1446,10 +1576,11 @@ class EvidenceTaskService:
                 "retrieval_covered": retrieved_coverage[group_id],
                 "context_covered": context_coverage[group_id],
                 "evidence_ids": list(state["evidence"]),
-                "context_evidence_ids": [
+                "context_evidence_ids": list(dict.fromkeys([
                     evidence_id for evidence_id in state["evidence"]
                     if evidence_id in retained_by_group[group_id]
-                ],
+                ] + sorted(neighbor_added_by_group[group_id]))),
+                "neighbor_expanded_evidence_ids": sorted(neighbor_added_by_group[group_id]),
                 "budget_excluded_evidence_ids": budget_excluded[group_id],
                 "refill_rounds": state["refill_rounds"],
                 "search_attempts": state["attempts"],
@@ -1523,8 +1654,10 @@ class EvidenceTaskService:
                 "chapter_scope_fallback": self.routing_chapter_scope_fallback,
                 "parent_expansion": self.routing_parent_expansion,
                 "parent_expansion_neighbors": self.routing_expansion_neighbors,
+                "neighbor_expansion": self.routing_neighbor_expansion,
                 "available_sources": sorted(self.sessions),
             },
+            "neighbor_expansion": neighbor_trace,
             "expansion": {
                 "mode": self.routing_parent_expansion,
                 "added_count": sum(len(value) for value in expansion_added.values()),

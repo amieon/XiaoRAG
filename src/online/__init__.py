@@ -31,6 +31,11 @@ from .planner import (
     validate_evidence_review,
 )
 from .conflicts import CONFLICT_SCHEMA, detect_conflicts
+from .evidence_synthesis import (
+    EVIDENCE_SYNTHESIS_SCHEMA,
+    evidence_synthesis_intent,
+    reconcile_synthesis_rows,
+)
 from .planning import (
     EVIDENCE_SOURCE_CHOICES,
     QUERY_PLAN_SCHEMA,
@@ -69,7 +74,8 @@ __all__ = [
     "EvidenceAnswerer", "validate_chat_answer", "AdaptiveChatEngine",
     "ConversationSession", "principal_scope_hash", "evidence_prompt_view",
     "context_review_view", "fingerprint_index",
-    "CONFLICT_SCHEMA", "detect_conflicts", "QUERY_CLEANING_SCHEMA",
+    "CONFLICT_SCHEMA", "detect_conflicts", "EVIDENCE_SYNTHESIS_SCHEMA",
+    "evidence_synthesis_intent", "reconcile_synthesis_rows", "QUERY_CLEANING_SCHEMA",
     "EVIDENCE_SOURCE_CHOICES", "ROUTING_MODES",
     "UNTRUSTED_INPUT_NOTICE",
     "QueryRejectedError", "detect_prompt_injection", "extract_query_hints",

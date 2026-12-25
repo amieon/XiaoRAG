@@ -39,6 +39,7 @@ class AdaptiveChatEngine:
         vision_cascade_mode: str = "off", vision_cascade_max_images: int = 8,
         vision_cascade_max_calls: int = 10, vision_cascade_max_verifier_calls: int = 2,
         vision_cascade_max_tokens: int = 1600, vision_cascade_unresolved: str = "partial",
+        evidence_synthesis_mode: str = "off", evidence_synthesis_max_tokens: int = 1600,
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -100,6 +101,12 @@ class AdaptiveChatEngine:
         self.vision_cascade_max_verifier_calls = vision_cascade_max_verifier_calls
         self.vision_cascade_max_tokens = vision_cascade_max_tokens
         self.vision_cascade_unresolved = vision_cascade_unresolved
+        if evidence_synthesis_mode not in {"off", "auto"}:
+            raise ValueError("evidence_synthesis_mode_invalid")
+        if type(evidence_synthesis_max_tokens) is not int or evidence_synthesis_max_tokens < 128:
+            raise ValueError("evidence_synthesis_max_tokens_invalid")
+        self.evidence_synthesis_mode = evidence_synthesis_mode
+        self.evidence_synthesis_max_tokens = evidence_synthesis_max_tokens
 
     def _budget(self) -> ModelCallBudget:
         return ModelCallBudget(max_calls=self.max_model_calls, max_tokens=self.max_model_tokens)
@@ -136,6 +143,86 @@ class AdaptiveChatEngine:
             max_tokens=self.vision_cascade_max_tokens,
             unresolved=self.vision_cascade_unresolved,
         )
+
+    def _run_synthesis_with_visual_check(
+        self, *, question: str, contexts: list[Mapping[str, Any]],
+        evidence_view: Mapping[str, Any], intent: Mapping[str, Any], budget: ModelCallBudget,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any], list[dict[str, Any]]]:
+        """SLIDERS 只定目标作用域和选整页；图像直接交最终回答器，不再多调一次视觉 JSON 模型。"""
+        from .evidence_synthesis import EVIDENCE_SYNTHESIS_SCHEMA, run_evidence_synthesis
+        client = getattr(self.answerer, "client", None) or getattr(self.planner, "client", None)
+        synthesis_prompt, text_trace = run_evidence_synthesis(
+            question=question, evidence_view=evidence_view, intent=intent,
+            client=client, budget=budget,
+            max_tokens=self.evidence_synthesis_max_tokens,
+            response_format=getattr(self.answerer, "response_format", True),
+        )
+        request = text_trace.get("visual_check_request") or {}
+        if not request.get("needed"):
+            return synthesis_prompt, text_trace, []
+
+        text_summary = {
+            key: text_trace.get(key)
+            for key in (
+                "status", "reason", "raw_row_count", "grounded_row_count",
+                "reconciled_row_count", "calculation", "scope",
+            )
+        }
+        operation = intent.get("operation")
+        record_kind = intent.get("record_kind")
+
+        def unresolved(reason: str, image_trace: Mapping[str, Any] | None = None):
+            trace = {
+                "mode": "auto", "stage": "scope_image_answer", "status": "fallback",
+                "reason": reason, "operation": operation, "record_kind": record_kind,
+                "scope": text_trace.get("scope") or {},
+                "check_reason": request.get("reason"),
+                "text_extraction": text_summary,
+                "block_unverified_text_answer": True,
+            }
+            if image_trace is not None:
+                trace["image_trace"] = dict(image_trace)
+            return None, trace, []
+
+        if self.vision_asset_root is None:
+            return unresolved("scoped_visual_check_vision_assets_not_configured")
+        evidence_ids = [item for item in (request.get("evidence_ids") or []) if isinstance(item, str)]
+        if not evidence_ids:
+            return unresolved("scoped_visual_check_no_target_page_evidence")
+        from .vision import build_final_open_images
+        if self.vision_max_pages < 1:
+            return unresolved("scoped_visual_check_page_budget_zero")
+        try:
+            images, image_trace = build_final_open_images(
+                contexts, evidence_ids, service=self.service,
+                asset_root=self.vision_asset_root, page_root=self.vision_page_root,
+                max_crops=0, max_pages=1,
+            )
+        except (OSError, ValueError) as exc:
+            return unresolved(f"scoped_visual_check_image_build_failed:{type(exc).__name__}")
+        if not images:
+            return unresolved("scoped_visual_check_no_verified_full_pages", image_trace)
+
+        scope = text_trace.get("scope") or {}
+        scope_prompt = {
+            "schema_version": EVIDENCE_SYNTHESIS_SCHEMA, "operation": operation,
+            "source_mode": "verified_page_images", "target_scope": scope,
+            "records": [], "conflicts": [], "calculation_results": [],
+            "usage_rules": [
+                "target_scope 已由文本证据和链接条件核验，随回答消息附上的是目标平台的一张已核验整页图。",
+                "直接读取整页图中明确印出的目标指标数值与标签；records 为空是正常的，不要为了迎合文本而输出旧计算。",
+                "若文本 OCR 与整页图冲突或整页图含有文本漏掉的图表项，以整页图直接读数为准；答案引用对应 evidence_id。",
+            ],
+        }
+        trace = {
+            "mode": "auto", "stage": "scope_image_answer", "status": "applied", "reason": None,
+            "operation": operation, "record_kind": record_kind, "scope": scope,
+            "check_reason": request.get("reason"), "text_extraction": text_summary,
+            "image_trace": image_trace, "answerer_image_evidence_ids": [
+                image["audit"]["evidence_id"] for image in images
+            ],
+        }
+        return scope_prompt, trace, images
 
     @staticmethod
     def _accept_cascade_output(output: dict[str, Any], trace: Mapping[str, Any]) -> bool:
@@ -303,14 +390,21 @@ class AdaptiveChatEngine:
             seen_queries.update(queries)
             seen_rounds.add(round_key)
             before_ids = self._known_evidence_ids(contexts)
+            question_kwarg = (
+                {"question": question}
+                if isinstance(self.service, EvidenceTaskService) else {}
+            )
             if pending_open:
                 # 复核器点名打开的图块正文：不过 BM25，直接注入下一轮上下文。
                 context = self.service.build_task_context(
                     next_plan, principals=self.principals, open_evidence=pending_open,
+                    **question_kwarg,
                 )
                 pending_open = []
             else:
-                context = self.service.build_task_context(next_plan, principals=self.principals)
+                context = self.service.build_task_context(
+                    next_plan, principals=self.principals, **question_kwarg,
+                )
             contexts.append(context)
             search_used += self._search_count(context)
             if search_used > self.max_search_calls:
@@ -509,13 +603,66 @@ class AdaptiveChatEngine:
                 )
                 pre_output["model_usage"] = budget.snapshot()
                 return pre_output
+        synthesis_prompt: dict[str, Any] | None = None
+        scope_images: list[dict[str, Any]] = []
+        block_unverified_text_answer = False
+        if self.evidence_synthesis_mode == "auto":
+            from .evidence_synthesis import evidence_synthesis_intent
+            intent = evidence_synthesis_intent(question, evidence_view)
+            if not intent["trigger"]:
+                result["evidence_synthesis"] = {
+                    "mode": "auto", "status": "not_applicable",
+                    "reason": intent["reason"], "operation": None,
+                }
+            elif vision_images:
+                result["evidence_synthesis"] = {
+                    "mode": "auto", "status": "fallback",
+                    "reason": "vision_payload_present_text_extractor_skipped",
+                    "operation": intent["operation"],
+                }
+            else:
+                # 保留最终回答器预算；目标整页直接随最终回答一起给 VLM，不再额外抽取一次 JSON。
+                synthesis_prompt, synthesis_trace, scope_images = self._run_synthesis_with_visual_check(
+                    question=question, contexts=contexts, evidence_view=evidence_view,
+                    intent=intent, budget=budget,
+                )
+                result["evidence_synthesis"] = synthesis_trace
+                block_unverified_text_answer = bool(
+                    synthesis_trace.get("block_unverified_text_answer")
+                )
+                if scope_images:
+                    seen_sha = {
+                        (image.get("audit") or {}).get("sha256") for image in vision_images
+                    }
+                    for image in scope_images:
+                        digest = (image.get("audit") or {}).get("sha256")
+                        if digest not in seen_sha:
+                            vision_images.append(image)
+                            seen_sha.add(digest)
+                    synthesis_prompt = dict(synthesis_prompt or {})
+                    synthesis_prompt["attached_image_evidence_ids"] = sorted({
+                        (image.get("audit") or {}).get("evidence_id") for image in scope_images
+                    })
+                if synthesis_prompt is not None:
+                    evidence_view = {
+                        **evidence_view, "evidence_synthesis": synthesis_prompt,
+                    }
+
+        answer_gaps = list(contexts[-1].get("gaps") or [])
+        if block_unverified_text_answer and not scope_images:
+            answer_mode = "partial"
+            answer_gaps.insert(0, {
+                "group_id": "scope_image_verification", "required": True,
+                "reason": "目标平台的整页数值复核未能完成，不能采用可能错配的 OCR 数值直接作答。",
+            })
+
         answer: dict[str, Any] | None = None
         answer_error: Exception | None = None
         answer_options = {"images": vision_images} if self.vision_asset_root is not None else {}
         try:
             answer = self.answerer.answer(
                 question, evidence_view, answer_mode=answer_mode,
-                gaps=contexts[-1].get("gaps") or [], budget=budget, **answer_options,
+                gaps=answer_gaps, budget=budget, **answer_options,
             )
         except (ValueError, RuntimeError) as exc:
             if not self._retryable_model_response_error(exc):
@@ -528,11 +675,15 @@ class AdaptiveChatEngine:
                     contexts, max_chars=view_chars, only_ids=answer_only_ids,
                     priority_ids=final_open_ids if self.vision_asset_root is not None else None,
                 )
+                if synthesis_prompt is not None:
+                    evidence_view = {
+                        **evidence_view, "evidence_synthesis": synthesis_prompt,
+                    }
                 result["answer_retry_count"] = 1
                 try:
                     answer = self.answerer.answer(
                         question, evidence_view, answer_mode=answer_mode,
-                        gaps=contexts[-1].get("gaps") or [], budget=budget, **answer_options,
+                        gaps=answer_gaps, budget=budget, **answer_options,
                     )
                 except (ValueError, RuntimeError) as retry_exc:
                     answer_error = retry_exc
