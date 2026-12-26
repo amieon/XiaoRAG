@@ -105,9 +105,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--evidence-synthesis-max-tokens", type=int, default=1600)
     parser.add_argument(
-        "--answer-context-page-delivery", choices=("off", "conservative", "conservative_append"),
+        "--answer-context-page-delivery",
+        choices=("off", "conservative", "conservative_append", "conservative_append_all"),
         default="off",
-        help="独立整页交付：off 关闭；conservative 保守门槛选页替换合并；conservative_append 同门槛只补缺失整页、只增不减；默认 off",
+        help=(
+            "独立整页交付：off 关闭；conservative 保守门槛选页替换合并；conservative_append 非 ready 只增不减补页；"
+            "conservative_append_all 不分 ready/non-ready 均只增不减补页至上限；默认 off"
+        ),
+    )
+    parser.add_argument(
+        "--constraint-gate", choices=("off", "year_consistency"), default="off",
+        help="代码级显式条件一致性门禁：year_consistency 在 ready 证据与问题显式年份零交集时转复核拒答/整页图复核；默认 off",
+    )
+    parser.add_argument(
+        "--condition-fidelity-prompt", action="store_true",
+        help="注入硬条件保真补充提示词（审稿不改年份/人群/专名、回答人数换算与整页图核对、单值不套数组等）；默认关闭",
     )
     parser.add_argument(
         "--answer-view-filter-mode", choices=("strict", "conservative_append"), default="strict",
@@ -151,6 +163,8 @@ def _config(args: argparse.Namespace) -> dict:
         "evidence_synthesis": args.evidence_synthesis,
         "evidence_synthesis_max_tokens": args.evidence_synthesis_max_tokens,
         "answer_context_page_delivery": args.answer_context_page_delivery,
+        "constraint_gate": args.constraint_gate,
+        "condition_fidelity_prompt": bool(args.condition_fidelity_prompt),
         "answer_view_filter_mode": args.answer_view_filter_mode,
         "answer_view_filter_max_extra": args.answer_view_filter_max_extra,
         "retrieval_backend": args.retrieval_backend,
