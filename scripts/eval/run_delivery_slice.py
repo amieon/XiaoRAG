@@ -204,6 +204,8 @@ def write_slice_comparison(
         "",
     ]
     for name, info in strata_summary.items():
+        if name == "__all__":
+            continue
         for f in info["flips"]:
             lines.append(f"- `{f['task_id'][-6:]}` ({name})：{f['base_score']} → {f['new_score']}｜v4 pred=`{f['base_pred']}` → 新 pred=`{f['new_pred']}`")
 

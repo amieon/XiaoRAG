@@ -173,7 +173,7 @@ def write_comparison(
         "v2_merged": Path("outputs/eval/mmlong-v2-merged-official-ext-flash-v1"),
         "v3_leaky": Path("outputs/eval/mmlong-v3-official-ext-flash-v1"),
     }
-    bundles = {"v4_new": new_bundle}
+    bundles = {tag: new_bundle}
     for name, folder in baselines.items():
         b = _load_official_bundle(folder)
         if b is not None:
