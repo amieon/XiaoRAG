@@ -306,9 +306,10 @@ def test_conservative_append_gate_and_missing_target_priority():
     ev = {"evidence": [{"evidence_id": "ev_open"}, {"evidence_id": "ev_ans"}, {"evidence_id": "ev_other"}]}
     revs = [{"status": "need_more", "answer_evidence_ids": ["ev_ans", "ev_hidden"], "open_evidence_ids": ["ev_open"]}]
     cur = [image("p17", page=17, kind="page"), image("c17", page=17, kind="crop")]
-    target_pages, page_ids = missing_page_candidates(contexts, ev, revs, cur)
-    assert target_pages == [18, 19]  # 17 已整页附上，20 不可见，被排除
-    assert page_ids[18] == ["ev_ans"] and page_ids[19] == ["ev_other"]
+    target_keys, page_ids = missing_page_candidates(contexts, ev, revs, cur)
+    # 键是（文档, 页码）；这些夹具行没有 document_id，所以是 (None, 页码)。
+    assert target_keys == [(None, 18), (None, 19)]  # 17 已整页附上，20 不可见，被排除
+    assert page_ids[(None, 18)] == ["ev_ans"] and page_ids[(None, 19)] == ["ev_other"]
 
 
 def test_merge_append_only_pages_never_drops_current_images():

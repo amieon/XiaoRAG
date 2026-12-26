@@ -1381,7 +1381,7 @@ class EvidenceTaskService:
             "mode": self.routing_neighbor_expansion,
             "added_count": 0, "replaced_count": 0,
             "added_evidence_ids": [], "replaced_evidence_ids": [],
-            "skipped_budget": 0,
+            "skipped_budget": 0, "skipped_coverage_guard": 0,
         }
         if (
             status != "forbidden" and self.routing_neighbor_expansion == "auto"
@@ -1399,7 +1399,7 @@ class EvidenceTaskService:
                 "mode": self.routing_neighbor_expansion,
                 "added_count": 0, "replaced_count": 0,
                 "added_evidence_ids": [], "replaced_evidence_ids": [],
-                "skipped_budget": 0,
+                "skipped_budget": 0, "skipped_coverage_guard": 0,
             })
             anchor_ids = set(neighbor_trace.get("anchor_ids") or [])
             base_pages = {
@@ -1408,6 +1408,14 @@ class EvidenceTaskService:
                 for page in (row.get("page_numbers") or []) if type(page) is int
             }
             added_pages: set[tuple[str, int]] = set()
+            groups_by_id = {group["group_id"]: group for group in groups}
+
+            def group_rows(group_id: str) -> list[Mapping[str, Any]]:
+                return [
+                    evidence_by_id[evidence_id]
+                    for evidence_id in retained_by_group[group_id]
+                    if evidence_id in evidence_by_id
+                ]
 
             def context_cost(row: Mapping[str, Any]) -> int:
                 text = row.get("body_text") or row.get("search_text") or ""
@@ -1451,6 +1459,21 @@ class EvidenceTaskService:
                 if replacement is None:
                     neighbor_trace["skipped_budget"] += 1
                     continue
+                group = groups_by_id.get(group_id)
+                if group is not None and self._covered(group, group_rows(group_id)):
+                    # 邻页证据按设计不计入覆盖（_covered 排除 page_neighbor_expansion），
+                    # 所以置换只会减少覆盖：已满足的必需组一旦被换掉就会 sufficient→insufficient，
+                    # 缺口理由还会被误写成 context_budget。已覆盖的组必须先试算再决定换不换。
+                    trial_rows = [
+                        evidence_by_id[item]
+                        for item in (retained_by_group[group_id] - {replacement})
+                        if item in evidence_by_id
+                    ] + [expanded]
+                    if not self._covered(group, trial_rows):
+                        neighbor_trace["skipped_coverage_guard"] = (
+                            neighbor_trace.get("skipped_coverage_guard", 0) + 1
+                        )
+                        continue
                 old_cost = context_cost(evidence_by_id[replacement])
                 retained_ids.remove(replacement)
                 retained_by_group[group_id].discard(replacement)

@@ -353,6 +353,18 @@ class VisualCandidatePool:
         return tuple(sorted(pages))
 
     @property
+    def target_documents(self) -> tuple[str, ...]:
+        documents = {
+            item.scope.document_id for item in self.crop_candidates
+            if isinstance(item.scope.document_id, str) and item.scope.document_id
+        }
+        for item in self.invalid_crops:
+            document_id = item.get("document_id")
+            if isinstance(document_id, str) and document_id:
+                documents.add(document_id)
+        return tuple(sorted(documents))
+
+    @property
     def scope_complete(self) -> bool:
         return all(
             type(item.get("page_number")) is int and item["page_number"] >= 1
@@ -758,15 +770,18 @@ def build_visual_candidate_pool(
         for entry in entries:
             page = entry.get("page_number")
             block_id = entry["block_id"]
-            if target_page_number is not None and page != target_page_number:
-                continue
             if type(page) is not int or page < 1:
+                # 页码未知就无法证明它属于目标页：即使指定了目标页也必须记为无效候选。
+                # 先按目标页过滤会把它静默剔除，门禁随后看到"覆盖完整"而给出 count: 0 的自信答案。
                 invalid_crops.append({
                     "key": f"invalid:{evidence_id}:{block_id}",
                     "reason": "visual_candidate_page_number_missing",
                     "page_number": page if type(page) is int else None,
                     "evidence_id": evidence_id, "block_id": block_id,
+                    "document_id": document_id,
                 })
+                continue
+            if target_page_number is not None and page != target_page_number:
                 continue
             source_ref = next(
                 (
@@ -897,6 +912,7 @@ def assess_candidate_coverage(
         and not missing
         and pool.scope_complete
         and len(pool.target_pages) == 1
+        and len(pool.target_documents) == 1
     )
     return {
         "expected_asset_keys": expected,
@@ -933,7 +949,11 @@ def evaluate_independent_sum_gate(
         if left.scope.page_rect is None:
             continue
         for right in pool.crop_candidates[index + 1:]:
-            if left.scope.page_number != right.scope.page_number or right.scope.page_rect is None:
+            if (
+                left.scope.page_number != right.scope.page_number
+                or left.scope.document_id != right.scope.document_id
+                or right.scope.page_rect is None
+            ):
                 continue
             overlap = rectangle_intersection_over_smaller(left.scope.page_rect, right.scope.page_rect)
             if overlap > threshold:
@@ -946,6 +966,9 @@ def evaluate_independent_sum_gate(
     reasons: list[str] = []
     if len(pool.target_pages) != 1:
         reasons.append("target_page_scope_not_single")
+    if len(pool.target_documents) != 1:
+        # 不同文档的同页码不是同一页：跨文档求和会把两份材料的数字加在一起。
+        reasons.append("target_document_scope_not_single")
     if not coverage["complete"]:
         reasons.append("candidate_coverage_incomplete")
     if not independent:
@@ -957,6 +980,7 @@ def evaluate_independent_sum_gate(
         "can_sum": can_sum,
         "reasons": reasons,
         "target_page_count": len(pool.target_pages),
+        "target_document_count": len(pool.target_documents),
         "independent_pairwise_nonoverlap": independent,
         "overlap_pairs": overlap_pairs,
         "local_budget_limits_respected": budget_limits_respected,

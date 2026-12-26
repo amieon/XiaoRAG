@@ -63,6 +63,7 @@ def build_full_comparison(
         tid = task["task_id"]
         short = tid.split(":")[-1]
         b_sc, n_sc = baseline_scores.get(tid), new_scores.get(tid)
+        b_missing, n_missing = b_sc is None, n_sc is None
         b_r, n_r = baseline_runs.get(tid) or {}, new_runs.get(tid) or {}
         b_t, n_t = baseline_turns.get(tid) or {}, new_turns.get(tid) or {}
         b_det = _det_correct(b_sc)
@@ -87,6 +88,7 @@ def build_full_comparison(
         any_retry = any(n_t.get(key) for key in ("planner_retry_count", "reviewer_retry_count", "answer_retry_count"))
         rows.append({
             "task_id": tid, "short_id": short, "question": task.get("question"),
+            "baseline_score_row_missing": b_missing, "new_score_row_missing": n_missing,
             "baseline_det_correct": b_det, "new_det_correct": n_det,
             "baseline_merged_correct": b_ok, "new_merged_correct": n_ok,
             "baseline_run_status": b_status, "new_run_status": n_status,
@@ -109,12 +111,21 @@ def build_full_comparison(
         })
 
     n_tasks = len(rows)
-    wins = [r for r in rows if not r["baseline_merged_correct"] and r["new_merged_correct"]]
-    regressions = [r for r in rows if r["baseline_merged_correct"] and not r["new_merged_correct"]]
+    # 缺评分行的题不能算"基线答错"：否则部分跑完的基线会凭空多出胜场。
+    comparable = [
+        r for r in rows
+        if not r["baseline_score_row_missing"] and not r["new_score_row_missing"]
+    ]
+    wins = [r for r in comparable if not r["baseline_merged_correct"] and r["new_merged_correct"]]
+    regressions = [r for r in comparable if r["baseline_merged_correct"] and not r["new_merged_correct"]]
     summary = {
         "tasks": n_tasks,
+        "compared_tasks": len(comparable),
+        "baseline_missing_score_rows": sum(r["baseline_score_row_missing"] for r in rows),
+        "new_missing_score_rows": sum(r["new_score_row_missing"] for r in rows),
         "baseline_score_rows": len(baseline_scores), "new_score_rows": len(new_scores),
         "partial_new_scores": len(new_scores) != n_tasks,
+        "partial_baseline_scores": len(baseline_scores) != n_tasks,
         "baseline_judge_supplied": bool(baseline_judges), "new_judge_supplied": bool(new_judges),
         "baseline_det_correct": sum(r["baseline_det_correct"] for r in rows),
         "new_det_correct": sum(r["new_det_correct"] for r in rows),
@@ -123,7 +134,7 @@ def build_full_comparison(
         "baseline_merged_correct": sum(r["baseline_merged_correct"] for r in rows),
         "new_merged_correct": sum(r["new_merged_correct"] for r in rows),
         "merged_wins": len(wins), "merged_regressions": len(regressions),
-        "merged_net_gain": sum(r["new_merged_correct"] for r in rows) - sum(r["baseline_merged_correct"] for r in rows),
+        "merged_net_gain": sum(r["new_merged_correct"] for r in comparable) - sum(r["baseline_merged_correct"] for r in comparable),
         "merged_wins_short_ids": [r["short_id"] for r in wins],
         "merged_regressions_short_ids": [r["short_id"] for r in regressions],
         "baseline_run_errors": sum(r["baseline_run_status"] == "error" for r in rows),

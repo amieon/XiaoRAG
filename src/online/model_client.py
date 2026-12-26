@@ -149,6 +149,10 @@ def _message_content(payload: dict[str, Any]) -> tuple[str, Any]:
 
 _RETRYABLE_HTTP_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 
+# 关思考字段风格：deepseek=官方 thinking 开关；qwen=enable_thinking＋chat_template_kwargs；
+# none=不发任何厂商专有字段（端点未知时的安全默认，避免 OpenAI 等因未知参数直接 400）。
+DISABLE_THINKING_STYLES = ("auto", "deepseek", "qwen", "none")
+
 
 class OpenAICompatibleChatClient:
     """同步 chat/completions 客户端。
@@ -160,7 +164,7 @@ class OpenAICompatibleChatClient:
     def __init__(
         self, *, base_url: str, model: str, api_key_env: str = "XIAORAG_LLM_API_KEY",
         timeout: float = 120.0, require_api_key: bool = True,
-        disable_thinking: bool = False,
+        disable_thinking: bool = False, disable_thinking_style: str = "auto",
         transport: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         max_transport_retries: int = 2, transport_backoff_seconds: float = 1.0,
         sleep_fn: Callable[[float], None] | None = None,
@@ -175,12 +179,15 @@ class OpenAICompatibleChatClient:
             raise ValueError("chat_model_max_transport_retries_invalid")
         if transport_backoff_seconds < 0:
             raise ValueError("chat_model_transport_backoff_seconds_invalid")
+        if disable_thinking_style not in DISABLE_THINKING_STYLES:
+            raise ValueError("chat_model_disable_thinking_style_invalid")
         self.url = _endpoint(base_url)
         self.model = model.strip()
         self.api_key_env = api_key_env
         self.timeout = float(timeout)
         self.require_api_key = bool(require_api_key)
         self.disable_thinking = bool(disable_thinking)
+        self.disable_thinking_style = disable_thinking_style
         self.transport = transport
         self.max_transport_retries = max_transport_retries
         self.transport_backoff_seconds = float(transport_backoff_seconds)
@@ -193,14 +200,34 @@ class OpenAICompatibleChatClient:
         host = (parse.urlparse(self.url).hostname or "").casefold()
         return "deepseek" in host
 
+    @property
+    def resolved_thinking_style(self) -> str:
+        """本次实际使用的关思考字段风格。
+
+        auto 只认已知端点/模型；识别不出就返回 none，宁可思考照常开着，
+        也不向未知端点塞厂商专有字段（OpenAI 等会直接 400 拒收整次调用）。
+        """
+        if self.disable_thinking_style != "auto":
+            return self.disable_thinking_style
+        host = (parse.urlparse(self.url).hostname or "").casefold()
+        model = self.model.casefold()
+        if "deepseek" in host or "deepseek" in model:
+            # 兼容中转/代理域名（host 不含 deepseek 但 model 为 deepseek-*），防止静默漏发关思考参数。
+            return "deepseek"
+        if "dashscope" in host or "aliyuncs" in host or "qwen" in model or "qwq" in model:
+            return "qwen"
+        return "none"
+
     def _apply_disable_thinking(self, payload: dict[str, Any]) -> None:
-        if self._is_official_deepseek_endpoint:
+        style = self.resolved_thinking_style
+        if style == "deepseek":
             # DeepSeek 官方 Chat Completions 开关为 {"thinking": {"type": "disabled"}}
             # （见 api-docs.deepseek.com/guides/thinking_mode）；不发 Qwen 专有字段。
             payload["thinking"] = {"type": "disabled"}
-        else:
+        elif style == "qwen":
             payload["enable_thinking"] = False
             payload["chat_template_kwargs"] = {"enable_thinking": False}
+        # style == "none"：不发任何厂商专有字段。
 
     def complete(
         self, messages: list[dict[str, Any]], *, budget: ModelCallBudget,

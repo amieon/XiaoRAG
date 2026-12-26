@@ -50,14 +50,28 @@ def load_official_scorer(eval_score_path: Path) -> Callable[[Any, Any, str], flo
     if not callable(raw_eval):
         raise AttributeError("official_eval_score_missing_eval_score_function")
 
-    def _safe_eval(gt: Any, pred: Any, answer_format: str) -> float:
+    return _OfficialScorer(raw_eval)
+
+
+class _OfficialScorer:
+    """官方 eval_score 的安全包装：异常按 VLMEvalKit 记 0.0，原因留在 last_error 供审计。
+
+    模块 docstring 早就声明会记录 score_error；没有它就只能看到 0 分，无法区分
+    "官方判错" 和 "官方打分器自己抛异常"。
+    """
+
+    def __init__(self, raw_eval: Callable[[Any, Any, str], float]) -> None:
+        self._raw_eval = raw_eval
+        self.last_error: str | None = None
+
+    def __call__(self, gt: Any, pred: Any, answer_format: str) -> float:
+        self.last_error = None
         with contextlib.redirect_stdout(io.StringIO()):
             try:
-                return float(raw_eval(gt, pred, answer_format))
-            except Exception:
+                return float(self._raw_eval(gt, pred, answer_format))
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}:{exc}"[:200]
                 return 0.0
-
-    return _safe_eval
 
 
 def parse_extraction_response(text: Any) -> tuple[str, str]:
@@ -414,6 +428,7 @@ def score_official_extractions(
                 "extracted_res": ext.get("extracted_res") if ext else None,
                 "prediction": ext.get("prediction") if ext else None,
                 "score": 0.0,
+                "score_error": None,
             }
             scored.append(row)
             included.append(row)
@@ -431,6 +446,7 @@ def score_official_extractions(
             "extracted_res": ext.get("extracted_res"),
             "prediction": ext.get("prediction"),
             "score": score,
+            "score_error": getattr(official_scorer, "last_error", None),
         }
         scored.append(row)
         included.append(row)

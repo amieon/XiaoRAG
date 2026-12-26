@@ -85,6 +85,10 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--extractor-max-tokens", type=int, default=256, help="官方默认 256")
     parser.add_argument("--no-disable-thinking", action="store_true", help="默认关思考以保证短抽取稳定且便宜")
+    parser.add_argument(
+        "--disable-thinking-style", choices=("auto", "deepseek", "qwen", "none"), default="auto",
+        help="关思考字段风格；auto 只对已知端点发厂商专有字段，未知端点不发（避免被 400 拒收）",
+    )
     args = parser.parse_args()
 
     try:
@@ -101,6 +105,7 @@ def main() -> int:
         upstream_by_task_id = align_upstream_samples(tasks, upstream_samples)
         scorer = load_official_scorer(args.official_eval_dir / "eval_score.py")
 
+        thinking_style: str | None = None
         if args.rescore_from:
             prepare_empty_output_directory(args.output_dir)
             extraction_rows = read_jsonl(args.rescore_from)
@@ -154,7 +159,9 @@ def main() -> int:
                 timeout=args.timeout,
                 require_api_key=True,
                 disable_thinking=disable_thinking,
+                disable_thinking_style=args.disable_thinking_style,
             )
+            thinking_style = client.resolved_thinking_style
             extraction_rows, extraction_summary = run_official_extraction(
                 tasks, runs, upstream_by_task_id,
                 client=client, extractor_model=args.model, base_url=args.base_url,
@@ -177,7 +184,12 @@ def main() -> int:
             "task_set_sha256": tasks_hash,
             "runs_sha256": sha256_file(args.runs),
             "official_eval_code": str(args.official_eval_dir / "eval_score.py"),
-            "allow_partial": bool(args.allow_partial),
+            # 评分侧固定 allow_partial=True（抽取失败按 0 分入分母，与官方一致）；
+            # --allow-partial 只作用于抽取阶段。分开记录，避免元数据与实际口径不符。
+            "extraction_allow_partial": bool(args.allow_partial),
+            "scoring_allow_partial": True,
+            "disable_thinking": not args.no_disable_thinking,
+            "disable_thinking_style": thinking_style,
         }
         write_json(args.output_dir / "official_summary.json", {**official_summary, "protocol_meta": meta})
         _write_human_readable_summary(args.output_dir / "summary.txt", official_summary, meta)

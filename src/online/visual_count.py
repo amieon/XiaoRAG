@@ -42,9 +42,20 @@ _VISUAL_SCENE_LOCATOR = re.compile(
     re.IGNORECASE,
 )
 _MULTI_PAGE_SCOPE = re.compile(
-    r"\bpages?\s+\d+\s*(?:-|–|—|,|and)\s*\d+\b|第\s*\d+\s*(?:-|–|—|、|至|到)\s*\d+\s*页",
+    # 英文：pages 3-5 / pages 3 and 5 / pages 3 to 5 / page 3 through page 5 / pages 3 or 5
+    r"\bpages?\s+\d+\s*(?:-|–|—|,|and|or|to|through|thru)\s*(?:pages?\s+)?\d+\b"
+    # 中文：第3-5页 / 第3页到第5页 / 第3页和第5页 / 第3页至第5页 / 第3页与第5页
+    r"|第\s*\d+\s*页?\s*(?:-|–|—|、|至|到|和|与|及|以及|跟)\s*第?\s*\d+\s*页",
     re.IGNORECASE,
 )
+
+
+def has_multi_page_scope(question: Any) -> bool:
+    """页码范围／多页并列问法：单页独立求和覆盖不了，必须拒绝接管。
+
+    只做门禁：范围问法若只取第一个页码当目标页，会把"只数了第 3 页"当成完整答案交上去。
+    """
+    return isinstance(question, str) and bool(_MULTI_PAGE_SCOPE.search(question))
 _COMPOUND_COUNT_EN = re.compile(r"\bhow\s+many\b[^?]{0,160}\band\b", re.IGNORECASE)
 _COMPOUND_COUNT_ZH = re.compile(r"(?:多少|几个)[^?？]{0,40}(?:和|与|以及)")
 
@@ -64,7 +75,7 @@ def visual_count_intent(question: Any) -> dict[str, Any]:
     has_count = "how many" in lower or "number of" in lower or bool(re.search(r"多少|几个|数量", text))
     if not has_count:
         return {"supported": False, "reason": "no_count_pattern"}
-    if _MULTI_PAGE_SCOPE.search(text):
+    if has_multi_page_scope(text):
         return {"supported": False, "reason": "multi_page_scope_exceeds_single_page_sum"}
     if _COMPOUND_COUNT_EN.search(text) or _COMPOUND_COUNT_ZH.search(text):
         return {"supported": False, "reason": "compound_multi_group_count_exceeds_single_sum"}

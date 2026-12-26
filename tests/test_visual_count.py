@@ -43,12 +43,12 @@ def _image_file(path: Path, color: tuple[int, int, int]) -> Path:
 def _candidate(
     tmp_path: Path, key: str, block_id: str, evidence_id: str,
     *, page_rect=(0, 0, 40, 100), page_rect_norm=(0.0, 0.0, 0.4, 1.0),
-    source_type: str = "crop",
+    source_type: str = "crop", document_id: str = "doc-test",
 ) -> VisualCandidate:
     path = _image_file(tmp_path / f"{key}.png", (210, 220, 230))
     scope = VisualScope(
         evidence_id=evidence_id, page_number=1, block_id=block_id,
-        source_type=source_type, page_rect=page_rect,
+        source_type=source_type, page_rect=page_rect, document_id=document_id,
     )
     return VisualCandidate(
         key=key, kind="image" if source_type == "crop" else "page", scope=scope,

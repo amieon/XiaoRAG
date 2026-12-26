@@ -11,6 +11,7 @@ from typing import Any, Mapping
 from .answering import validate_chat_answer
 from .model_client import ModelBudgetExceeded, ModelCallBudget
 from .visual_count import (
+    has_multi_page_scope,
     run_mode_a,
     run_mode_b,
     run_mode_d,
@@ -56,6 +57,9 @@ def _resolve_target_page(
 ) -> tuple[int | None, str]:
     """把视觉计数锁定到单一目标页，避免把多个检索页的候选混进一次独立求和。"""
     if isinstance(question, str):
+        if has_multi_page_scope(question):
+            # 页码范围／多页并列：只取第一个页码当目标页会把"数了一页"当成完整答案。
+            return None, "question_multi_page_scope"
         for pattern in _EXPLICIT_PAGE_PATTERNS:
             match = pattern.search(question)
             if match:

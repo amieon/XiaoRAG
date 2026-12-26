@@ -700,7 +700,18 @@ class AdaptiveChatEngine:
             })
 
         delivery_prompt: dict[str, Any] | None = None
-        if self.answer_context_page_delivery != "off":
+        if block_unverified_text_answer and not scope_images:
+            # 整页数值复核没做成却再附候选整页图，等于把「必须拒答」的门禁又开一次：
+            # 交付页图会让模型直接读图作答，promoted_by_vision 随即放行。
+            from .answer_context_delivery import DELIVERY_SCHEMA
+            result["answer_context_page_delivery"] = {
+                "schema_version": DELIVERY_SCHEMA, "status": "not_applicable",
+                "reason": "blocked_unverified_text_answer",
+                "gate": {"mode": self.answer_context_page_delivery, "trigger": False,
+                         "reason": "blocked_unverified_text_answer"},
+                "current_image_count": len(vision_images), "image_set_changed": False,
+            }
+        elif self.answer_context_page_delivery != "off":
             from .answer_context_delivery import apply_answer_context_delivery
             vision_images, delivery_trace, delivery_prompt = apply_answer_context_delivery(
                 mode=self.answer_context_page_delivery, question=question, contexts=contexts,
@@ -718,6 +729,11 @@ class AdaptiveChatEngine:
         answer: dict[str, Any] | None = None
         answer_error: Exception | None = None
         answer_options = {"images": vision_images} if self.vision_asset_root is not None else {}
+        # 门控只认「本次调用真正发出去的图片」：重试视图减半后图片可能被裁掉，
+        # 再用旧 vision_images 判定就会把没看过图的 answered 当成有图支撑放行。
+        sent_images: list[Mapping[str, Any]] = (
+            list(vision_images) if self.vision_asset_root is not None else []
+        )
         try:
             answer = self.answerer.answer(
                 question, evidence_view, answer_mode=answer_mode,
@@ -769,6 +785,7 @@ class AdaptiveChatEngine:
                         if (item.get("audit") or {}).get("evidence_id") in retry_visible_ids
                     ]
                     retry_options = {"images": retry_images}
+                    sent_images = list(retry_images)
                 if delivery_prompt is not None:
                     kept_delivery_ids = [
                         item for item in delivery_ids if item in retry_visible_ids
@@ -804,7 +821,7 @@ class AdaptiveChatEngine:
             try:
                 promoted_by_vision = (
                     answer_mode == "partial" and answer["status"] == "answered"
-                    and bool(vision_images)
+                    and bool(sent_images)
                 )
                 # 门控只拦截无图片支撑的上浮（partial 运行时返回 answered）；模型诚实降级为 partial 拒答允许通过。
                 unverified_promotion = (

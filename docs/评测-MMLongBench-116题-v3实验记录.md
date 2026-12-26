@@ -7,7 +7,7 @@
 ## 1 版本坐标与产物位置
 
 - **运行时间**：2026-12-25 晚完成主跑（`run-manifest.json` 最后写入 19:49）。
-- **代码快照**：介于 commit `947614f`（MAGE-Lite / SLIDERS-Lite 接入，2026-12-25 16:03）与 `db97b51`（2026-12-26 01:34 提交）之间的工作区状态，即 `947614f` + 尚未提交的「答案上下文整页交付（`answer_context_delivery`）」与「DeepSeek 关思考重试 / HTTP 传输重试」代码（后两者于 `db97b51` 入库）。
+- **代码快照**：`947614f`（MAGE-Lite / SLIDERS-Lite 接入，2026-12-25 16:03）+ 当时尚未提交的 `db97b51` **部分**内容。已在的部分：「答案上下文整页交付（`answer_context_delivery`）」（v3 有 113/116 个 turn 带 `answer_context_page_delivery` trace）与「DeepSeek 关思考重试 / HTTP 传输重试」（`000422`、`000910` 有 `answer_retry_count=1`）。**未在**的部分：`db97b51` 后半段的 `answer_view_evidence_ids`（`chat.py` 写入 + `runner.py` 读取）——v3 的 116 个 turn 一个都没有该字段，包括那 2 个重试 turn，而 `db97b51` 的重试路径是会写它的。因此快照精确落在「重试已写、视图 ID 字段未写」之间。`43b7b49`（金标泄漏修复、partial 前缀删除、`answer_view_filter_mode`）、`309e81c`（视图紧凑化）、`7d0b8ee`（prompt 精简）、`356cd01`（门控/逗号修复）均未包含。
 - **任务集**：`outputs/eval/mmlong-exp-116/tasks.jsonl`，116 题 / 9 篇文档，`task_set_sha256 = 0937e1005260a80eef1601f9f5c5b3f5fdb33e15b40a70bfb35f31d5f5a600fa`（与 v1/v2 完全相同）。其中 SIN 44、MUL 36、UNA 36（UNA 占 31.0%，高于官方全集 223/1082 ≈ 20.6%）。
 - **模型**：主流程回答/审稿模型 `deepseek-flash`（`https://api.deepseek.com/v1`，`timeout=180`）；事后官方口径评分也使用 `deepseek-flash` 做答案抽取器（非官方默认 GPT-4o）。
 - **模型用量**：主跑 116 题合计 `used_tokens = 6,169,327`、`used_calls = 306` 次模型调用（`turns` 的 `model_usage` 求和；不含事后补跑的官方抽取器调用）。
@@ -58,6 +58,13 @@ v2 配置与结果详见 `docs/评测-MMLongBench-116题-v1与v2结果.md`。v3 
 ### 3.3 检索与上下文过程指标（任务书相关）
 
 > 因 v3 的 `runs.jsonl` 中 `context_evidence` 字段记录失真（见 §4 第 3 条），以下真实上下文指标均由离线审计脚本读取 `turns/*.json` 重建回答器视图得出。
+>
+> **两条口径警告（2026-12-26 复核）**：
+> 1. 下面的「Top-10 页召回」取自 `runs.jsonl.retrieved`，而 v3 的 `retrieved` 只保留**最后一次**检索（`observe_final_hits` 每次先清空 `observations`；该行为由 `92b1f2d` 引入，v3 快照已有，2026-12-26 已修复为只覆盖本次检索段、保留此前各次检索）。为避免把三个不同集合混为一谈，v3 离线复核的三组数字分别是：
+>    - **上下文证据页并集（`task_contexts` 全部证据页，含邻页/父表扩展与 open 注入页）**：v3 为 **116/125 = 92.8%**、金标页全齐 **71/79 = 89.9%**；v2 同口径为 **116/121 = 95.9%**、**72/77 = 93.5%**。它说明 v3 的**最终上下文页覆盖**低于 v2，但不能当成“纯检索 Top-10 召回”（其中混入了程序扩展页，遵循邻页证据不参与检索覆盖计数的原则不应混称）。典型现象：`000221` 在 v2 的 `retrieved` 有 44 行 / 22 单元，v3 因只记最后一轮检索只剩 11 行 / 10 单元。
+>    - **纯多轮检索并集（各次 `_search` 最终返回命中合并、各轮 rank ≤ 10 计入，不含扩展注入页）**：v3 离线纯检索回放 micro **86.40%**、宏平均 Recall@10 **85.93%**、完整页组 **64/79（81.0%）**。修复后的 `runner.py` 新跑批写出的 `retrieved` 属于这一口径，跨版本对比时必须用同口径重算基线，不能直接跟旧 `runs.jsonl` 的最后一次检索值比。
+>    - **首轮单次检索 Top-10（与常规单次 Recall@10 最可比）**：v3 离线回放 micro **82.40%**、完整召回 **61/79**。
+> 2. 「真实 Context」三个数字（85.25% / 61/79 / 37/61，视图平均 13.94 条）绑定 v3 当时的视图构造。HEAD 的 `var/mmlong-official-audit/offline_context_audit.py` 用 `309e81c` 之后的紧凑视图重建，复现不出（strict 50/61 = 81.97%、金标页全齐 58/79、全齐答对 36/58 = 62.1%、视图平均 9.62 条）。引用时请注明快照，不要当成可复现口径。
 
 - **Top-10 页召回**：微平均 105/125 = **84.00%**，任务书式宏平均 Recall@10 = **83.40%**（目标 ≥90%，未达）；Top-10 完整必要金标页组召回 61/79 = **77.22%**（可评页任务 79 题；目标 ≥85%，未达）。
 - **真实 Context 必要证据组保留率（`strict` 视图过滤）**：52/61 = **85.25%**（任务书目标 ≥95%，**未达**；v2 为 93.44%）。主因是 reviewer 判 `ready` 后代码用 `only_ids` 硬过滤掉未点名证据（如 `000385` 视图原有 58 条、reviewer 只点名 1 条）。
@@ -74,6 +81,7 @@ v2 配置与结果详见 `docs/评测-MMLongBench-116题-v1与v2结果.md`。v3 
      - 官方判对的 30 个 UNA 中，**22 个来自 `partial` 强制前缀**，其中部分后面附了数字/名单被 DeepSeek 抽取器宽判洗白（如 `000906` 给了电话、`000220` 给了 68% 与人数、`000400` 给了 4 个人名）。若扣除 `000906`/`000220` 两处明显水分，v3 更诚实的 UNA 约为 **28/36（77.8%）**，但仍未剥离泄漏影响，只能作敏感性说明。
 3. **`runs.jsonl` 的 `context_evidence` 字段不可直接当上下文指标用**
    - v3 的 `runner.py` 把 `result["evidence_ids"]`（正文引用 ID 集合）当成上下文证据写入 `context_evidence`，导致平均仅约 2.68 条（真实视图平均 13.94 条）。后续已修复为写入纯观测字段 `answer_view_evidence_ids`（commit `db97b51`）；分析 v3 时请用 `turns/*.json` 重建（参考 `var/mmlong-official-audit/offline_context_audit.py`）。
+   - 实测 115/116 题的 `context_evidence` ID 数**少于** `result["evidence_ids"]`（当时 runner 还会丢弃上下文里找不到的行），所以它既不是引用集合也不是视图集合。
 4. **状态门控/引用一致性兜底误杀并非 v3 的问题**
    - 核实 v3 全部 116 个 `turns/*.json`，没有任何一题携带 `status_does_not_match` 或 `must_match` 报错（v3 `error` 字段为空的题占 116/116）。这两个门控误杀是在后续把 prompt 改成“允许干净拒答”后（clean36 实验）才触发暴露，并已在 commit `356cd01` 修复。不要把它写成 v3 的丢分原因。
 5. **评分器与标注层面的已知噪声**

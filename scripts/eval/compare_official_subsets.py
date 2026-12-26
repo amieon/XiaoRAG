@@ -86,7 +86,11 @@ def main() -> int:
     args = parser.parse_args()
 
     tasks = read_jsonl(args.tasks)
-    strata = json.loads(args.selection.read_text(encoding="utf-8"))["strata"]
+    selection = json.loads(args.selection.read_text(encoding="utf-8"))
+    strata = selection.get("strata")
+    if not isinstance(strata, dict) or not strata:
+        # lite20 之类只有 task_ids 的 selection.json 没有分层：整体作为一个组比较，不该 KeyError。
+        strata = {str(t["task_id"]): "unstratified" for t in tasks}
     baseline = {r["task_id"]: r for r in read_jsonl(args.baseline_official_dir / "official_scores.jsonl")}
     new = {r["task_id"]: r for r in read_jsonl(args.new_official_dir / "official_scores.jsonl")}
     missing = [t["task_id"] for t in tasks if t["task_id"] not in baseline or t["task_id"] not in new]

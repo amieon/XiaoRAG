@@ -150,10 +150,20 @@ class EvidenceAnswerer:
             payload["evidence_synthesis"] = synthesis
         if delivery_prompt:
             payload["answer_context_page_delivery"] = delivery
+        no_image_partial_prompt = ""
+        if answer_mode == "partial" and not images:
+            # 与状态门控对齐：无图 partial 轮次返回 answered 会被门控拒绝并记 error，
+            # 把约束写进 prompt，而不是让模型去猜门控口径。
+            no_image_partial_prompt = (
+                "\n本轮门控口径说明：answer_mode=partial 且未附带图片时，status 必须保持 partial"
+                "（本条优先于前文关于改为 answered 的通用说明）；"
+                "若核心问题仍缺关键证据，请简短说明具体缺少哪项证据，不要虚构已经完整作答。"
+            )
         return complete_json(
             self.client, system_prompt=(
                 ANSWER_SYSTEM_PROMPT
                 + (VISION_IMAGE_COUNTING_PROMPT if images else "")
+                + no_image_partial_prompt
                 + synthesis_prompt
                 + delivery_prompt
                 + ("\n" + self.output_instruction if self.output_instruction else "")

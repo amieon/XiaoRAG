@@ -71,13 +71,20 @@ class LocalBm25TaskSession(LocalBm25Session):
     def __init__(self, index_dir: str | Path) -> None:
         super().__init__(index_dir)
         self.observations: list[dict[str, Any]] = []
+        # 本次检索观测的起点；服务层 observe_final_hits 只覆盖这一段，不清掉此前各次检索。
+        self._observation_mark = 0
 
     def reset_observations(self) -> None:
         self.observations = []
+        self._observation_mark = 0
 
     def observe_final_hits(self, hits) -> None:
-        """服务层完成 CE／降权后覆盖 RRF 观测，保证评测记录最终排名。"""
-        self.observations = []
+        """服务层完成 CE／降权后覆盖「本次检索」的 RRF 观测，保留此前各次检索的观测。"""
+        mark = getattr(self, "_observation_mark", 0)
+        if type(mark) is not int or mark < 0 or mark > len(self.observations):
+            mark = 0
+        del self.observations[mark:]
+        self._observation_mark = mark
         _record_observations(self.observations, hits)
 
     def search(
@@ -85,6 +92,8 @@ class LocalBm25TaskSession(LocalBm25Session):
         rrf_k: int = 60, dense_weight: float = 1.0, bm25_weight: float = 1.0,
         allowed_unit_ids=None,
     ) -> list[dict[str, Any]]:
+        # 记下本次观测起点：服务层随后只覆盖这一段，多轮检索的 retrieved 不会被最后一轮清空。
+        self._observation_mark = len(self.observations)
         # candidate_k 只扩大 BM25 候选；dense_weight/rrf_k 不制造虚假的 dense 排名。
         hits = super().search(
             query, top_k=max(top_k, candidate_k), allowed_unit_ids=allowed_unit_ids,
@@ -112,13 +121,20 @@ class LocalHybridTaskSession(LocalDenseHybridSession):
         self.frozen_dense_weight = dense_weight
         self.frozen_bm25_weight = bm25_weight
         self.observations: list[dict[str, Any]] = []
+        # 本次检索观测的起点；服务层 observe_final_hits 只覆盖这一段，不清掉此前各次检索。
+        self._observation_mark = 0
 
     def reset_observations(self) -> None:
         self.observations = []
+        self._observation_mark = 0
 
     def observe_final_hits(self, hits) -> None:
-        """服务层完成 CE／降权后覆盖 RRF 观测，保证评测记录最终排名。"""
-        self.observations = []
+        """服务层完成 CE／降权后覆盖「本次检索」的 RRF 观测，保留此前各次检索的观测。"""
+        mark = getattr(self, "_observation_mark", 0)
+        if type(mark) is not int or mark < 0 or mark > len(self.observations):
+            mark = 0
+        del self.observations[mark:]
+        self._observation_mark = mark
         _record_observations(self.observations, hits)
 
     def search(
@@ -126,6 +142,8 @@ class LocalHybridTaskSession(LocalDenseHybridSession):
         rrf_k: int = 60, dense_weight: float = 1.0, bm25_weight: float = 1.0,
         allowed_unit_ids=None,
     ) -> list[dict[str, Any]]:
+        # 记下本次观测起点：服务层随后只覆盖这一段，多轮检索的 retrieved 不会被最后一轮清空。
+        self._observation_mark = len(self.observations)
         # 计划侧权重被有意忽略：见类文档。
         hits = super().search(
             query, top_k=top_k, candidate_k=candidate_k,

@@ -17,6 +17,14 @@ DELIVERY_SCHEMA = "answer-context-page-delivery.v1"
 CONSERVATIVE_APPEND_PAGE_CAP = 4
 
 
+def _page_key(document_id: Any, page_number: Any) -> tuple[str | None, int] | None:
+    """整页交付的键必须是（文档, 页码）：不同文档的同页码不是同一页。"""
+    if type(page_number) is not int:
+        return None
+    document = document_id if isinstance(document_id, str) and document_id else None
+    return (document, page_number)
+
+
 def visual_or_table_question(question: str) -> bool:
     import re
     if visual_count_intent(question).get("supported"):
@@ -26,7 +34,8 @@ def visual_or_table_question(question: str) -> bool:
             r"\b(?:image|images|picture|pictures|figure|figures|chart|logo|color|colour|red|orange|visualization)\b",
             question, re.IGNORECASE,
         )
-        or "table" in question.casefold()
+        # 用词边界：portable／comfortable／suitable 之类的普通单词不该被当成表格题。
+        or re.search(r"\btables?\b", question, re.IGNORECASE)
         or re.search(r"表格|图片|图像|图表", question)
     )
 
@@ -118,23 +127,30 @@ def merge_append_only_pages(
     result = [dict(image) for image in current_images]
     seen_sha = {(image.get("audit") or {}).get("sha256") for image in result}
     have_pages = {
-        (image.get("audit") or {}).get("page_number")
-        for image in result if (image.get("audit") or {}).get("source_type") == "page"
+        key for key in (
+            _page_key(
+                (image.get("audit") or {}).get("document_id"),
+                (image.get("audit") or {}).get("page_number"),
+            )
+            for image in result if (image.get("audit") or {}).get("source_type") == "page"
+        ) if key is not None
     }
     pages = sum(
         (image.get("audit") or {}).get("source_type") == "page" for image in result
     )
     for image in delivery_images:
         audit = image.get("audit") or {}
-        digest, page = audit.get("sha256"), audit.get("page_number")
+        digest = audit.get("sha256")
+        key = _page_key(audit.get("document_id"), audit.get("page_number"))
         if audit.get("source_type") != "page":
             continue
         if not isinstance(digest, str) or not digest or digest in seen_sha:
             continue
-        if pages >= page_cap or page in have_pages:
+        # 页码未知就无法判断它是否已附上，也不该顶掉预算：直接跳过。
+        if key is None or pages >= page_cap or key in have_pages:
             continue
         pages += 1
-        have_pages.add(page)
+        have_pages.add(key)
         seen_sha.add(digest)
         result.append(dict(image))
     return result, {
@@ -147,11 +163,12 @@ def merge_append_only_pages(
 def missing_page_candidates(
     contexts: Sequence[Mapping[str, Any]], evidence_view: Mapping[str, Any],
     reviews: Sequence[Mapping[str, Any]], current_images: Sequence[Mapping[str, Any]],
-) -> tuple[list[int], dict[int, list[str]]]:
-    """返回 (按优先级排序的未整页附上目标页码, 页码→可见候选 evidence_id 列表)。
+) -> tuple[list[tuple[str | None, int]], dict[tuple[str | None, int], list[str]]]:
+    """返回 (按优先级排序的未整页附上（文档, 页码）, 键→可见候选 evidence_id 列表)。
 
     优先级：reviewer answer_evidence_ids 页 → reviewer open_evidence_ids 页 → 其余可见证据页。
     所有候选 evidence_id 都必须在当前 evidence_view 可见，保证附图 evidence_id 可合法引用。
+    键必须带文档：多文档同页码若只按整数页码去重，会把另一份文档的页图当成已附上或错附。
     """
     visible_ids = {
         row["evidence_id"] for row in (evidence_view.get("evidence") or [])
@@ -168,21 +185,27 @@ def missing_page_candidates(
             if not isinstance(eid, str) or eid not in visible_ids or eid in seen_rows:
                 continue
             seen_rows.add(eid)
-            pages: list[int] = []
+            document_id = row.get("document_id")
+            pages: list[tuple[str | None, int]] = []
             for ref in row.get("source_refs") or []:
                 if not isinstance(ref, Mapping):
                     continue
-                page = ref.get("page_number")
-                if type(page) is int and isinstance(ref.get("page_image_ref"), str) and ref["page_image_ref"]:
-                    if page not in pages:
-                        pages.append(page)
+                key = _page_key(document_id, ref.get("page_number"))
+                if key is not None and isinstance(ref.get("page_image_ref"), str) and ref["page_image_ref"]:
+                    if key not in pages:
+                        pages.append(key)
             id_pages[eid] = pages
-            for page in pages:
-                page_ids.setdefault(page, []).append(eid)
+            for key in pages:
+                page_ids.setdefault(key, []).append(eid)
 
     have_full_pages = {
-        (image.get("audit") or {}).get("page_number")
-        for image in current_images if (image.get("audit") or {}).get("source_type") == "page"
+        key for key in (
+            _page_key(
+                (image.get("audit") or {}).get("document_id"),
+                (image.get("audit") or {}).get("page_number"),
+            )
+            for image in current_images if (image.get("audit") or {}).get("source_type") == "page"
+        ) if key is not None
     }
 
     def ordered_ids(key: str) -> list[str]:
@@ -193,12 +216,12 @@ def missing_page_candidates(
                     out.append(eid)
         return out
 
-    def pages_for(ids: Sequence[str]) -> list[int]:
-        out: list[int] = []
+    def pages_for(ids: Sequence[str]) -> list[tuple[str | None, int]]:
+        out: list[tuple[str | None, int]] = []
         for eid in ids:
-            for page in id_pages.get(eid, []):
-                if page not in out:
-                    out.append(page)
+            for key in id_pages.get(eid, []):
+                if key not in out:
+                    out.append(key)
         return out
 
     tiers = [
@@ -206,12 +229,12 @@ def missing_page_candidates(
         pages_for(ordered_ids("open_evidence_ids")),
         list(page_ids.keys()),
     ]
-    target_pages: list[int] = []
+    target_pages: list[tuple[str | None, int]] = []
     for tier in tiers:
-        for page in tier:
-            if page in have_full_pages or page not in page_ids or page in target_pages:
+        for key in tier:
+            if key in have_full_pages or key not in page_ids or key in target_pages:
                 continue
-            target_pages.append(page)
+            target_pages.append(key)
     return target_pages, page_ids
 
 
@@ -227,11 +250,12 @@ def _build_single_eid_pages(
         )
     except (OSError, ValueError):
         return {}
-    result: dict[int, dict[str, Any]] = {}
+    result: dict[tuple[str | None, int], dict[str, Any]] = {}
     for image in images:
         audit = image.get("audit") or {}
-        if audit.get("source_type") == "page" and type(audit.get("page_number")) is int:
-            result.setdefault(audit["page_number"], image)
+        key = _page_key(audit.get("document_id"), audit.get("page_number"))
+        if audit.get("source_type") == "page" and key is not None:
+            result.setdefault(key, image)
     return result
 
 
@@ -241,14 +265,23 @@ def _apply_conservative_append(
     service: Any, asset_root: str, page_root: str | None, max_pages: int,
     trace: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
+    if int(max_pages) <= 0:
+        # max_pages=0 是显式「不要整页图」，不能被保守下限悄悄抬回 4 页。
+        trace.update({
+            "status": "no_op", "reason": "vision_max_pages_disabled",
+            "image_set_changed": False,
+        })
+        return list(current_images), trace, None
     page_cap = max(int(max_pages), CONSERVATIVE_APPEND_PAGE_CAP)
     current_page_count = sum(
         (image.get("audit") or {}).get("source_type") == "page" for image in current_images
     )
     needed = max(0, page_cap - current_page_count)
-    target_pages, page_ids = missing_page_candidates(contexts, evidence_view, reviews, current_images)
-    trace["target_pages"] = target_pages
-    if needed == 0 or not target_pages:
+    target_keys, page_ids = missing_page_candidates(contexts, evidence_view, reviews, current_images)
+    trace["target_pages"] = [
+        {"document_id": document_id, "page_number": page} for document_id, page in target_keys
+    ]
+    if needed == 0 or not target_keys:
         trace.update({
             "status": "no_op",
             "reason": "delivery_page_cap_already_full" if needed == 0 else "no_missing_target_pages",
@@ -258,16 +291,17 @@ def _apply_conservative_append(
 
     eid_cache: dict[str, dict[int, dict[str, Any]]] = {}
     collected: list[dict[str, Any]] = []
-    for page in target_pages:
+    for key in target_keys:
         if len(collected) >= needed:
             break
-        for eid in page_ids.get(page, []):
+        for eid in page_ids.get(key, []):
             if eid not in eid_cache:
                 eid_cache[eid] = _build_single_eid_pages(
                     contexts, eid, service=service, asset_root=asset_root, page_root=page_root,
                 )
-            if page in eid_cache[eid]:
-                collected.append(eid_cache[eid][page])
+            image = eid_cache[eid].get(key)
+            if image is not None:
+                collected.append(image)
                 break
 
     if not collected:
@@ -295,10 +329,19 @@ def _apply_conservative_append(
         for image in attached_delivery
         if type((image.get("audit") or {}).get("page_number")) is int
     ]
+    attached_page_keys = [
+        {
+            "document_id": (image.get("audit") or {}).get("document_id"),
+            "page_number": (image.get("audit") or {}).get("page_number"),
+        }
+        for image in attached_delivery
+        if type((image.get("audit") or {}).get("page_number")) is int
+    ]
     trace.update({
         "status": "applied", "reason": None,
         "attached_delivery_evidence_ids": attached_ids,
         "attached_delivery_pages": attached_pages,
+        "attached_delivery_page_keys": attached_page_keys,
         "image_set_changed": True,
         "delivery_page_cap": page_cap,
     })
