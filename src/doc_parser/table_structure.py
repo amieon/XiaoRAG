@@ -200,6 +200,64 @@ def _parse_html(text: str) -> dict[str, Any] | None:
     return _structure(cells, "html", warnings)
 
 
+_NUMERIC_CELL_RE = re.compile(
+    r"^\s*(?:[$€£¥]|Rs\.?)?\s*[-+]?(?:\(\s*)?\d[\d,]*(?:\.\d+)?\s*\)?\s*%?\s*$",
+    re.IGNORECASE,
+)
+_INDEX_LABEL_RE = re.compile(r"^\s*(\d+)\s*\.?\s*$")
+
+
+def _is_numeric_cell(text: str) -> bool:
+    value = (text or "").strip()
+    if not value or len(value) > 40:
+        return False
+    return bool(_NUMERIC_CELL_RE.match(value))
+
+
+def _looks_like_otsl_header(rows: list[list[dict[str, Any]]]) -> bool:
+    """保守判断 OTSL 首行是否为表头。
+
+    OTSL 标记本身不含表头标签；仅凭“首行格非空”会把数据行、汇总行误判成列名，
+    且被误判的首行会从行级派生记录里剔除。这里显式排除三类常见数据形态，
+    其余保持原保守口径；宁可不给表头，也不让数据行消失。
+    """
+    if len(rows) < 2 or not rows[0]:
+        return False
+    texts0 = [cell["text"] for cell in rows[0]]
+    texts1 = [cell["text"] for cell in rows[1]]
+    non_empty0 = [t for t in texts0 if t.strip()]
+    if not non_empty0:
+        return False
+    # 1) 合计/汇总行（如 "Total for all 65+ ... | 59%"）不是列名。
+    first0 = non_empty0[0].strip().casefold()
+    if (
+        first0 in {"total", "subtotal", "grand total"}
+        or first0.startswith("total ")
+        or first0.startswith("subtotal ")
+        or first0.startswith("合计")
+    ):
+        return False
+    # 2) 首列连续编号（如 "7." 下一行 "8."）：典型序号数据行。
+    m0 = _INDEX_LABEL_RE.match(texts0[0]) if texts0 else None
+    m1 = _INDEX_LABEL_RE.match(texts1[0]) if texts1 else None
+    if m0 and m1 and int(m1.group(1)) == int(m0.group(1)) + 1:
+        return False
+    # 3) 首行从首列起就是连续数值段、且下一行相同列也是数值：
+    #    说明首行本身是数据行（如 "15.7% | 17.0%" 下一行 "204 | 228"）。
+    leading_numeric_count = 0
+    for text in texts0:
+        if not text.strip() or not _is_numeric_cell(text):
+            break
+        leading_numeric_count += 1
+    if leading_numeric_count and all(
+        index < len(texts1) and _is_numeric_cell(texts1[index])
+        for index in range(leading_numeric_count)
+    ):
+        return False
+    # 正向条件：至少有一个非数值文本标签，避免纯数字行充当列名。
+    return any(not _is_numeric_cell(t) for t in non_empty0)
+
+
 def _parse_otsl(text: str) -> dict[str, Any] | None:
     lowered = text.lower()
     if not any(token in lowered for token in _OTSL_TOKENS):
@@ -228,13 +286,10 @@ def _parse_otsl(text: str) -> dict[str, Any] | None:
             cell["text"] = _clean(cell["text"])
     # OTSL 的每个标记都占据一个逻辑网格位置（包括 ecel/lcel/ucel/xcel）。
     # 行宽不一致时无法知道缺的是首列、中间列还是末列，必须保留原文而不是
-    # 按出现顺序猜测对齐。首行只在网格一致且非空时作为检索表头。
+    # 按出现顺序猜测对齐。首行经保守规则判定为表头时才标记。
     if len({len(row) for row in rows}) != 1:
         return None
-    if len(rows) >= 2 and all(
-        cell["text"] or cell["token"] in {"<lcel>", "<ucel>", "<xcel>"}
-        for cell in rows[0]
-    ):
+    if _looks_like_otsl_header(rows):
         for cell in rows[0]:
             cell["is_header"] = True
     cells, warnings = _cells_from_grid(rows, merge="otsl")

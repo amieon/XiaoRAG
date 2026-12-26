@@ -124,6 +124,31 @@ def test_otsl_consistent_grid_marks_header_provenance():
     assert structure["column_alignment"] == "consistent_otsl_token_grid"
 
 
+@pytest.mark.parametrize("text", [
+    # 首列连续编号数据行（7. 接 8.）
+    "<fcel>7.<fcel>Chain of Lakes<fcel>IL07<nl><fcel>8.<fcel>Northwest Suburbs<fcel>IL08<nl>",
+    # Total 汇总行，不是列名
+    "<fcel>Total for all 65+ (n=1,526)<fcel>59%<nl><fcel>Gender<ecel><nl>",
+    # 首行本身以连续数值开头，下一行同位置也是数值
+    "<fcel>15.7%<fcel>17.0%<fcel>Cooperation Rate<nl><fcel>204<fcel>228<fcel>Language Barrier<nl>",
+])
+def test_otsl_data_or_summary_rows_are_not_promoted_to_header(text):
+    structure = parse_table_text(text)
+    assert structure is not None
+    assert structure["header_row_count"] == 0
+    assert all(not item["is_header"] for item in structure["cells"])
+
+
+def test_otsl_corner_ecel_header_row_is_still_accepted():
+    structure = parse_table_text(
+        "<ecel><fcel>Schedule Number<fcel>2023<nl>"
+        "<fcel>Funds<fcel>1<fcel>2<nl>"
+    )
+    assert structure["header_row_count"] == 1
+    assert cell(structure, 0, 1)["text"] == "Schedule Number"
+    assert cell(structure, 0, 1)["is_header"] is True
+
+
 def test_otsl_merge_without_origin_is_reported_not_silently_accepted():
     structure = parse_table_text("<ucel><fcel>B<nl>")
     assert any(item.startswith("merge_without_upper_origin") for item in structure["warnings"])

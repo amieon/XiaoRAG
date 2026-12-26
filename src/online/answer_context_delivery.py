@@ -41,18 +41,24 @@ def visual_or_table_question(question: str) -> bool:
 
 
 def delivery_gate(question: str, reviews: Sequence[Mapping[str, Any]], *, mode: str) -> dict[str, Any]:
+    """非 ready 审稿触发整页交付；不再用题面关键词门槛拦截。
+
+    实测旧 visual_or_table_question 词表（仅认字面 table/chart/figure/image 等词）会把
+    “LinkedIn 占比多少”“第2页第一个矩形框里写了什么”等自然问法全部漏掉，导致该机制在
+    v4 全量 116 题里触发 0 次、非 ready 轮次被迫无图 partial。visual_or_table_question
+    仍作为元数据写入 gate trace，仅用于分析，不参与放行判定。
+    """
     if mode not in ANSWER_CONTEXT_DELIVERY_MODES:
         raise ValueError("answer_context_delivery_mode_invalid")
     latest = reviews[-1] if reviews else {}
     status = latest.get("status") or "missing"
     visual_table = visual_or_table_question(question)
     review_not_ready = status != "ready"
-    trigger = mode in {"conservative", "conservative_append"} and visual_table and review_not_ready
+    trigger = mode in {"conservative", "conservative_append"} and review_not_ready
     reason = (
-        "conservative_visual_or_table_nonready_gate"
+        "nonready_review_page_delivery_gate"
         if trigger else
-        ("mode_off" if mode == "off" else
-         "review_latest_status_ready" if not review_not_ready else "question_not_visual_or_table")
+        ("mode_off" if mode == "off" else "review_latest_status_ready")
     )
     return {
         "mode": mode, "trigger": trigger, "reason": reason,

@@ -64,6 +64,32 @@ def test_table_row_compact_text_is_readable_and_rich_view_keeps_internal_fields(
     assert compact_text["full_scan_kind"] == "visual_unit"
 
 
+def test_parent_table_otsl_text_is_cleaned_for_model_and_budget_stays_exact():
+    clean_ot = (
+        "Month\n\n<fcel>Month<fcel>High<fcel>Low<nl>"
+        "<fcel>April<fcel>390.00<fcel>340.00<nl>"
+    )
+    messy_ot = "<fcel>A<fcel>B<nl><fcel>1<fcel>2<fcel>3<nl>"
+    rows = [
+        {"evidence_id": "ev_tparent", "record_type": "text", "body_text": clean_ot,
+         "page_numbers": [3], "title_path": ["Sec"]},
+        {"evidence_id": "ev_tbad", "record_type": "text", "body_text": messy_ot,
+         "page_numbers": [4]},
+    ]
+    contexts = [{"evidence_source": "knowledge_units", "evidence": rows}]
+    view = evidence_prompt_view(contexts, max_chars=5000)
+    compact = model_evidence_view(view)
+    assert "<fcel>" not in json.dumps(compact["evidence"], ensure_ascii=False)
+    r0 = compact["evidence"][0]["text"]
+    assert "Month | High | Low" in r0 and "April | 390.00 | 340.00" in r0
+    # 内部富视图与原始输入原文保持不动
+    assert view["evidence"][0]["text"] == clean_ot
+    assert contexts[0]["evidence"][0]["body_text"] == clean_ot
+    # 紧凑化投影（含清洗后 text）必须满足真实序列化预算
+    view_small = evidence_prompt_view(contexts, max_chars=150)
+    assert view_small["used_chars"] <= 150
+
+
 def test_budget_matches_real_serialized_model_payload():
     rows = []
     for i in range(40):

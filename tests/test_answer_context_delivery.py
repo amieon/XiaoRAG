@@ -26,11 +26,17 @@ def image(sha, *, page=20, kind="page", eid="ev_a"):
     }
 
 
-def test_gate_and_candidates_require_conservative_conditions_and_visible_ids():
-    assert delivery_gate("What is in the chart?", [{"status": "need_more"}], mode="conservative")["trigger"]
-    assert not delivery_gate("What is the revenue?", [{"status": "need_more"}], mode="conservative")["trigger"]
+def test_gate_triggers_on_nonready_review_without_keyword_gate():
+    # 自然语言问数值/矩形位置时题面不带 table/chart 字样，非 ready 也必须能补页图
+    rev_need = [{"status": "need_more"}]
+    g1 = delivery_gate("What is the revenue?", rev_need, mode="conservative")
+    assert g1["trigger"] and g1["visual_or_table_question"] is False
+    g2 = delivery_gate("What words are inside the first rectangle on page 2?", rev_need, mode="conservative")
+    assert g2["trigger"] and g2["visual_or_table_question"] is False
+    g3 = delivery_gate("What is in the chart?", rev_need, mode="conservative")
+    assert g3["trigger"] and g3["visual_or_table_question"] is True
     assert not delivery_gate("What is in the chart?", [{"status": "ready"}], mode="conservative")["trigger"]
-    assert not delivery_gate("What is in the chart?", [{"status": "need_more"}], mode="off")["trigger"]
+    assert not delivery_gate("What is in the chart?", rev_need, mode="off")["trigger"]
 
     reviews = [
         {"answer_evidence_ids": ["ev_b", "ev_a"]},
@@ -38,6 +44,30 @@ def test_gate_and_candidates_require_conservative_conditions_and_visible_ids():
     ]
     ids = candidate_evidence_ids(reviews, fallback_ids=["ev_a"], visible_ids={"ev_a", "ev_b"})
     assert ids == ["ev_b", "ev_a"]  # 只去重排序，ev_hidden 不在允许引用视图，被剔除
+
+
+def test_apply_delivery_appends_pages_for_non_keyword_question_conservative_append(monkeypatch):
+    def fake_build(_contexts, ids, **_kwargs):
+        img = image("new_p30", page=30, eid=ids[0])
+        img["audit"]["document_id"] = "d1"
+        return [img], {"image_count": 1, "page_count": 1}
+
+    monkeypatch.setattr(vision_module, "build_final_open_images", fake_build)
+    # 真实上下文与可见视图带 source_refs.page_image_ref，供 missing_page_candidates 定位
+    contexts = [{"evidence": [
+        {"evidence_id": "ev_a", "document_id": "d1",
+         "source_refs": [{"page_number": 30, "page_image_ref": "p30.png"}]},
+    ]}]
+    evidence_view = {"evidence": [{"evidence_id": "ev_a"}]}
+    reviews = [{"status": "need_more", "answer_evidence_ids": ["ev_a"]}]
+    merged, trace, prompt = apply_answer_context_delivery(
+        mode="conservative_append", question="What is the LinkedIn income percentage?",
+        contexts=contexts, evidence_view=evidence_view, reviews=reviews, current_images=[],
+        service=object(), asset_root="managed", page_root=None, max_crops=4, max_pages=2,
+    )
+    assert trace["status"] == "applied" and trace["gate"]["trigger"] is True
+    assert len(merged) == 1 and merged[0]["audit"]["page_number"] == 30
+    assert prompt is not None
 
 
 def test_merge_prioritizes_delivery_pages_and_keeps_caps():
@@ -294,7 +324,7 @@ def test_compare_delivery_off_on_handles_fast_path_and_optional_judges():
 def test_conservative_append_gate_and_missing_target_priority():
     gate = delivery_gate("What is in the chart?", [{"status": "need_more"}], mode="conservative_append")
     assert gate["trigger"] is True and gate["mode"] == "conservative_append"
-    assert not delivery_gate("What is revenue?", [{"status": "need_more"}], mode="conservative_append")["trigger"]
+    assert delivery_gate("What is revenue?", [{"status": "need_more"}], mode="conservative_append")["trigger"]
     assert not delivery_gate("What is in the chart?", [{"status": "ready"}], mode="conservative_append")["trigger"]
 
     contexts = [{"evidence": [

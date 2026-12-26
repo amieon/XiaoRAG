@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import re
 from typing import Any, Iterable, Mapping, Sequence
 
 
@@ -206,16 +207,65 @@ def _table_row_display_text(table_row: Mapping[str, Any]) -> str:
     return "；".join(parts)
 
 
+_OTSL_MARK_RE = re.compile(r"<(?:fcel|ecel|lcel|ucel|xcel|nl)>", re.IGNORECASE)
+_OTSL_CELL_SPLIT_RE = re.compile(r"<(?:fcel|ecel|lcel|ucel|xcel)>", re.IGNORECASE)
+
+
+def _clean_otsl_display_text(text: str) -> str:
+    """把模型要读的整表 OTSL 原文渲染成干净的竖线分隔行（只改模型投影，不动原文）。
+
+    优先按已验证行列结构对齐输出（跨行/跨列单元格在其覆盖位置展开同值）；
+    行列网格不齐解析失败时退化为只剥离 OTSL 标签按原顺序拼接，不丢数值。
+    """
+    structure = None
+    try:
+        from doc_parser.table_structure import parse_table_text
+
+        structure = parse_table_text(text)
+    except Exception:
+        structure = None
+    lines: list[str] = []
+    if structure is not None:
+        cells = structure.get("cells") or []
+        for r in range(structure.get("row_count") or 0):
+            row_cells: list[str] = []
+            for c in range(structure.get("column_count") or 0):
+                value = ""
+                for cell in cells:
+                    sr, sc = cell.get("row_index", -1), cell.get("col_index", -1)
+                    rs, cs = cell.get("row_span", 1), cell.get("col_span", 1)
+                    if sr <= r < sr + rs and sc <= c < sc + cs:
+                        value = " ".join(str(cell.get("text") or "").split())
+                        break
+                row_cells.append(value)
+            if any(row_cells):
+                lines.append(" | ".join(row_cells).rstrip(" |"))
+        if lines:
+            return "\n".join(lines)
+    for raw_line in re.split(r"<nl>", text, flags=re.IGNORECASE):
+        parts = [
+            " ".join(part.split())
+            for part in _OTSL_CELL_SPLIT_RE.split(raw_line)
+            if part and part.strip()
+        ]
+        if parts:
+            lines.append(" | ".join(parts))
+    return "\n".join(lines).strip() or text
+
+
 def model_evidence_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """把富视图行转换为真正发给模型的紧凑 JSON 行（内部消费仍用富视图，不丢字段）。
 
     - 去掉模型用不上的 bbox/polygon 坐标、超长内部 unit_id/parent_id、嵌套 table_row 大字典；
     - 表格行把 cells 渲染成可读的“表头：值”文本放进 text，并附 row_index/table_row_count 供对齐计数；
+    - 整表父单元若含 OTSL 标记，把 text 渲染成干净的竖线分隔行，避免模型读 <fcel> 标记流；
     - 保留引用与 prompt 明确引用的字段：evidence_id、text、page_numbers、record_type、
       非默认 evidence_origin、title_path 以及 full_scan 的 retrieval_mode/full_scan_kind。
     """
     record_type = row.get("record_type")
     text = row.get("text") or ""
+    if record_type != "table_row" and isinstance(text, str) and _OTSL_MARK_RE.search(text):
+        text = _clean_otsl_display_text(text)
     out: dict[str, Any] = {"evidence_id": row.get("evidence_id")}
     if record_type:
         out["record_type"] = record_type
