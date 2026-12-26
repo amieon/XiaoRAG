@@ -10,10 +10,14 @@ from typing import Any, Mapping, Sequence
 from .visual_count import visual_count_intent
 
 
-ANSWER_CONTEXT_DELIVERY_MODES = {"off", "conservative", "conservative_append"}
+ANSWER_CONTEXT_DELIVERY_MODES = {
+    "off", "conservative", "conservative_append", "conservative_append_all",
+}
 DELIVERY_SCHEMA = "answer-context-page-delivery.v1"
 # conservative_append：触发门槛与 conservative 相同，但只补尚未整页附上的页，只增不减地追加，
 # 允许最终整页总数达到该上限（off 臂 Final Open 本身仍按 max_pages=2 构建）。
+# conservative_append_all：不区分 ready / non-ready 都按同一“只加不减”规则补到页数上限
+# （借鉴 Deep Reader：复杂表格、图表标题与多级表头在 OCR 文本中易失真，ready 也应核对原页图）。
 CONSERVATIVE_APPEND_PAGE_CAP = 4
 
 
@@ -54,12 +58,16 @@ def delivery_gate(question: str, reviews: Sequence[Mapping[str, Any]], *, mode: 
     status = latest.get("status") or "missing"
     visual_table = visual_or_table_question(question)
     review_not_ready = status != "ready"
-    trigger = mode in {"conservative", "conservative_append"} and review_not_ready
-    reason = (
-        "nonready_review_page_delivery_gate"
-        if trigger else
-        ("mode_off" if mode == "off" else "review_latest_status_ready")
+    trigger = (
+        mode == "conservative_append_all"
+        or (mode in {"conservative", "conservative_append"} and review_not_ready)
     )
+    if not trigger:
+        reason = "mode_off" if mode == "off" else "review_latest_status_ready"
+    elif mode == "conservative_append_all":
+        reason = "all_review_status_page_delivery_gate"
+    else:
+        reason = "nonready_review_page_delivery_gate"
     return {
         "mode": mode, "trigger": trigger, "reason": reason,
         "visual_or_table_question": visual_table,
@@ -269,7 +277,7 @@ def _apply_conservative_append(
     *, contexts: Sequence[Mapping[str, Any]], evidence_view: Mapping[str, Any],
     reviews: Sequence[Mapping[str, Any]], current_images: Sequence[Mapping[str, Any]],
     service: Any, asset_root: str, page_root: str | None, max_pages: int,
-    trace: dict[str, Any],
+    trace: dict[str, Any], mode: str = "conservative_append",
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
     if int(max_pages) <= 0:
         # max_pages=0 是显式「不要整页图」，不能被保守下限悄悄抬回 4 页。
@@ -351,15 +359,20 @@ def _apply_conservative_append(
         "image_set_changed": True,
         "delivery_page_cap": page_cap,
     })
+    usage_rules = [
+        "在原有图片基础上额外追加了候选相关页整图（未替换原图），用于核对 OCR 漏项、图表与跨页上下文。",
+        "只采用与问题目标平台、指标、期间和对象相符的图内信息；无关页面内容不要强行写入答案。",
+        "引用时使用当前 evidence 与提示中真实存在的 evidence_id；整页图不证明其他未附页的内容。",
+    ]
+    if mode == "conservative_append_all":
+        usage_rules.append(
+            "涉及表格、图表、示意图标题或多级表头时，优先按原页图里的表头层级、行列对齐与图注核对正文文字，纠正 OCR 错列或漏字。"
+        )
     prompt = {
-        "schema_version": DELIVERY_SCHEMA, "mode": "conservative_append",
+        "schema_version": DELIVERY_SCHEMA, "mode": mode,
         "attached_delivery_evidence_ids": attached_ids,
         "attached_delivery_pages": attached_pages,
-        "usage_rules": [
-            "在原有图片基础上额外追加了候选相关页整图（未替换原图），用于核对 OCR 漏项、图表与跨页上下文。",
-            "只采用与问题目标平台、指标、期间和对象相符的图内信息；无关页面内容不要强行写入答案。",
-            "引用时使用当前 evidence 与提示中真实存在的 evidence_id；整页图不证明其他未附页的内容。",
-        ],
+        "usage_rules": usage_rules,
     }
     return merged, trace, prompt
 
@@ -383,11 +396,11 @@ def apply_answer_context_delivery(
     if asset_root is None:
         trace.update({"status": "fallback", "reason": "vision_asset_root_not_configured"})
         return list(current_images), trace, None
-    if mode == "conservative_append":
+    if mode in {"conservative_append", "conservative_append_all"}:
         return _apply_conservative_append(
             contexts=contexts, evidence_view=evidence_view, reviews=reviews,
             current_images=current_images, service=service, asset_root=asset_root,
-            page_root=page_root, max_pages=max_pages, trace=trace,
+            page_root=page_root, max_pages=max_pages, trace=trace, mode=mode,
         )
 
     visible_ids = {

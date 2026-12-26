@@ -354,21 +354,35 @@ need_more 时严格采用以下字段形状，查询文字和证据组按实际�
 )
 
 
+# 可选硬条件保真补充规则（默认不注入）：禁止把显式年份/人群/专名差异当“笔误”改条件。
+CONDITION_FIDELITY_REVIEWER_EXTRA = (
+    "补充硬条件核对：问题明确写出的年份/期间、人群对象（如年龄组、特定身份）和机构/平台/指标专名"
+    "（含英文缩写）不可擅改。若现有证据只覆盖相邻年份、不同人群或相近缩写实体，不得把差异当“笔误”"
+    "替用户换条件后判 ready；应判 need_more，且补检 query 与 new_evidence_groups 的 query 必须原样保留"
+    "问题中的这些硬条件原词；若已补检仍只有替代口径，则判 impossible 并在 reason 写明仅找到哪些替代条件。"
+    "只有措辞本身指代多义且一种读法明显最自然时，才按最自然口径判 ready。"
+)
+
+
 class EvidenceReviewer:
     def __init__(
         self, client: OpenAICompatibleChatClient, *, max_tokens: int = 2400,
         response_format: bool = True, guardrails: PlanGuardrails | None = None,
+        extra_system_rules: str = "",
     ) -> None:
         self.client = client
         self.max_tokens = max_tokens
         self.response_format = response_format
         self.guardrails = guardrails
+        if not isinstance(extra_system_rules, str):
+            raise ValueError("reviewer_extra_system_rules_requires_string")
+        self.extra_system_rules = extra_system_rules.strip()
         self.system_prompt = REVIEWER_SYSTEM_PROMPT + (
             "\n运行时检索预算（need_more 补检会按此执行，仍须输出 limits 字段）："
             f"top_k={guardrails.max_top_k}，candidate_k={guardrails.max_candidate_k}，"
             f"context_budget_chars={guardrails.max_context_budget_chars}。"
             if guardrails is not None else ""
-        )
+        ) + ("\n" + self.extra_system_rules if self.extra_system_rules else "")
 
     def review(
         self, question: str, contexts: Sequence[Mapping[str, Any]],

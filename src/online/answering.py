@@ -59,6 +59,24 @@ EVAL_ANSWER_CONTRACT_PROMPT = (
 )
 
 
+# 可选的硬条件保真补充规则（默认不注入；日常对话同样适用的通用原则，不含评测专用话术）。
+CONDITION_FIDELITY_ANSWERER_EXTRA = (
+    "补充原则：1）用户明确指定的年份、期间、人群对象和机构/指标专名是硬条件：证据只有相邻年份、"
+    "其他人群或相近缩写实体时，不得当作笔误替代其数值作答；核对附带整页图后确认文档未提供该条件数据时，"
+    "直接如实说明文档没有提供所问条件的数据。2）问“多少人/how many people”而证据给百分比时，"
+    "先找准该百分比所属人群的样本基数（区分总体样本数与子群体样本数），换算成人数并四舍五入取整，不要只给百分比。"
+    "3）第一句先给答案本体，解释放后面；整页图与 OCR 文字在表头、行列对齐、图注或数字上有出入时，以原页图为准。"
+)
+
+CONDITION_FIDELITY_EVAL_EXTRA = (
+    "补充契约：只有答案确含两个及以上并列条目时才写 JSON 字符串数组；只有一个名称、数值或短语时"
+    "直接写原文本身，绝不套 [\"...\"] 方括号。数值与百分比答案不带 % 符号（写 41 不写 41%），"
+    "短答案末尾不加句号，数值直接写在开头不要藏在长括号说明后。确实未找到所问条件的数据时，"
+    "明确写 Not answerable 或用 The document does not provide ... 句式说明文档未提供该项数据"
+    "（不要说看不清或无法读取文档），且拒答句里不要列出其他年份或邻近对象的数值。"
+)
+
+
 def validate_chat_answer(value: Any, *, allowed_evidence_ids: set[str]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError("chat_answer_requires_object")
@@ -99,13 +117,20 @@ class EvidenceAnswerer:
     def __init__(
         self, client: OpenAICompatibleChatClient, *, max_tokens: int = 3200,
         response_format: bool = True, output_instruction: str = "",
+        system_prompt_extra: str = "",
     ) -> None:
         self.client = client
         self.max_tokens = max_tokens
         self.response_format = response_format
         if not isinstance(output_instruction, str):
             raise ValueError("answer_output_instruction_requires_string")
+        if not isinstance(system_prompt_extra, str):
+            raise ValueError("answer_system_prompt_extra_requires_string")
         self.output_instruction = output_instruction.strip()
+        self.system_prompt_extra = system_prompt_extra.strip()
+        self.system_prompt = ANSWER_SYSTEM_PROMPT + (
+            "\n" + self.system_prompt_extra if self.system_prompt_extra else ""
+        )
 
     def answer(
         self, question: str, evidence_view: Mapping[str, Any], *,
@@ -161,7 +186,7 @@ class EvidenceAnswerer:
             )
         return complete_json(
             self.client, system_prompt=(
-                ANSWER_SYSTEM_PROMPT
+                self.system_prompt
                 + (VISION_IMAGE_COUNTING_PROMPT if images else "")
                 + no_image_partial_prompt
                 + synthesis_prompt

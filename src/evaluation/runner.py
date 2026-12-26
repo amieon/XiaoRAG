@@ -249,19 +249,22 @@ def run_from_chat_result(
     return validate_eval_run(run, task)
 
 
-def _answer_output_instruction(task: Mapping[str, Any]) -> str:
+def _answer_output_instruction(
+    task: Mapping[str, Any], *, condition_fidelity: bool = False,
+) -> str:
     # 仅评测 --concise-answers 开启时注入；严禁读取 task["answer_spec"]（防金标类型/数值泄漏）。
     # 通用拒答与 Final Open 规则已在基础 prompt 说明，这里只补评测格式契约与防猜极值约束。
-    from online.answering import EVAL_ANSWER_CONTRACT_PROMPT
+    from online.answering import CONDITION_FIDELITY_EVAL_EXTRA, EVAL_ANSWER_CONTRACT_PROMPT
 
     _ = task
-    return (
+    base = (
         "本次为基准评测，answer_mode=answered（含 Final Open 图片补足后改为 status=answered）时，"
         "答案主体取最短充分的原文短语或数值，不写背景与计算过程，仍须追加真实 [evidence_id] 引用。"
         + EVAL_ANSWER_CONTRACT_PROMPT
         + "若问题要求最大、最高、排名或完整比较，而证据未覆盖全部必要比较对象，"
         "不得给出确定答案、名次或唯一候选，也不得把当前唯一可见候选当成第一名。"
     )
+    return base + (CONDITION_FIDELITY_EVAL_EXTRA if condition_fidelity else "")
 
 
 class DirectQueryPlanner:
@@ -308,18 +311,28 @@ def _engine_for_task(
             response_format=response_format,
         )
     )
+    condition_fidelity = bool(config.get("condition_fidelity_prompt", False))
+    reviewer_extra = ""
+    answerer_extra = ""
+    if condition_fidelity:
+        from online.planner import CONDITION_FIDELITY_REVIEWER_EXTRA
+        from online.answering import CONDITION_FIDELITY_ANSWERER_EXTRA
+        reviewer_extra = CONDITION_FIDELITY_REVIEWER_EXTRA
+        answerer_extra = CONDITION_FIDELITY_ANSWERER_EXTRA
     return AdaptiveChatEngine(
         service=service, principals=set(config["principals"]),
         planner=planner,
         reviewer=EvidenceReviewer(
             client, max_tokens=config["reviewer_max_tokens"], response_format=response_format,
-            guardrails=guardrails,
+            guardrails=guardrails, extra_system_rules=reviewer_extra,
         ),
         answerer=EvidenceAnswerer(
             client, max_tokens=config["answer_max_tokens"], response_format=response_format,
             output_instruction=(
-                _answer_output_instruction(task) if config.get("concise_answers") else ""
+                _answer_output_instruction(task, condition_fidelity=condition_fidelity)
+                if config.get("concise_answers") else ""
             ),
+            system_prompt_extra=answerer_extra,
         ),
         guardrails=guardrails, max_replan_rounds=chat["max_replan_rounds"],
         max_search_calls=chat["max_search_calls"],
@@ -342,6 +355,7 @@ def _engine_for_task(
         answer_context_page_delivery=config.get("answer_context_page_delivery", "off"),
         answer_view_filter_mode=config.get("answer_view_filter_mode", "strict"),
         answer_view_filter_max_extra=config.get("answer_view_filter_max_extra", 8),
+        constraint_gate=config.get("constraint_gate", "off"),
     )
 
 

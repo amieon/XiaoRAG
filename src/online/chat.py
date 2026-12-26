@@ -51,6 +51,7 @@ class AdaptiveChatEngine:
         evidence_synthesis_mode: str = "off", evidence_synthesis_max_tokens: int = 1600,
         answer_context_page_delivery: str = "off",
         answer_view_filter_mode: str = "strict", answer_view_filter_max_extra: int = 8,
+        constraint_gate: str = "off",
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -118,9 +119,15 @@ class AdaptiveChatEngine:
             raise ValueError("evidence_synthesis_max_tokens_invalid")
         self.evidence_synthesis_mode = evidence_synthesis_mode
         self.evidence_synthesis_max_tokens = evidence_synthesis_max_tokens
-        if answer_context_page_delivery not in {"off", "conservative", "conservative_append"}:
+        if answer_context_page_delivery not in {
+            "off", "conservative", "conservative_append", "conservative_append_all",
+        }:
             raise ValueError("answer_context_page_delivery_invalid")
         self.answer_context_page_delivery = answer_context_page_delivery
+        from .constraint_check import CONSTRAINT_GATE_MODES
+        if constraint_gate not in CONSTRAINT_GATE_MODES:
+            raise ValueError("constraint_gate_invalid")
+        self.constraint_gate = constraint_gate
         if answer_view_filter_mode not in ANSWER_VIEW_FILTER_MODES:
             raise ValueError("answer_view_filter_mode_invalid")
         if type(answer_view_filter_max_extra) is not int or not 0 <= answer_view_filter_max_extra <= 50:
@@ -534,6 +541,16 @@ class AdaptiveChatEngine:
                     degraded_from = stop_reason
                     result["error"] = str(retry_exc)
                     break
+            if self.constraint_gate != "off":
+                from .constraint_check import apply_constraint_gate
+                review, gate_trace = apply_constraint_gate(
+                    mode=self.constraint_gate, question=question, review=review,
+                    contexts=contexts,
+                )
+                if gate_trace.get("triggered"):
+                    result.setdefault("constraint_gate_events", []).append({
+                        "round": outer_round, **gate_trace,
+                    })
             reviews.append(review)
             latest_review = review
 
