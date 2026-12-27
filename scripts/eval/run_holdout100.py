@@ -4,8 +4,9 @@
 两臂设计（frozen config 自动记录，支持 --resume 前缀续跑）：
 - baseline（--arm baseline）：精确复现 exp-116 上的 v4 基线（evidence_pool_mode=baseline、hard 页码、
   baseline 交付选页、promotion_gate=baseline、无审稿交接与契约 v2），在未见文档上给出公平基线。
-- improved（--arm improved）：exp-116 达 63.17% 的 v6.2 最优配置（content_first 证据池、id_sync 引用对齐、
-  strict_image_citation 上浮门控、soft_union 页码软并集、candidate_pages 选页交付、review_handoff、契约 v2）。
+- improved（--arm improved）：v6.3 配置 = exp-116 达 63.17% 的 v6.2 全部组件（content_first 证据池、id_sync 引用对齐、
+  strict_image_citation 上浮门控、soft_union 页码软并集、candidate_pages 选页交付、review_handoff、契约 v2）
+  + 审稿自证冲突护栏（--review-self-consistency-gate on）。
 
 费用保护：
 - 主跑已完成 expected_tasks 时直接跳过；部分完成自动 --resume；
@@ -82,6 +83,7 @@ def build_holdout_run_args(
             "--page-hint-mode", "hard",
             "--delivery-page-mode", "baseline",
             "--review-handoff", "off",
+            "--review-self-consistency-gate", "off",
         ])
     else:
         args.extend([
@@ -92,6 +94,7 @@ def build_holdout_run_args(
             "--page-direct-max-units", "24",
             "--delivery-page-mode", "candidate_pages",
             "--review-handoff", "on",
+            "--review-self-consistency-gate", "on",
             "--eval-contract-v2",
         ])
     if resume:

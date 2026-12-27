@@ -9,6 +9,8 @@
   （--delivery-page-mode candidate_pages），同时视图透传 printed_page_numbers 印刷页码；
 - 选项 A 评测契约 v2（仅评测 prompt，不动日常对话 prompt，绝不读金标 answer_spec）：--eval-contract-v2
   （去强制人数换算、百分点写纯数字、短标签零后缀、多并列项强制数组、补检拆短并行子查询且不写位置页码硬条件）。
+- v6.3 审稿自证冲突护栏（--review-self-consistency-gate on，本脚本默认开；传 off 复现纯 v6.2）：
+  拦截审稿自认笔误换条件、年份冲突仍采信或所问页码不存在却仍判 ready 的审稿，改判 impossible 走诚实拒答（0 额外模型调用）。
 
 特点：
 - 复用 scripts/eval/run_v4_full116.py 已验证的检索/视觉/评分参数，保证除指定开关外与 v4 基线一致；
@@ -50,6 +52,7 @@ NEW_FROZEN_DEFAULTS = {
     "eval_contract_v2": False,
     # 老 v4 manifest 尚未记录审稿交接键时的语义默认值（off 与现默认完全一致）
     "review_handoff": "off",
+    "review_self_consistency_gate": "off",
 }
 
 
@@ -66,7 +69,7 @@ def build_v6fix_run_args(
     promotion_gate: str, asset_card_max_items: int, asset_card_char_ratio: float,
     page_hint_mode: str = "hard", page_direct_max_units: int = 24,
     delivery_page_mode: str = "baseline", eval_contract_v2: bool = False,
-    review_handoff: str = "off",
+    review_handoff: str = "off", review_self_consistency_gate: str = "off",
 ) -> list[str]:
     extra = [
         "--evidence-pool-mode", evidence_pool_mode,
@@ -78,6 +81,7 @@ def build_v6fix_run_args(
         "--page-direct-max-units", str(page_direct_max_units),
         "--delivery-page-mode", delivery_page_mode,
         "--review-handoff", review_handoff,
+        "--review-self-consistency-gate", review_self_consistency_gate,
     ]
     if eval_contract_v2:
         extra.append("--eval-contract-v2")
@@ -270,6 +274,8 @@ def main() -> int:
     ap.add_argument("--delivery-page-mode", choices=("baseline", "candidate_pages"), default="candidate_pages")
     ap.add_argument("--eval-contract-v2", action=argparse.BooleanOptionalAction, default=True,
                     help="默认开启评测契约 v2；传 --no-eval-contract-v2 可单独关掉做消融")
+    ap.add_argument("--review-self-consistency-gate", choices=("off", "on"), default="on",
+                    help="默认开启审稿自证冲突护栏（v6.3）；传 --review-self-consistency-gate off 复现纯 v6.2 对照/消融")
     ap.add_argument("--review-handoff", choices=("off", "on"), default="on",
                     help="默认开启审稿交接备注给回答器（0 额外模型调用）；传 --review-handoff off 关闭")
     ap.add_argument("--model", default="deepseek-flash")
@@ -319,6 +325,7 @@ def main() -> int:
                 delivery_page_mode=args.delivery_page_mode,
                 eval_contract_v2=args.eval_contract_v2,
                 review_handoff=args.review_handoff,
+                review_self_consistency_gate=args.review_self_consistency_gate,
             )
 
         if completed:

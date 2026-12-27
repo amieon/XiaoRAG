@@ -138,6 +138,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--review-self-consistency-gate", choices=("off", "on"), default="off",
+        help=(
+            "on 时拦截审稿自认把题面年份/人群/机构当笔误替换、年份不一致仍采信、或所问页码不存在"
+            "却仍判 ready 的自相矛盾审稿，改判 impossible 走诚实拒答（0 额外调用）；默认 off"
+        ),
+    )
+    parser.add_argument(
         "--citation-repair", choices=("off", "id_sync"), default="off",
         help="id_sync：在严格校验前用纯代码对齐正文 [ev_...] 与 evidence_ids 数组，避免正确答案被占位句覆盖；默认 off",
     )
@@ -194,6 +201,7 @@ def _config(args: argparse.Namespace) -> dict:
         "delivery_page_mode": args.delivery_page_mode,
         "eval_contract_v2": bool(args.eval_contract_v2),
         "review_handoff": args.review_handoff,
+        "review_self_consistency_gate": args.review_self_consistency_gate,
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,

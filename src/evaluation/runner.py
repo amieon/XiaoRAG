@@ -357,6 +357,7 @@ def _engine_for_task(
         promotion_gate=config.get("promotion_gate", "baseline"),
         delivery_page_mode=config.get("delivery_page_mode", "baseline"),
         review_handoff=config.get("review_handoff", "off"),
+        review_self_consistency_gate=config.get("review_self_consistency_gate", "off"),
     )
 
 

@@ -140,13 +140,15 @@ def test_build_holdout_run_args_arm_isolation_and_sign_test():
     assert improved[improved.index("--delivery-page-mode") + 1] == "candidate_pages"
     assert improved[improved.index("--promotion-gate") + 1] == "strict_image_citation"
     assert improved[improved.index("--review-handoff") + 1] == "on"
+    assert base[base.index("--review-self-consistency-gate") + 1] == "off"
+    assert improved[improved.index("--review-self-consistency-gate") + 1] == "on"
     assert "--eval-contract-v2" in improved and improved[-1] == "--resume"
 
     # 除实验开关、输出目录、resume 外，两臂共享完全相同的检索/预算/视觉参数
     diff_flags = {
         "--output-dir", "--evidence-pool-mode", "--citation-repair",
         "--promotion-gate", "--page-hint-mode", "--page-direct-max-units",
-        "--delivery-page-mode", "--review-handoff",
+        "--delivery-page-mode", "--review-handoff", "--review-self-consistency-gate",
     }
 
     def pairs_of(argv):

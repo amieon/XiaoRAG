@@ -99,7 +99,7 @@ class AdaptiveChatEngine:
         evidence_pool_mode: str = "baseline", asset_card_max_items: int = 20,
         asset_card_char_ratio: float = 0.25, promotion_gate: str = "baseline",
         delivery_page_mode: str = "baseline",
-        review_handoff: str = "off",
+        review_handoff: str = "off", review_self_consistency_gate: str = "off",
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -182,7 +182,10 @@ class AdaptiveChatEngine:
             raise ValueError("delivery_page_mode_invalid")
         if review_handoff not in ("off", "on"):
             raise ValueError("review_handoff_mode_invalid")
+        if review_self_consistency_gate not in ("off", "on"):
+            raise ValueError("review_self_consistency_gate_invalid")
         self.review_handoff = review_handoff
+        self.review_self_consistency_gate = review_self_consistency_gate
         self.evidence_pool_mode = evidence_pool_mode
         self.asset_card_max_items = asset_card_max_items
         self.asset_card_char_ratio = float(asset_card_char_ratio)
@@ -606,6 +609,15 @@ class AdaptiveChatEngine:
                     degraded_from = stop_reason
                     result["error"] = str(retry_exc)
                     break
+            if self.review_self_consistency_gate != "off":
+                from .review_guard import apply_review_self_consistency_guard
+                review, guard_trace = apply_review_self_consistency_guard(
+                    question, review, mode=self.review_self_consistency_gate,
+                )
+                if guard_trace.get("triggered"):
+                    result.setdefault("review_self_consistency_events", []).append({
+                        "round": outer_round, **guard_trace,
+                    })
             reviews.append(review)
             latest_review = review
 
