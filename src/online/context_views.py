@@ -442,6 +442,7 @@ def build_reviewer_answer_view(
     pool_mode: str = "legacy", asset_card_max_items: int = 20,
     asset_card_char_ratio: float = 0.25,
     page_offsets: Mapping[str, int] | None = None,
+    extra_priority_ids: Iterable[str] | None = None,
 ) -> tuple[dict[str, Any], list[str] | None, int, dict[str, Any] | None, dict[str, Any]]:
     """构造最终回答器的证据视图（线上 chat.py 与离线回放共用同一实现）。
 
@@ -464,7 +465,16 @@ def build_reviewer_answer_view(
         "asset_card_char_ratio": asset_card_char_ratio,
         "page_offsets": page_offsets,
     }
-    evidence_view = evidence_prompt_view(contexts, max_chars=view_chars, **pool_kwargs)
+    # 额外优先证据（如题面显式页范围内的资产卡片）：排在点名与 Final Open 之后，
+    # 进入 priority 集合从而豁免非点名卡片按文本去重与条数上限，但仍受 only_ids 白名单约束。
+    extra_prio: list[str] = []
+    if extra_priority_ids is not None:
+        for item in extra_priority_ids:
+            if isinstance(item, str) and item.strip() and item.strip() not in extra_prio:
+                extra_prio.append(item.strip())
+    evidence_view = evidence_prompt_view(
+        contexts, max_chars=view_chars, priority_ids=extra_prio or None, **pool_kwargs,
+    )
     answer_only_ids: list[str] | None = None
     selected_ids: list[str] = []
     appended_ids: list[str] = []
@@ -502,7 +512,7 @@ def build_reviewer_answer_view(
                     ]
                     answer_only_ids = list(dict.fromkeys([*answer_only_ids, *scan_whitelist]))
                 # 点名证据永远排在补入证据前面；预算不足时只会省略补入项，绝不挤掉点名项。
-                build_priority = list(dict.fromkeys([*selected_ids, *final_open_ids]))
+                build_priority = list(dict.fromkeys([*selected_ids, *final_open_ids, *extra_prio]))
                 evidence_view = evidence_prompt_view(
                     contexts, max_chars=view_chars,
                     only_ids=answer_only_ids, priority_ids=build_priority, **pool_kwargs,
@@ -510,7 +520,9 @@ def build_reviewer_answer_view(
             else:
                 evidence_view = evidence_prompt_view(
                     contexts, max_chars=view_chars,
-                    only_ids=answer_only_ids, priority_ids=answer_only_ids, **pool_kwargs,
+                    only_ids=answer_only_ids,
+                    priority_ids=list(dict.fromkeys([*(answer_only_ids or []), *extra_prio])),
+                    **pool_kwargs,
                 )
             applied = True
 
@@ -521,13 +533,13 @@ def build_reviewer_answer_view(
             # 图片及其 evidence_id 优先进视图，随后是 reviewer 点名证据，其余按原顺序补位。
             final_view_chars = max(1, view_chars // 2)
             compact_priority = (
-                list(dict.fromkeys([*final_open_ids, *selected_ids]))
-                if applied else list(dict.fromkeys(final_open_ids))
+                list(dict.fromkeys([*final_open_ids, *selected_ids, *extra_prio]))
+                if applied else list(dict.fromkeys([*final_open_ids, *extra_prio]))
             )
         else:
             # content_first：图片正文仍优先保留，但不把文本视图字符预算一刀切砍半。
             final_view_chars = view_chars
-            compact_priority = list(dict.fromkeys([*selected_ids, *final_open_ids]))
+            compact_priority = list(dict.fromkeys([*selected_ids, *final_open_ids, *extra_prio]))
         evidence_view = evidence_prompt_view(
             contexts, max_chars=final_view_chars,
             only_ids=answer_only_ids, priority_ids=compact_priority, **pool_kwargs,

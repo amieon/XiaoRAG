@@ -420,11 +420,17 @@ def plan_candidate_delivery_pages(
     ordered: list[dict[str, Any]] = []
     seen_keys: set[tuple[str | None, int]] = set(have_pages)
 
-    def push(key: tuple[str | None, int] | None, anchor: str | None, direct: bool) -> None:
+    def push(
+        key: tuple[str | None, int] | None, anchor: str | None, direct: bool, *,
+        hint_group: int | None = None,
+    ) -> None:
         if key is None or anchor is None or key in seen_keys or key[0] is None:
             return
         seen_keys.add(key)
-        ordered.append({"key": key, "anchor_eid": anchor, "direct": bool(direct)})
+        item: dict[str, Any] = {"key": key, "anchor_eid": anchor, "direct": bool(direct)}
+        if hint_group is not None:
+            item["hint_group"] = hint_group
+        ordered.append(item)
 
     # 第 0 梯队：封面页直取
     if cover_intent(question):
@@ -437,40 +443,65 @@ def plan_candidate_delivery_pages(
             )
             push(key, anchor, True)
 
-    # 第 0.5 梯队：题面显式页码线索（Pages 25-28 / Page 3 / second page）直取题面原页
+    # 第 0.5 梯队：题面显式页码线索（Pages 25-28 / Page 3 / second page）直取题面原页。
+    # 若某条线索的候选页（原页或其文档印刷偏移页）已有整页图在桌上（Final Open 已交付），视为已满足，
+    # 不再把 h-off 换算出的其他页塞进剩余补图空位（避免 Pages 18-19 已有 18/19 又硬塞 20/21 污染计数）。
     hints = parse_page_hints_extended(question, include_ordinals=True) or []
-    explicit_order: list[int] = []
+    raw_hint_order: list[int] = []
     for h in hints:
-        if type(h) is int and h >= 1 and h not in explicit_order:
-            explicit_order.append(h)
-    # 追加按印刷页偏移换算的对应物理页（排在题面物理页之后，如 Page 3 且 offset=-8 时附带物理页 11）
-    for doc in doc_eids:
-        off = page_offsets.get(doc) if isinstance(page_offsets, Mapping) else None
-        if type(off) is int and off != 0:
-            for h in hints:
-                p_off = h - off
-                if p_off >= 1 and p_off not in explicit_order:
-                    explicit_order.append(p_off)
-    for p in explicit_order:
-        for doc in doc_eids:
-            key = (doc, p)
-            anchor = (
-                next(
-                    (
-                        e for e in (page_anchors.get(key) or [])
-                        if not is_asset_card_row(row_by_eid.get(e) or {})
-                    ),
-                    None,
-                )
-                or next((e for e in doc_noncard_eids.get(doc, []) if e in visible_ids), None)
-                or (doc_noncard_eids.get(doc) or doc_eids[doc])[0]
+        if type(h) is int and h >= 1 and h not in raw_hint_order:
+            raw_hint_order.append(h)
+    def push_explicit_candidate(h: int, doc: Any, p: int) -> None:
+        key = (doc, p)
+        page_eids = page_anchors.get(key) or []
+        # 整页图锚点优先用该页已在视图中的真实资产卡片：图片 evidence_id 对应页内图片资产且已在视图，
+        # 既不触发二次视图重建挤掉其他目标页卡片，也避免拿乱码文本碎片给整页图当标签。
+        anchor = (
+            next(
+                (
+                    e for e in page_eids
+                    if is_asset_card_row(row_by_eid.get(e) or {}) and e in visible_ids
+                ),
+                None,
             )
-            push(key, anchor, True)
-    # 多页显式范围（如 Pages 18-19、Pages 25-28）只交付题面指定的页，不硬塞无关页凑满上限
+            or next(
+                (
+                    e for e in page_eids
+                    if not is_asset_card_row(row_by_eid.get(e) or {}) and e in visible_ids
+                ),
+                None,
+            )
+            or next((e for e in page_eids if is_asset_card_row(row_by_eid.get(e) or {})), None)
+            or next((e for e in page_eids if not is_asset_card_row(row_by_eid.get(e) or {})), None)
+            or next((e for e in doc_noncard_eids.get(doc, []) if e in visible_ids), None)
+            or (doc_noncard_eids.get(doc) or doc_eids[doc])[0]
+        )
+        push(key, anchor, True, hint_group=h)
+
+    # 两遍推送：先推全部未满足线索的原页 h（保证 Pages 18-19 排在最前的是 [18, 19]），
+    # 再推它们的偏移兜底页 h-off（仅在原页图构建失败或前序已满足时作为后备，绝不交错插在原页中间）。
+    unsatisfied_pairs: list[tuple[int, Any]] = []
+    for h in raw_hint_order:
+        for doc in doc_eids:
+            off = page_offsets.get(doc) if isinstance(page_offsets, Mapping) else None
+            cands = [h]
+            if type(off) is int and off != 0 and h - off >= 1:
+                cands.append(h - off)
+            if any((doc, p) in have_pages for p in cands):
+                continue
+            unsatisfied_pairs.append((h, doc))
+    for h, doc in unsatisfied_pairs:
+        push_explicit_candidate(h, doc, h)
+    for h, doc in unsatisfied_pairs:
+        off = page_offsets.get(doc) if isinstance(page_offsets, Mapping) else None
+        if type(off) is int and off != 0 and h - off >= 1:
+            push_explicit_candidate(h, doc, h - off)
+    # 多页显式范围（如 Pages 18-19、Pages 25-28）只交付题面指定的页，绝不拿其他页凑满 4 页配额；
+    # 若这些页已全部由 Final Open 整页图覆盖（ordered 为空），直接返回空计划不再补无关页。
     is_explicit_range = len(hints) >= 2 or bool(
-        re.search(r"\bpages\s*\d+\s*(?:-|–|—|~|to|and)\s*\d+", question or "", re.IGNORECASE)
+        re.search(r"\bpages\s*\d+\s*(?:-|–|—|~|to)\s*\d+", question or "", re.IGNORECASE)
     )
-    if hints and ordered and is_explicit_range:
+    if hints and is_explicit_range:
         return ordered
 
     # 第 1 梯队：非卡片正文/表格行的实体、短语、章节匹配
@@ -662,9 +693,14 @@ def _apply_conservative_append(
                 "image_set_changed": False,
             })
             return list(current_images), trace, None
+        satisfied_hint_groups: set[int] = set()
         for item in plan:
             if len(collected) >= needed:
                 break
+            hg = item.get("hint_group")
+            # 同一条显式页码线索（原页与 h-off 兜底页）最多交付一张整页图：原页成功即不再塞偏移页。
+            if hg is not None and hg in satisfied_hint_groups:
+                continue
             key = item["key"]
             eid = item["anchor_eid"]
             image = None
@@ -681,6 +717,8 @@ def _apply_conservative_append(
                 )
             if image is not None:
                 collected.append(image)
+                if hg is not None:
+                    satisfied_hint_groups.add(hg)
     else:
         target_keys, page_ids = missing_page_candidates(
             contexts, evidence_view, reviews, current_images,

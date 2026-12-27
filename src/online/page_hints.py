@@ -11,9 +11,22 @@ import re
 
 MAX_PAGE_HINTS = 20
 
+# 只截掉句尾「答案格式说明 / 举例」从句（如 "The answer should be formatted as ... ['Page 2', 'Page 4']"），
+# 不截句首 "Format the date mentioned on page 14 ..." 这类真实页码所在的指令。
+_FORMAT_SUFFIX_RE = re.compile(
+    r"(?:\bthe\s+answer\s+should\s+be\b|\byour\s+answer\s+should\s+be\b|\bthe\s+answer\s+format\b|"
+    r"\bfor\s+example\b|\be\.g\.[,]?|\bformatted\s+as\s+(?:a|an)\s+list\s+like\b)",
+    re.IGNORECASE,
+)
+
 _RANGE_PATTERNS = (
-    re.compile(r"\bpages?\s*(\d{1,4})\s*(?:-|–|—|~|to|and|、|,)\s*(\d{1,4})\b", re.IGNORECASE),
+    re.compile(r"\bpages?\s*(\d{1,4})\s*(?:-|–|—|~|to)\s*(\d{1,4})\b", re.IGNORECASE),
     re.compile(r"第\s*(\d{1,4})\s*(?:页)?\s*(?:至|到|-|–|~)\s*(\d{1,4})\s*页"),
+)
+# "pages 16 and 18" 指第 16 与第 18 两个离散页，不是 16-18 连续区间（区间才用 - / to / 至）。
+_DISCRETE_PAIR_PATTERNS = (
+    re.compile(r"\bpages\s+(\d{1,4})\s*(?:and|,|、)\s*(\d{1,4})\b", re.IGNORECASE),
+    re.compile(r"第\s*(\d{1,4})\s*页\s*(?:和|与|、|,)\s*第?\s*(\d{1,4})\s*页"),
 )
 _SINGLE_PATTERNS = (
     re.compile(r"\bpages?\s*(\d{1,4})\b", re.IGNORECASE),
@@ -23,21 +36,37 @@ _SINGLE_PATTERNS = (
 )
 
 
+def clean_hint_text(query: str) -> str:
+    """去掉答案格式说明与举例后缀，避免把示例里的 Page 2 / Page 4 误当成题面页码。"""
+    if not isinstance(query, str) or not query:
+        return ""
+    match = _FORMAT_SUFFIX_RE.search(query)
+    return (query[: match.start()] if match else query).strip()
+
+
 def parse_page_hints(query: str) -> list[int] | None:
-    """返回升序去重的页码列表；没有线索时返回 None。"""
+    """返回升序去重的数字页码列表（不含序数词）；没有线索时返回 None。"""
     if not isinstance(query, str) or not query.strip():
         return None
+    text = clean_hint_text(query)
     pages: set[int] = set()
     for pattern in _RANGE_PATTERNS:
-        for start_text, end_text in pattern.findall(query):
+        for start_text, end_text in pattern.findall(text):
             start, end = int(start_text), int(end_text)
             if start < 1 or end < 1 or end < start:
                 continue
             if end - start + 1 > MAX_PAGE_HINTS:
                 continue
             pages.update(range(start, end + 1))
+    for pattern in _DISCRETE_PAIR_PATTERNS:
+        for start_text, end_text in pattern.findall(text):
+            start, end = int(start_text), int(end_text)
+            if start >= 1:
+                pages.add(start)
+            if end >= 1:
+                pages.add(end)
     for pattern in _SINGLE_PATTERNS:
-        for value in pattern.findall(query):
+        for value in pattern.findall(text):
             page = int(value)
             if page >= 1:
                 pages.add(page)
@@ -70,7 +99,7 @@ def parse_page_hints_extended(query: str, *, include_ordinals: bool = False) -> 
     """在数字页码基础上可选合并英文序数页码（second page -> 2），仅由 soft_union 调用。"""
     pages = set(parse_page_hints(query) or [])
     if include_ordinals and isinstance(query, str) and query:
-        for word in _ORDINAL_PATTERN.findall(query):
+        for word in _ORDINAL_PATTERN.findall(clean_hint_text(query)):
             pages.add(_ORDINAL_WORD_TO_INT[word.lower()])
     if not pages:
         return None

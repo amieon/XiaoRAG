@@ -893,23 +893,82 @@ class EvidenceTaskService:
         return bool(pages & {hint - offset for hint in wanted if hint - offset >= 1})
 
     def _page_direct_unit_ids(
-        self, source: str, allowed: set[str], target_pages: set[int],
+        self, source: str, allowed: set[str], target_pages: set[int], *,
+        offset_hints: Sequence[int] | None = None, include_front_window: bool = False,
     ) -> list[str]:
-        """返回目标物理页上的非资产检索单元（按页码与 unit_id 确定性排序），供 soft_union 直取。
+        """返回页码直取的非资产检索单元（按页分桶轮转，避免低页码单页吃光配额）。
 
+        优先级桶：
+        1. target_pages：题面原样页码对应的物理页（含序数 second page -> 物理页 2）；
+        2. offset_hints 按每个单元自身文档的 offset 换算出的物理页（绝不借用索引里其他文档的偏移）；
+        3. include_front_window 时的物理前 4 页窗口（封面/前置页兜底，排在显式目标页之后）。
+        每个桶内按页轮转取单元，保证多目标页时每页都能分到名额而不是页码最小的一页独占。
         走 allowed（已授权组候选）且只取 retrieval-unit.v1 正文单元，后续仍逐一过 _accept 权限/质量门禁。
         """
         catalog = self.sessions[source].units_by_id
-        picked: list[tuple[int, str]] = []
-        for uid in allowed:
+        offsets_by_doc = self.page_number_offsets.get(source, {})
+
+        primary_pages = {p for p in target_pages if type(p) is int and p >= 1}
+        offset_hint_values = (
+            {h for h in offset_hints if type(h) is int and h >= 1}
+            if offset_hints is not None else set()
+        )
+        front_pages = ({1, 2, 3, 4} if include_front_window else set()) - primary_pages
+
+        primary_buckets: dict[int, list[str]] = {}
+        offset_buckets: dict[int, list[str]] = {}
+        front_buckets: dict[int, list[str]] = {}
+
+        for uid in sorted(allowed):
             unit = catalog.get(uid)
             if not isinstance(unit, Mapping) or unit.get("schema_version") != "retrieval-unit.v1":
                 continue
-            hit_pages = self._unit_pages(source, uid) & target_pages
-            if hit_pages:
-                picked.append((min(hit_pages), uid))
-        picked.sort()
-        return [uid for _, uid in picked][: self.page_direct_max_units]
+            pages = self._unit_pages(source, uid)
+            if not pages:
+                continue
+            for p in sorted(pages & primary_pages):
+                primary_buckets.setdefault(p, []).append(uid)
+
+            doc_id = unit.get("document_id")
+            off = offsets_by_doc.get(doc_id)
+            if offset_hint_values and type(off) is int and off != 0:
+                doc_offset_pages = {
+                    h - off for h in offset_hint_values if h - off >= 1
+                } - primary_pages
+                for p in sorted(pages & doc_offset_pages):
+                    offset_buckets.setdefault(p, []).append(uid)
+
+            for p in sorted(pages & front_pages):
+                front_buckets.setdefault(p, []).append(uid)
+
+        # 把三类页合并成统一优先级页序（原页 -> 本文档偏移页 -> 前置窗口页），跨页统一轮转取单元，
+        # 避免某一桶（如原页 9 有 30 条正文）把 page_direct_max_units 独占、偏移目标页分到 0 条。
+        ordered_pages: list[int] = []
+        for page_group in (sorted(primary_buckets), sorted(offset_buckets), sorted(front_buckets)):
+            for p in page_group:
+                if p not in ordered_pages:
+                    ordered_pages.append(p)
+        merged_buckets: dict[int, list[str]] = {}
+        for p in ordered_pages:
+            seen_on_page: set[str] = set()
+            items: list[str] = []
+            for bucket in (primary_buckets, offset_buckets, front_buckets):
+                for uid in bucket.get(p, []):
+                    if uid not in seen_on_page:
+                        seen_on_page.add(uid)
+                        items.append(uid)
+            merged_buckets[p] = items
+
+        max_len = max((len(items) for items in merged_buckets.values()), default=0)
+        result: list[str] = []
+        for idx in range(max_len):
+            for p in ordered_pages:
+                items = merged_buckets[p]
+                if idx < len(items):
+                    result.append(items[idx])
+                    if len(result) >= self.page_direct_max_units:
+                        return result
+        return result
 
     def _table_family_ids(self, source: str, hit: Mapping[str, Any]) -> list[str]:
         """同一张表的全部行记录 + 承载该表的父单元。
@@ -1150,23 +1209,17 @@ class EvidenceTaskService:
                 )
                 query_allowed = allowed
                 soft_direct_pages: set[int] = set()
+                soft_offset_hints: list[int] = []
+                soft_front_window = False
                 if hints and use_soft_page:
                     # soft_union：页码只做“直接页单元注入 + 记录线索”，绝不用 filtered 缩小语义检索集合，
                     # 避免题面 “map on Page 3” 把位于第 17 页的人口表/其他页证据硬排除。
+                    # 注意：印刷页偏移换算在 _page_direct_unit_ids 内按单元所属文档自身的 offset 逐个计算，
+                    # 不能拿全索引所有文档的 offset 混在一起换算（否则 page 17 会被算进别人的第 5 页）。
                     state["page_hints"] = hints
-                    offsets = {
-                        off for off in self.page_number_offsets.get(source, {}).values()
-                        if type(off) is int
-                    }
-                    phys_pages = {h for h in hints if h >= 1}
-                    for h in hints:
-                        for off in offsets:
-                            if h - off >= 1:
-                                phys_pages.add(h - off)
-                    # 前置页偏移与正文偏移不同（封面/空白页/书名页）：小页码或封面意图补查物理前 4 页窗口。
-                    if min(hints) <= 4 or cover_intent(query):
-                        phys_pages.update({1, 2, 3, 4})
-                    soft_direct_pages = phys_pages
+                    soft_direct_pages = {h for h in hints if h >= 1}
+                    soft_offset_hints = parse_page_hints(query) or []
+                    soft_front_window = min(hints) <= 4 or cover_intent(query)
                 elif hints:
                     filtered = {
                         unit_id for unit_id in allowed
@@ -1231,9 +1284,11 @@ class EvidenceTaskService:
                     full_scan_ids, full_scan_truncated = self._full_scan_ids(
                         source, query_allowed, query,
                     )
+                    full_scan_seen: set[str] = set()
                     for scan_rank, scan_id in enumerate(full_scan_ids, 1):
-                        if scan_id in processed_unit_ids:
+                        if scan_id in full_scan_seen:
                             continue
+                        full_scan_seen.add(scan_id)
                         processed_unit_ids.add(scan_id)
                         scan_evidence, scan_rejection = self._accept(
                             {
@@ -1247,14 +1302,18 @@ class EvidenceTaskService:
                         if scan_rejection is not None:
                             state["rejected"][scan_rejection] += 1
                             continue
-                        if scan_evidence["unit_id"] not in {
-                            item["unit_id"] for item in state["evidence"].values()
-                        }:
-                            state["evidence"][scan_evidence["evidence_id"]] = scan_evidence
+                        # 即使某单元先被 hybrid_rrf 命中，它也属于本次全量枚举集合：统一覆写为带
+                        # full_scan 标记的规范证据（state["evidence"] 以 evidence_id 为键，不产生重复行，
+                        # 也不虚增 accepted_new_count），避免审稿把被 top-k 命中的清单行误判为“非全量、可能漏项”。
+                        state["evidence"][scan_evidence["evidence_id"]] = scan_evidence
                 page_direct_added = 0
-                if use_soft_page and soft_direct_pages and source == "knowledge_units":
+                if use_soft_page and (soft_direct_pages or soft_front_window) and source == "knowledge_units":
                     existing_uids = {item["unit_id"] for item in state["evidence"].values()}
-                    for direct_uid in self._page_direct_unit_ids(source, allowed, soft_direct_pages):
+                    for direct_uid in self._page_direct_unit_ids(
+                        source, allowed, soft_direct_pages,
+                        offset_hints=soft_offset_hints,
+                        include_front_window=soft_front_window,
+                    ):
                         if direct_uid in processed_unit_ids or direct_uid in existing_uids:
                             continue
                         direct_ev, direct_rej = self._accept(

@@ -820,11 +820,13 @@ class AdaptiveChatEngine:
 
         # 复核器选了给回答器看的 evidence 子集时按 filter_mode 处理（strict 默认只保留点名；
         # conservative_append 保留点名优先并少量补入未点名证据）；图片资产优先进紧凑视图。
+        hint_priority_ids = self._hint_asset_priority_ids(contexts, question)
         evidence_view, answer_only_ids, view_chars, vision_trace, filter_trace = build_reviewer_answer_view(
             contexts, view_chars=view_chars, latest_review=latest_review,
             final_open_ids=final_open_ids, has_vision_assets=self.vision_asset_root is not None,
             filter_mode=self.answer_view_filter_mode,
             max_extra_items=self.answer_view_filter_max_extra,
+            extra_priority_ids=hint_priority_ids,
             **self._pool_kwargs(),
         )
         result["answer_view_filter"] = filter_trace
@@ -1011,7 +1013,8 @@ class AdaptiveChatEngine:
                     if answer_only_ids is not None else None
                 )
                 next_priority_ids = list(dict.fromkeys([
-                    *final_open_ids, *attached_ids, *_view_evidence_ids(evidence_view),
+                    *final_open_ids, *attached_ids, *(hint_priority_ids or []),
+                    *_view_evidence_ids(evidence_view),
                 ]))
                 rebuilt_view = evidence_prompt_view(
                     delivery_contexts if delivery_contexts is not None else contexts,
@@ -1097,8 +1100,10 @@ class AdaptiveChatEngine:
                 if answer_only_ids is not None and delivery_ids:
                     retry_only_ids = list(dict.fromkeys([*answer_only_ids, *delivery_ids]))
                 retry_priority_ids = (
-                    list(dict.fromkeys([*final_open_ids, *delivery_ids]))
-                    if self.vision_asset_root is not None else None
+                    list(dict.fromkeys([
+                        *final_open_ids, *delivery_ids, *(hint_priority_ids or []),
+                    ]))
+                    if (self.vision_asset_root is not None or hint_priority_ids) else None
                 )
                 evidence_view = evidence_prompt_view(
                     contexts, max_chars=retry_view_chars, only_ids=retry_only_ids,
