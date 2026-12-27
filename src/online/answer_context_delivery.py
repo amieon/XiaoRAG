@@ -20,6 +20,32 @@ DELIVERY_SCHEMA = "answer-context-page-delivery.v1"
 # 允许最终整页总数达到该上限（off 臂 Final Open 本身仍按 max_pages=2 构建）。
 CONSERVATIVE_APPEND_PAGE_CAP = 4
 
+READY_LIST_COUNT_DELIVERY_MODES = ("off", "on")
+# 清单/列表条目计数对象（区别于图内点数人头/数图）：图形文字常被 OCR 漏字或跨页截断，ready 零图时补原页核对。
+_LIST_COUNT_TARGET = re.compile(
+    r"\bhow\s+many\b[^?]{0,80}("
+    r"\btypes\s+of\b[^?]{0,40}\b(?:listed|shown)\b|\bstrengths\b|\bweaknesses\b|\bvideos\b|"
+    r"\binstances\b|\bentries\b\s+(?:listed|mentioned)|"
+    r"\bpeople\b[^?]{0,40}\bin\s+total\s+in\s+the\b[^?]{0,50}"
+    r"\b(?:leadership|staff|department|team|committee|section|division)\b"
+    r")",
+    re.IGNORECASE,
+)
+_LIST_COUNT_SCENE_EXCLUDE = re.compile(
+    r"\bin\s+the\s+(?:images?|pictures?|photos?|figures?)\b|\bon\s+the\s+cover\b",
+    re.IGNORECASE,
+)
+
+
+def list_count_intent(question: str) -> bool:
+    """是否为易漏项的清单/名单/类别条目计数题（排除图内点数场景，交由视觉级联处理）。"""
+    if not isinstance(question, str) or not question:
+        return False
+    if _LIST_COUNT_SCENE_EXCLUDE.search(question):
+        return False
+    return bool(_LIST_COUNT_TARGET.search(question))
+
+
 
 def _page_key(document_id: Any, page_number: Any) -> tuple[str | None, int] | None:
     """整页交付的键必须是（文档, 页码）：不同文档的同页码不是同一页。"""
@@ -44,7 +70,10 @@ def visual_or_table_question(question: str) -> bool:
     )
 
 
-def delivery_gate(question: str, reviews: Sequence[Mapping[str, Any]], *, mode: str) -> dict[str, Any]:
+def delivery_gate(
+    question: str, reviews: Sequence[Mapping[str, Any]], *, mode: str,
+    ready_list_count_delivery: str = "off", has_images: bool = True,
+) -> dict[str, Any]:
     """非 ready 审稿触发整页交付；不再用题面关键词门槛拦截。
 
     实测旧 visual_or_table_question 词表（仅认字面 table/chart/figure/image 等词）会把
@@ -54,15 +83,27 @@ def delivery_gate(question: str, reviews: Sequence[Mapping[str, Any]], *, mode: 
     """
     if mode not in ANSWER_CONTEXT_DELIVERY_MODES:
         raise ValueError("answer_context_delivery_mode_invalid")
+    if ready_list_count_delivery not in READY_LIST_COUNT_DELIVERY_MODES:
+        raise ValueError("ready_list_count_delivery_mode_invalid")
     latest = reviews[-1] if reviews else {}
     status = latest.get("status") or "missing"
     visual_table = visual_or_table_question(question)
     review_not_ready = status != "ready"
-    trigger = mode == "conservative_append" and review_not_ready
-    if not trigger:
-        reason = "mode_off" if mode == "off" else "review_latest_status_ready"
-    else:
+    base_trigger = mode == "conservative_append" and review_not_ready
+    narrow_trigger = (
+        ready_list_count_delivery == "on"
+        and mode == "conservative_append"
+        and not review_not_ready
+        and not has_images
+        and list_count_intent(question)
+    )
+    trigger = base_trigger or narrow_trigger
+    if base_trigger:
         reason = "nonready_review_page_delivery_gate"
+    elif narrow_trigger:
+        reason = "ready_zero_image_list_count_gate"
+    else:
+        reason = "mode_off" if mode == "off" else "review_latest_status_ready"
     return {
         "mode": mode, "trigger": trigger, "reason": reason,
         "visual_or_table_question": visual_table,
@@ -592,6 +633,7 @@ def _apply_conservative_append(
     service: Any, asset_root: str, page_root: str | None, max_pages: int,
     trace: dict[str, Any], mode: str = "conservative_append",
     question: str = "", selection_mode: str = "baseline",
+    page_cap_override: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
     if int(max_pages) <= 0:
         # max_pages=0 是显式「不要整页图」，不能被保守下限悄悄抬回 4 页。
@@ -600,9 +642,12 @@ def _apply_conservative_append(
             "image_set_changed": False,
         })
         return list(current_images), trace, None
-    page_cap = max(int(max_pages), CONSERVATIVE_APPEND_PAGE_CAP)
     current_page_count = sum(
         (image.get("audit") or {}).get("source_type") == "page" for image in current_images
+    )
+    page_cap = (
+        max(int(page_cap_override), current_page_count)
+        if page_cap_override is not None else max(int(max_pages), CONSERVATIVE_APPEND_PAGE_CAP)
     )
     needed = max(0, page_cap - current_page_count)
 
@@ -739,12 +784,17 @@ def apply_answer_context_delivery(
     evidence_view: Mapping[str, Any], reviews: Sequence[Mapping[str, Any]],
     current_images: Sequence[Mapping[str, Any]], service: Any, asset_root: str | None,
     page_root: str | None, max_crops: int, max_pages: int,
-    selection_mode: str = "baseline",
+    selection_mode: str = "baseline", ready_list_count_delivery: str = "off",
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
     """返回 (合并后的图片, trace, 给回答器的说明)；不修改输入列表。"""
     if selection_mode not in DELIVERY_PAGE_SELECTION_MODES:
         raise ValueError("delivery_page_selection_mode_invalid")
-    gate = delivery_gate(question, reviews, mode=mode)
+    if ready_list_count_delivery not in READY_LIST_COUNT_DELIVERY_MODES:
+        raise ValueError("ready_list_count_delivery_mode_invalid")
+    gate = delivery_gate(
+        question, reviews, mode=mode, ready_list_count_delivery=ready_list_count_delivery,
+        has_images=bool(current_images),
+    )
     trace: dict[str, Any] = {
         "schema_version": DELIVERY_SCHEMA, "status": "not_applicable", "reason": gate["reason"],
         "gate": gate, "current_image_count": len(current_images),
@@ -761,4 +811,5 @@ def apply_answer_context_delivery(
         current_images=current_images, service=service, asset_root=asset_root,
         page_root=page_root, max_pages=max_pages, trace=trace, mode=mode,
         question=question, selection_mode=selection_mode,
+        page_cap_override=2 if gate.get("reason") == "ready_zero_image_list_count_gate" else None,
     )

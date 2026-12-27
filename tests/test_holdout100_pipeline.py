@@ -142,6 +142,9 @@ def test_build_holdout_run_args_arm_isolation_and_sign_test():
     assert improved[improved.index("--review-handoff") + 1] == "on"
     assert base[base.index("--review-self-consistency-gate") + 1] == "off"
     assert improved[improved.index("--review-self-consistency-gate") + 1] == "on"
+    assert base[base.index("--ready-list-count-delivery") + 1] == "off"
+    assert improved[improved.index("--ready-list-count-delivery") + 1] == "on"
+    assert "--eval-contract-v3" in improved and "--eval-contract-v3" not in base
     assert "--eval-contract-v2" in improved and improved[-1] == "--resume"
 
     # 除实验开关、输出目录、resume 外，两臂共享完全相同的检索/预算/视觉参数
@@ -149,6 +152,7 @@ def test_build_holdout_run_args_arm_isolation_and_sign_test():
         "--output-dir", "--evidence-pool-mode", "--citation-repair",
         "--promotion-gate", "--page-hint-mode", "--page-direct-max-units",
         "--delivery-page-mode", "--review-handoff", "--review-self-consistency-gate",
+        "--ready-list-count-delivery",
     }
 
     def pairs_of(argv):
@@ -159,7 +163,7 @@ def test_build_holdout_run_args_arm_isolation_and_sign_test():
             if tok in diff_flags:
                 i += 2
                 continue
-            if tok in ("--eval-contract-v2", "--resume"):
+            if tok in ("--eval-contract-v2", "--eval-contract-v3", "--resume"):
                 i += 1
                 continue
             nxt = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("--") else None

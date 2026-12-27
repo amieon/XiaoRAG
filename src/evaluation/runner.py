@@ -250,11 +250,13 @@ def run_from_chat_result(
 
 
 def _answer_output_instruction(
-    task: Mapping[str, Any], *, eval_contract_v2: bool = False,
+    task: Mapping[str, Any], *, eval_contract_v2: bool = False, eval_contract_v3: bool = False,
 ) -> str:
     # 仅评测 --concise-answers 开启时注入；严禁读取 task["answer_spec"]（防金标类型/数值泄漏）。
     # 通用拒答与 Final Open 规则已在基础 prompt 说明，这里只补评测格式契约与防猜极值约束。
-    from online.answering import EVAL_ANSWER_CONTRACT_PROMPT, EVAL_ANSWER_CONTRACT_V2_EXTRA
+    from online.answering import (
+        EVAL_ANSWER_CONTRACT_PROMPT, EVAL_ANSWER_CONTRACT_V2_EXTRA, EVAL_ANSWER_CONTRACT_V3_EXTRA,
+    )
 
     _ = task
     out = (
@@ -264,7 +266,9 @@ def _answer_output_instruction(
         + "若问题要求最大、最高、排名或完整比较，而证据未覆盖全部必要比较对象，"
         "不得给出确定答案、名次或唯一候选，也不得把当前唯一可见候选当成第一名。"
     )
-    if eval_contract_v2:
+    if eval_contract_v3:
+        out += EVAL_ANSWER_CONTRACT_V3_EXTRA
+    elif eval_contract_v2:
         out += EVAL_ANSWER_CONTRACT_V2_EXTRA
     return out
 
@@ -313,7 +317,8 @@ def _engine_for_task(
             response_format=response_format,
         )
     )
-    eval_v2 = bool(config.get("eval_contract_v2", False))
+    eval_v3 = bool(config.get("eval_contract_v3", False))
+    eval_v2 = bool(config.get("eval_contract_v2", False)) or eval_v3
     reviewer_extra = ""
     if eval_v2:
         from online.planner import REVIEWER_REFILL_QUERY_V2_EXTRA
@@ -328,7 +333,7 @@ def _engine_for_task(
         answerer=EvidenceAnswerer(
             client, max_tokens=config["answer_max_tokens"], response_format=response_format,
             output_instruction=(
-                _answer_output_instruction(task, eval_contract_v2=eval_v2)
+                _answer_output_instruction(task, eval_contract_v2=eval_v2, eval_contract_v3=eval_v3)
                 if config.get("concise_answers") else ""
             ),
             citation_repair=config.get("citation_repair", "off"),
@@ -358,6 +363,7 @@ def _engine_for_task(
         delivery_page_mode=config.get("delivery_page_mode", "baseline"),
         review_handoff=config.get("review_handoff", "off"),
         review_self_consistency_gate=config.get("review_self_consistency_gate", "off"),
+        ready_list_count_delivery=config.get("ready_list_count_delivery", "off"),
     )
 
 

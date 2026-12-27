@@ -100,6 +100,7 @@ class AdaptiveChatEngine:
         asset_card_char_ratio: float = 0.25, promotion_gate: str = "baseline",
         delivery_page_mode: str = "baseline",
         review_handoff: str = "off", review_self_consistency_gate: str = "off",
+        ready_list_count_delivery: str = "off",
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -186,6 +187,9 @@ class AdaptiveChatEngine:
             raise ValueError("review_self_consistency_gate_invalid")
         self.review_handoff = review_handoff
         self.review_self_consistency_gate = review_self_consistency_gate
+        if ready_list_count_delivery not in ("off", "on"):
+            raise ValueError("ready_list_count_delivery_invalid")
+        self.ready_list_count_delivery = ready_list_count_delivery
         self.evidence_pool_mode = evidence_pool_mode
         self.asset_card_max_items = asset_card_max_items
         self.asset_card_char_ratio = float(asset_card_char_ratio)
@@ -765,6 +769,7 @@ class AdaptiveChatEngine:
                     page_root=self.vision_page_root, max_crops=self.vision_max_crops,
                     max_pages=self.vision_max_pages,
                     selection_mode=self.delivery_page_mode,
+                    ready_list_count_delivery=self.ready_list_count_delivery,
                 )
                 result["answer_context_page_delivery"] = delivery_trace
                 if delivery_prompt is not None:

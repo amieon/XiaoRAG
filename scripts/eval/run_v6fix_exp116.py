@@ -9,8 +9,12 @@
   （--delivery-page-mode candidate_pages），同时视图透传 printed_page_numbers 印刷页码；
 - 选项 A 评测契约 v2（仅评测 prompt，不动日常对话 prompt，绝不读金标 answer_spec）：--eval-contract-v2
   （去强制人数换算、百分点写纯数字、短标签零后缀、多并列项强制数组、补检拆短并行子查询且不写位置页码硬条件）。
-- v6.3 审稿自证冲突护栏（--review-self-consistency-gate on，本脚本默认开；传 off 复现纯 v6.2）：
-  拦截审稿自认笔误换条件、年份冲突仍采信或所问页码不存在却仍判 ready 的审稿，改判 impossible 走诚实拒答（0 额外模型调用）。
+- v6.3 三件套（本脚本默认全开；分别传 --review-self-consistency-gate off、--no-eval-contract-v3、
+  --ready-list-count-delivery off 可逐项关闭做消融，三个全关即复现纯 v6.2）：
+  1) --review-self-consistency-gate on：拦截审稿自认笔误换条件、年份冲突仍采信或所问页码不存在却判 ready 的自相矛盾审稿；
+  2) --eval-contract-v3：用契约 v3 替代 v2 段（明确人数按分母 n 换算、区分合计单值与分别计数数组、禁否定头给数值、
+     动词按钮短语短句点明、原文空格标点照抄），审稿 prompt 与 v6.2 完全一致；
+  3) --ready-list-count-delivery on：清单/条目计数题若审稿 ready 但未附任何图，窄触发只增不减补至多 2 页原图核对漏项。
 
 特点：
 - 复用 scripts/eval/run_v4_full116.py 已验证的检索/视觉/评分参数，保证除指定开关外与 v4 基线一致；
@@ -53,6 +57,8 @@ NEW_FROZEN_DEFAULTS = {
     # 老 v4 manifest 尚未记录审稿交接键时的语义默认值（off 与现默认完全一致）
     "review_handoff": "off",
     "review_self_consistency_gate": "off",
+    "eval_contract_v3": False,
+    "ready_list_count_delivery": "off",
 }
 
 
@@ -70,6 +76,7 @@ def build_v6fix_run_args(
     page_hint_mode: str = "hard", page_direct_max_units: int = 24,
     delivery_page_mode: str = "baseline", eval_contract_v2: bool = False,
     review_handoff: str = "off", review_self_consistency_gate: str = "off",
+    eval_contract_v3: bool = False, ready_list_count_delivery: str = "off",
 ) -> list[str]:
     extra = [
         "--evidence-pool-mode", evidence_pool_mode,
@@ -82,9 +89,12 @@ def build_v6fix_run_args(
         "--delivery-page-mode", delivery_page_mode,
         "--review-handoff", review_handoff,
         "--review-self-consistency-gate", review_self_consistency_gate,
+        "--ready-list-count-delivery", ready_list_count_delivery,
     ]
     if eval_contract_v2:
         extra.append("--eval-contract-v2")
+    if eval_contract_v3:
+        extra.append("--eval-contract-v3")
     return [*base_args, *extra]
 
 
@@ -274,6 +284,10 @@ def main() -> int:
     ap.add_argument("--delivery-page-mode", choices=("baseline", "candidate_pages"), default="candidate_pages")
     ap.add_argument("--eval-contract-v2", action=argparse.BooleanOptionalAction, default=True,
                     help="默认开启评测契约 v2；传 --no-eval-contract-v2 可单独关掉做消融")
+    ap.add_argument("--eval-contract-v3", action=argparse.BooleanOptionalAction, default=True,
+                    help="默认开启评测契约 v3；传 --no-eval-contract-v3 复现纯 v6.2 契约做消融")
+    ap.add_argument("--ready-list-count-delivery", choices=("off", "on"), default="on",
+                    help="默认开启零附图清单计数窄补图；传 --ready-list-count-delivery off 关闭做消融")
     ap.add_argument("--review-self-consistency-gate", choices=("off", "on"), default="on",
                     help="默认开启审稿自证冲突护栏（v6.3）；传 --review-self-consistency-gate off 复现纯 v6.2 对照/消融")
     ap.add_argument("--review-handoff", choices=("off", "on"), default="on",
@@ -326,6 +340,8 @@ def main() -> int:
                 eval_contract_v2=args.eval_contract_v2,
                 review_handoff=args.review_handoff,
                 review_self_consistency_gate=args.review_self_consistency_gate,
+                eval_contract_v3=args.eval_contract_v3,
+                ready_list_count_delivery=args.ready_list_count_delivery,
             )
 
         if completed:

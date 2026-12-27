@@ -145,6 +145,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--eval-contract-v3", action="store_true",
+        help="在评测契约基础上使用 v3 段替代 v2 段（明确人数换算、区分合计与分别计数、禁否定头、原文排版照抄）；默认关闭",
+    )
+    parser.add_argument(
+        "--ready-list-count-delivery", choices=("off", "on"), default="off",
+        help="on 时若清单/条目计数题审稿 ready 但未附任何图，窄触发只增不减补至多 2 页原图核对漏项；默认 off",
+    )
+    parser.add_argument(
         "--citation-repair", choices=("off", "id_sync"), default="off",
         help="id_sync：在严格校验前用纯代码对齐正文 [ev_...] 与 evidence_ids 数组，避免正确答案被占位句覆盖；默认 off",
     )
@@ -202,6 +210,8 @@ def _config(args: argparse.Namespace) -> dict:
         "eval_contract_v2": bool(args.eval_contract_v2),
         "review_handoff": args.review_handoff,
         "review_self_consistency_gate": args.review_self_consistency_gate,
+        "eval_contract_v3": bool(args.eval_contract_v3),
+        "ready_list_count_delivery": args.ready_list_count_delivery,
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,
