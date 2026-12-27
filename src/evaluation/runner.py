@@ -333,6 +333,7 @@ def _engine_for_task(
                 if config.get("concise_answers") else ""
             ),
             system_prompt_extra=answerer_extra,
+            citation_repair=config.get("citation_repair", "off"),
         ),
         guardrails=guardrails, max_replan_rounds=chat["max_replan_rounds"],
         max_search_calls=chat["max_search_calls"],
@@ -356,6 +357,10 @@ def _engine_for_task(
         answer_view_filter_mode=config.get("answer_view_filter_mode", "strict"),
         answer_view_filter_max_extra=config.get("answer_view_filter_max_extra", 8),
         constraint_gate=config.get("constraint_gate", "off"),
+        evidence_pool_mode=config.get("evidence_pool_mode", "legacy"),
+        asset_card_max_items=config.get("asset_card_max_items", 20),
+        asset_card_char_ratio=config.get("asset_card_char_ratio", 0.25),
+        promotion_gate=config.get("promotion_gate", "legacy"),
     )
 
 
@@ -438,7 +443,10 @@ def run_xiaorag_evaluation(
         boilerplate_demotion=settings.get("boilerplate_demotion", False),
         accepted_quality_statuses=tuple(config["accepted_quality_statuses"]),
         evidence_source="knowledge_units",
-        routing={"neighbor_expansion": config.get("neighbor_expansion", "off")},
+        routing={
+            "neighbor_expansion": config.get("neighbor_expansion", "off"),
+            "context_pool_mode": config.get("evidence_pool_mode", "legacy"),
+        },
     )
     frozen = {
         **settings, "task_set_sha256": task_hash,

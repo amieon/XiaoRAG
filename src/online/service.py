@@ -20,6 +20,7 @@ from hybrid_retrieval.noise import demote_boilerplate_hits, learn_boilerplate_li
 from hybrid_retrieval.reranking import rerank_rrf_hits
 
 from .conflicts import detect_conflicts
+from .context_views import EVIDENCE_POOL_MODES, is_asset_card_row
 from .page_hints import parse_page_hints
 from .planning import validate_query_plan
 
@@ -238,6 +239,14 @@ class EvidenceTaskService:
             raise ValueError("routing_full_scan_max_records_must_be_positive_integer")
         self.full_scan_mode = full_scan_mode
         self.full_scan_max_records = full_scan_max_records
+        context_pool_mode = config.get("context_pool_mode", "legacy")
+        if context_pool_mode not in EVIDENCE_POOL_MODES:
+            raise ValueError("routing_context_pool_mode_invalid")
+        self.context_pool_mode = context_pool_mode
+        self._priority_key = (
+            self._evidence_priority if context_pool_mode == "legacy"
+            else self._content_first_evidence_priority
+        )
         neighbor_mode = config.get("neighbor_expansion", "off")
         if neighbor_mode not in {"off", "auto"}:
             raise ValueError("routing_neighbor_expansion_must_be_off_or_auto")
@@ -732,6 +741,23 @@ class EvidenceTaskService:
             tier = {"asset_inventory": 0, "visual_unit": 1}.get(kind, 3)
             return (tier, retrieval.get("full_scan_rank", 10**12), unit_id)
         return (2, retrieval.get("rank", 10**12), unit_id)
+
+    @staticmethod
+    def _content_first_evidence_priority(row: Mapping[str, Any]) -> tuple[int, int, str]:
+        """content_first 池顺序：正常检索正文/表格行 → 视觉与章节全量正文 → 资产清单卡片。
+
+        资产清单卡片只是“页码＋类型＋题注”的索引代理，不允许排在含答案正文的语义命中之前；
+        卡片仍排在最后保留，供真正的计数/枚举题按需补位或走视图层独立清单池。
+        """
+        retrieval = row.get("retrieval") if isinstance(row.get("retrieval"), Mapping) else {}
+        unit_id = str(row.get("unit_id") or "")
+        if is_asset_card_row(row):
+            return (3, retrieval.get("full_scan_rank", 10**12), unit_id)
+        if retrieval.get("mode") == "full_scan":
+            tier = 1
+            return (tier, retrieval.get("full_scan_rank", 10**12), unit_id)
+        rank = retrieval.get("rank")
+        return (0, rank if type(rank) is int else 10**12, unit_id)
 
     def _linked_visual_unit_ids(self, source: str, row: Mapping[str, Any]) -> list[str]:
         """把一条资产证据解析到它对应的图块正文单元 id（不猜，找不到返回空）。
@@ -1340,7 +1366,7 @@ class EvidenceTaskService:
             for group in groups:
                 ordered_evidence[group["group_id"]] = sorted(
                     states[group["group_id"]]["evidence"].values(),
-                    key=self._evidence_priority,
+                    key=self._priority_key,
                 )
             # 组间轮转，避免高分组耗尽预算后，其他必选组一条也没有进入 Context。
             max_rows = max((len(rows) for rows in ordered_evidence.values()), default=0)
@@ -1439,7 +1465,7 @@ class EvidenceTaskService:
                     and not evidence_by_id[item].get("derivation")
                     and group_ids_by_evidence.get(item, {group_id}) <= {group_id}
                 ]
-                tails.sort(key=lambda item: self._evidence_priority(evidence_by_id[item]), reverse=True)
+                tails.sort(key=lambda item: self._priority_key(evidence_by_id[item]), reverse=True)
                 expanded = deepcopy(candidate["evidence"])
                 expanded.update({
                     "derivation": "page_neighbor_expansion",
@@ -1642,7 +1668,7 @@ class EvidenceTaskService:
                 **deepcopy(evidence),
                 "group_ids": sorted(group_ids_by_evidence[evidence_id], key=group_order.get),
             })
-        evidence_rows.sort(key=lambda row: (*self._evidence_priority(row), row["evidence_id"]))
+        evidence_rows.sort(key=lambda row: (*self._priority_key(row), row["evidence_id"]))
         # 跨源标注：同一原文的 unit 视图与 fact 视图互相指向，避免被当成两条独立佐证。
         unit_rows_by_id: dict[str, list[str]] = {}
         fact_rows_by_source: dict[str, list[str]] = {}

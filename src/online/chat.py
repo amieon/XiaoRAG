@@ -1,10 +1,14 @@
 """固定双 LLM 职责的受控自适应对话编排，不是开放 Agent 主循环。"""
 from __future__ import annotations
 
-from typing import Any, Mapping
+from copy import deepcopy
+from typing import Any, Mapping, Sequence
 
 from .answering import EvidenceAnswerer
-from .context_views import ANSWER_VIEW_FILTER_MODES, build_reviewer_answer_view, evidence_prompt_view
+from .context_views import (
+    ANSWER_VIEW_FILTER_MODES, EVIDENCE_POOL_MODES,
+    build_reviewer_answer_view, evidence_prompt_view,
+)
 from .conversation import ConversationSession, principal_scope_hash
 from .model_client import ModelBudgetExceeded, ModelCallBudget
 from .query_cleaning import (
@@ -27,6 +31,9 @@ from .service import EvidenceTaskService
 CHAT_TURN_RESULT_SCHEMA = "chat-turn-result.v1"
 
 
+PROMOTION_GATE_MODES = ("legacy", "strict_image_citation")
+
+
 def _view_evidence_ids(evidence_view: Mapping[str, Any]) -> list[str]:
     """提取本次实际送入回答器/级联器视图中的证据 ID（纯观测元数据，不参与模型输入）。"""
     return [
@@ -34,6 +41,43 @@ def _view_evidence_ids(evidence_view: Mapping[str, Any]) -> list[str]:
         for row in (evidence_view.get("evidence") or [])
         if isinstance(row, Mapping) and isinstance(row.get("evidence_id"), str) and row.get("evidence_id")
     ]
+
+
+def _evaluate_vision_promotion(
+    *, answer_mode: str, answer: Mapping[str, Any], sent_images: Sequence[Mapping[str, Any]],
+    stop_reason: Any, latest_review: Mapping[str, Any] | None, mode: str,
+) -> tuple[bool, str]:
+    """返回 (是否允许 partial→answered 上浮, 原因码)。
+
+    legacy：只要 sent_images 非空即放行（历史行为，默认）。
+    strict_image_citation：
+    - 审稿已判 impossible 或补检无新增进展而停止时，不允许借图上浮；
+    - 必须实际发出了图片，且回答正文的 evidence_ids 中确实引用了至少一张本次发出图片的
+      evidence_id（prompt 契约本来就要求“图片内容只能引用其标明的 evidence_id”），
+      避免模型附了几张无关错页图却只引用正文 ID 也被放行硬答。
+    """
+    if not (answer_mode == "partial" and isinstance(answer, Mapping) and answer.get("status") == "answered"):
+        return False, "not_partial_to_answered"
+    if mode == "legacy":
+        return (True, "legacy_non_empty_sent_images") if sent_images else (False, "legacy_no_sent_images")
+    if mode != "strict_image_citation":
+        raise ValueError("promotion_gate_invalid")
+    latest_status = latest_review.get("status") if isinstance(latest_review, Mapping) else None
+    if latest_status == "impossible" or stop_reason in {"no_new_evidence_progress", "reviewer_impossible"}:
+        return False, "impossible_or_no_progress_stop"
+    sent_eids = {
+        (image.get("audit") or {}).get("evidence_id") for image in sent_images
+        if isinstance((image.get("audit") or {}).get("evidence_id"), str)
+        and (image.get("audit") or {}).get("evidence_id")
+    }
+    if not sent_eids:
+        return False, "no_sent_images"
+    cited_ids = {
+        item for item in (answer.get("evidence_ids") or []) if isinstance(item, str)
+    }
+    if not (cited_ids & sent_eids):
+        return False, "answer_does_not_cite_sent_images"
+    return True, "cited_sent_image_evidence"
 
 
 class AdaptiveChatEngine:
@@ -52,6 +96,8 @@ class AdaptiveChatEngine:
         answer_context_page_delivery: str = "off",
         answer_view_filter_mode: str = "strict", answer_view_filter_max_extra: int = 8,
         constraint_gate: str = "off",
+        evidence_pool_mode: str = "legacy", asset_card_max_items: int = 20,
+        asset_card_char_ratio: float = 0.25, promotion_gate: str = "legacy",
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -134,6 +180,29 @@ class AdaptiveChatEngine:
             raise ValueError("answer_view_filter_max_extra_invalid")
         self.answer_view_filter_mode = answer_view_filter_mode
         self.answer_view_filter_max_extra = answer_view_filter_max_extra
+        if evidence_pool_mode not in EVIDENCE_POOL_MODES:
+            raise ValueError("evidence_pool_mode_invalid")
+        if type(asset_card_max_items) is not int or not 0 <= asset_card_max_items <= 500:
+            raise ValueError("asset_card_max_items_invalid")
+        if (
+            isinstance(asset_card_char_ratio, bool)
+            or not isinstance(asset_card_char_ratio, (int, float))
+            or not 0.0 <= float(asset_card_char_ratio) <= 1.0
+        ):
+            raise ValueError("asset_card_char_ratio_invalid")
+        if promotion_gate not in PROMOTION_GATE_MODES:
+            raise ValueError("promotion_gate_invalid")
+        self.evidence_pool_mode = evidence_pool_mode
+        self.asset_card_max_items = asset_card_max_items
+        self.asset_card_char_ratio = float(asset_card_char_ratio)
+        self.promotion_gate = promotion_gate
+
+    def _pool_kwargs(self) -> dict[str, Any]:
+        return {
+            "pool_mode": self.evidence_pool_mode,
+            "asset_card_max_items": self.asset_card_max_items,
+            "asset_card_char_ratio": self.asset_card_char_ratio,
+        }
 
     def _budget(self) -> ModelCallBudget:
         return ModelCallBudget(max_calls=self.max_model_calls, max_tokens=self.max_model_tokens)
@@ -483,7 +552,7 @@ class AdaptiveChatEngine:
             # 预算并把 stop_reason 推向 reviewer_impossible。首轮检索已拿到候选资产时
             # 直接尝试 A/B；成功即交卷，失败则回退正常审稿流程且不重复跑第二次级联。
             if outer_round == 0 and self.vision_cascade_mode in {"a", "b"}:
-                early_view = evidence_prompt_view(contexts, max_chars=view_chars)
+                early_view = evidence_prompt_view(contexts, max_chars=view_chars, **self._pool_kwargs())
                 early_open_ids = [
                     row["evidence_id"] for row in (early_view.get("evidence") or [])
                     if isinstance(row, dict) and isinstance(row.get("evidence_id"), str)
@@ -509,7 +578,7 @@ class AdaptiveChatEngine:
                     early_output["model_usage"] = budget.snapshot()
                     return early_output
 
-            evidence_view = evidence_prompt_view(contexts, max_chars=view_chars)
+            evidence_view = evidence_prompt_view(contexts, max_chars=view_chars, **self._pool_kwargs())
             try:
                 review = self.reviewer.review(
                     question, contexts, evidence_view, reviews, budget=budget,
@@ -525,7 +594,7 @@ class AdaptiveChatEngine:
                 is_length = self._is_length_empty_error(exc)
                 if not is_length:
                     view_chars = max(1, view_chars // 2)
-                retry_view = evidence_prompt_view(contexts, max_chars=view_chars)
+                retry_view = evidence_prompt_view(contexts, max_chars=view_chars, **self._pool_kwargs())
                 result["reviewer_retry_count"] = 1
                 result["reviewer_retry_strategy"] = (
                     "disable_thinking_keep_view" if is_length else "disable_thinking_shrink_view"
@@ -599,6 +668,7 @@ class AdaptiveChatEngine:
             final_open_ids=final_open_ids, has_vision_assets=self.vision_asset_root is not None,
             filter_mode=self.answer_view_filter_mode,
             max_extra_items=self.answer_view_filter_max_extra,
+            **self._pool_kwargs(),
         )
         result["answer_view_filter"] = filter_trace
         if vision_trace is not None:
@@ -729,19 +799,34 @@ class AdaptiveChatEngine:
                 "current_image_count": len(vision_images), "image_set_changed": False,
             }
         elif self.answer_context_page_delivery != "off":
-            from .answer_context_delivery import apply_answer_context_delivery
-            vision_images, delivery_trace, delivery_prompt = apply_answer_context_delivery(
-                mode=self.answer_context_page_delivery, question=question, contexts=contexts,
-                evidence_view=evidence_view, reviews=reviews, current_images=vision_images,
-                service=self.service, asset_root=self.vision_asset_root,
-                page_root=self.vision_page_root, max_crops=self.vision_max_crops,
-                max_pages=self.vision_max_pages,
+            latest_review_status = (
+                latest_review.get("status") if isinstance(latest_review, Mapping) else None
             )
-            result["answer_context_page_delivery"] = delivery_trace
-            if delivery_prompt is not None:
-                evidence_view = {
-                    **evidence_view, "answer_context_page_delivery": delivery_prompt,
+            if (
+                self.promotion_gate == "strict_image_citation"
+                and latest_review_status == "impossible"
+            ):
+                # 审稿已判 impossible 时不再塞 4 张候选页图诱导模型读图硬答，然后借 promoted_by_vision 放行。
+                from .answer_context_delivery import DELIVERY_SCHEMA
+                result["answer_context_page_delivery"] = {
+                    "schema_version": DELIVERY_SCHEMA, "status": "no_op",
+                    "reason": "promotion_gate_impossible_no_delivery",
+                    "current_image_count": len(vision_images), "image_set_changed": False,
                 }
+            else:
+                from .answer_context_delivery import apply_answer_context_delivery
+                vision_images, delivery_trace, delivery_prompt = apply_answer_context_delivery(
+                    mode=self.answer_context_page_delivery, question=question, contexts=contexts,
+                    evidence_view=evidence_view, reviews=reviews, current_images=vision_images,
+                    service=self.service, asset_root=self.vision_asset_root,
+                    page_root=self.vision_page_root, max_crops=self.vision_max_crops,
+                    max_pages=self.vision_max_pages,
+                )
+                result["answer_context_page_delivery"] = delivery_trace
+                if delivery_prompt is not None:
+                    evidence_view = {
+                        **evidence_view, "answer_context_page_delivery": delivery_prompt,
+                    }
 
         answer: dict[str, Any] | None = None
         answer_error: Exception | None = None
@@ -784,7 +869,7 @@ class AdaptiveChatEngine:
                 )
                 evidence_view = evidence_prompt_view(
                     contexts, max_chars=retry_view_chars, only_ids=retry_only_ids,
-                    priority_ids=retry_priority_ids,
+                    priority_ids=retry_priority_ids, **self._pool_kwargs(),
                 )
                 if synthesis_prompt is not None:
                     evidence_view = {
@@ -836,16 +921,23 @@ class AdaptiveChatEngine:
                     answer_error = retry_exc
         if answer is not None:
             try:
-                promoted_by_vision = (
-                    answer_mode == "partial" and answer["status"] == "answered"
-                    and bool(sent_images)
+                promoted_by_vision, promotion_reason = _evaluate_vision_promotion(
+                    answer_mode=answer_mode, answer=answer, sent_images=sent_images,
+                    stop_reason=stop_reason, latest_review=latest_review, mode=self.promotion_gate,
                 )
+                result["promotion_gate_trace"] = {
+                    "mode": self.promotion_gate, "answer_mode": answer_mode,
+                    "model_status": answer.get("status"),
+                    "promoted_by_vision": promoted_by_vision, "reason": promotion_reason,
+                }
                 # 门控只拦截无图片支撑的上浮（partial 运行时返回 answered）；模型诚实降级为 partial 拒答允许通过。
                 unverified_promotion = (
                     answer_mode == "partial" and answer["status"] == "answered"
                     and not promoted_by_vision
                 )
                 if unverified_promotion:
+                    # 纯审计字段：保留被门控拦下的模型原答，不发给模型也不进入引用列表。
+                    result["rejected_promotion_candidate"] = deepcopy(answer)
                     raise ValueError("chat_answer_status_does_not_match_runtime_mode")
                 result.update({
                     "status": answer["status"], "answer": answer["answer"],
@@ -870,6 +962,9 @@ class AdaptiveChatEngine:
                 "evidence_ids": [],
                 "error": str(answer_error),
             })
+            raw_candidate = getattr(self.answerer, "last_raw_candidate", None)
+            if raw_candidate is not None:
+                result["answer_candidate_raw"] = raw_candidate
         if self.vision_cascade_mode == "d":
             # 原回答已经生成，原预留额度不应继续挤压级联的非预留调用空间。
             if budget.reserved_tokens:

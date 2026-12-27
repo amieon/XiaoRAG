@@ -72,12 +72,84 @@ def _visible_conflicts(
     return result
 
 
+EVIDENCE_POOL_MODES = ("legacy", "content_first")
+
+
+def is_asset_card_row(row: Mapping[str, Any]) -> bool:
+    """是否为派生的资产清单卡片（asset inventory: ...），不含图内正文或表格行内容。"""
+    if not isinstance(row, Mapping):
+        return False
+    if row.get("record_type") == "asset":
+        return True
+    if row.get("evidence_origin") == "derived_asset_inventory_text":
+        return True
+    retrieval = row.get("retrieval")
+    if isinstance(retrieval, Mapping) and retrieval.get("full_scan_kind") == "asset_inventory":
+        return True
+    return row.get("full_scan_kind") == "asset_inventory"
+
+
+def _validate_pool_options(
+    pool_mode: str, asset_card_max_items: int, asset_card_char_ratio: float,
+) -> None:
+    if pool_mode not in EVIDENCE_POOL_MODES:
+        raise ValueError("evidence_pool_mode_invalid")
+    if type(asset_card_max_items) is not int or not 0 <= asset_card_max_items <= 500:
+        raise ValueError("asset_card_max_items_invalid")
+    if (
+        isinstance(asset_card_char_ratio, bool)
+        or not isinstance(asset_card_char_ratio, (int, float))
+        or not 0.0 <= float(asset_card_char_ratio) <= 1.0
+    ):
+        raise ValueError("asset_card_char_ratio_invalid")
+
+
+def _candidate_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    text = row.get("body_text") or row.get("search_text") or ""
+    prefix = row.get("context_prefix") or ""
+    prompt_refs, omitted_ref_count = _prompt_source_refs(row.get("source_refs"))
+    candidate = {
+        "evidence_id": row.get("evidence_id"),
+        "document_id": row.get("document_id"),
+        "unit_id": row.get("unit_id"),
+        "source_unit_id": row.get("source_unit_id"),
+        "parent_id": row.get("parent_id"),
+        "record_type": row.get("record_type"),
+        "evidence_origin": row.get("evidence_origin", "original_document_text"),
+        "source_evidence_ids": deepcopy(row.get("source_evidence_ids") or []),
+        "context_prefix": prefix,
+        "text": text,
+        "title_path": deepcopy(row.get("title_path") or []),
+        "page_numbers": deepcopy(row.get("page_numbers") or []),
+        "source_refs": prompt_refs,
+        "source_ref_omitted_count": omitted_ref_count,
+        "quality_status": row.get("quality_status"),
+        "evidence_source": row.get("evidence_source"),
+        "same_source_unit_as": deepcopy(row.get("same_source_unit_as") or []),
+        "derivation": row.get("derivation"),
+        "expansion_kind": row.get("expansion_kind"),
+        "expanded_from": deepcopy(row.get("expanded_from") or []),
+    }
+    retrieval = row.get("retrieval") if isinstance(row.get("retrieval"), Mapping) else {}
+    if isinstance(retrieval.get("mode"), str) and retrieval["mode"]:
+        candidate["retrieval_mode"] = retrieval["mode"]
+    if isinstance(retrieval.get("full_scan_kind"), str) and retrieval["full_scan_kind"]:
+        candidate["full_scan_kind"] = retrieval["full_scan_kind"]
+    if row.get("record_type") == "table_row":
+        candidate["table_row"] = deepcopy(row.get("table_row") or {})
+        candidate["derivation"] = row.get("derivation")
+    return candidate
+
+
 def evidence_prompt_view(
     contexts: Sequence[Mapping[str, Any]], *, max_chars: int,
     only_ids: Iterable[str] | None = None, priority_ids: Iterable[str] | None = None,
+    pool_mode: str = "legacy", asset_card_max_items: int = 20,
+    asset_card_char_ratio: float = 0.25,
 ) -> dict[str, Any]:
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError("evidence_view_max_chars_must_be_positive_integer")
+    _validate_pool_options(pool_mode, asset_card_max_items, asset_card_char_ratio)
     if only_ids is None:
         wanted: set[str] | None = None
     else:
@@ -123,55 +195,92 @@ def evidence_prompt_view(
     # Final Open 等关键证据先进入紧凑视图；其余仍按原轮次顺序补位。
     ordered = [rows_by_id[item] for item in priority if item in rows_by_id]
     ordered.extend(round_robin)
-    for row in ordered:
+
+    def try_add(row: Mapping[str, Any], char_limit: int) -> bool:
+        nonlocal used
         evidence_id = row.get("evidence_id")
         if not isinstance(evidence_id, str) or not evidence_id:
-            continue
+            return False
         if evidence_id in selected:
-            continue
+            return True
         if wanted is not None and evidence_id not in wanted:
-            continue
-        text = row.get("body_text") or row.get("search_text") or ""
-        prefix = row.get("context_prefix") or ""
-        prompt_refs, omitted_ref_count = _prompt_source_refs(row.get("source_refs"))
-        candidate = {
-            "evidence_id": evidence_id,
-            "document_id": row.get("document_id"),
-            "unit_id": row.get("unit_id"),
-            "source_unit_id": row.get("source_unit_id"),
-            "parent_id": row.get("parent_id"),
-            "record_type": row.get("record_type"),
-            "evidence_origin": row.get("evidence_origin", "original_document_text"),
-            "source_evidence_ids": deepcopy(row.get("source_evidence_ids") or []),
-            "context_prefix": prefix,
-            "text": text,
-            "title_path": deepcopy(row.get("title_path") or []),
-            "page_numbers": deepcopy(row.get("page_numbers") or []),
-            "source_refs": prompt_refs,
-            "source_ref_omitted_count": omitted_ref_count,
-            "quality_status": row.get("quality_status"),
-            "evidence_source": row.get("evidence_source"),
-            "same_source_unit_as": deepcopy(row.get("same_source_unit_as") or []),
-            "derivation": row.get("derivation"),
-            "expansion_kind": row.get("expansion_kind"),
-            "expanded_from": deepcopy(row.get("expanded_from") or []),
-        }
-        retrieval = row.get("retrieval") if isinstance(row.get("retrieval"), Mapping) else {}
-        if isinstance(retrieval.get("mode"), str) and retrieval["mode"]:
-            candidate["retrieval_mode"] = retrieval["mode"]
-        if isinstance(retrieval.get("full_scan_kind"), str) and retrieval["full_scan_kind"]:
-            candidate["full_scan_kind"] = retrieval["full_scan_kind"]
-        if row.get("record_type") == "table_row":
-            candidate["table_row"] = deepcopy(row.get("table_row") or {})
-            candidate["derivation"] = row.get("derivation")
-        # 真实预算记账：按最终发给模型的紧凑 JSON 字符数（含键名、标点与转义）计费，
-        # 而不是只记 text 长度导致表格行/坐标元数据把实际载荷撑到预算的 7～25 倍。
+            return False
+        candidate = _candidate_row(row)
+        # 真实预算记账：按最终发给模型的紧凑 JSON 字符数（含键名、标点与转义）计费。
         cost = len(json.dumps(model_evidence_row(candidate), ensure_ascii=False)) + 2
-        if used + cost > max_chars:
+        if used + cost > char_limit:
             omitted.add(evidence_id)
-            continue
+            return False
         selected[evidence_id] = candidate
         used += cost
+        omitted.discard(evidence_id)
+        return True
+
+    if pool_mode == "legacy":
+        for row in ordered:
+            try_add(row, max_chars)
+    else:
+        def eligible(r: Mapping[str, Any]) -> bool:
+            eid = r.get("evidence_id")
+            return isinstance(eid, str) and bool(eid) and (wanted is None or eid in wanted)
+
+        # 显式点名（priority_ids：审稿人点名证据、Final Open 图片证据 ID）永远优先保住，
+        # 其中正文排在点名卡片前面；保证随消息附带的图片其 evidence_id 不会被挤出视图。
+        prio_rows = [
+            rows_by_id[eid] for eid in priority
+            if eid in rows_by_id and eligible(rows_by_id[eid])
+        ]
+        prio_content = [r for r in prio_rows if not is_asset_card_row(r)]
+        prio_cards = [r for r in prio_rows if is_asset_card_row(r)]
+
+        rest_rows: list[Mapping[str, Any]] = []
+        seen_rest: set[str] = set()
+        for r in round_robin:
+            eid = r.get("evidence_id")
+            if not isinstance(eid, str) or not eid or eid in seen_rest or not eligible(r):
+                continue
+            seen_rest.add(eid)
+            rest_rows.append(r)
+        content_rest = [r for r in rest_rows if not is_asset_card_row(r)]
+
+        # 非点名清单卡片：先按文本去重（同页 11 条相同的 "type image; caption: none" 只留 1 张代表），
+        # 再受条数上限约束。正文池与清单池分开填充，避免清单卡片吃掉正文的字符预算。
+        prio_card_texts = {
+            str(r.get("body_text") or r.get("search_text") or "") for r in prio_cards
+        }
+        seen_card_text = set(prio_card_texts)
+        cards_rest: list[Mapping[str, Any]] = []
+        for r in rest_rows:
+            if len(cards_rest) >= asset_card_max_items:
+                break
+            if not is_asset_card_row(r):
+                continue
+            t = str(r.get("body_text") or r.get("search_text") or "")
+            if t in seen_card_text:
+                continue
+            seen_card_text.add(t)
+            cards_rest.append(r)
+
+        has_cards = bool(prio_cards or cards_rest)
+        card_quota = int(max_chars * float(asset_card_char_ratio)) if has_cards else 0
+        content_limit = max(1, max_chars - card_quota) if card_quota > 0 else max_chars
+        card_stage_limit = min(max_chars, content_limit + card_quota) if card_quota > 0 else max_chars
+
+        # 1) 显式点名的正文与卡片在完整预算内优先落位。
+        for r in [*prio_content, *prio_cards]:
+            try_add(r, max_chars)
+        # 2) 其余正文先用“正文保底额度”填充，给清单池留出配额。
+        for r in content_rest:
+            try_add(r, content_limit)
+        # 3) 去重限额后的清单卡片在清单配额内补入。
+        if card_quota > 0:
+            for r in cards_rest:
+                try_add(r, card_stage_limit)
+        # 4) 溢出回填：清单池没用完的预留空间，继续给还没进视图的正文使用（绝不浪费预算）。
+        for r in content_rest:
+            if r["evidence_id"] not in selected:
+                try_add(r, max_chars)
+        omitted.update(eid for eid in rows_by_id if eid not in selected)
     return {
         "evidence_source": evidence_source,
         "evidence": list(selected.values()),
@@ -316,20 +425,30 @@ def build_reviewer_answer_view(
     view_chars: int, latest_review: Mapping[str, Any] | None,
     final_open_ids: Sequence[str] = (), has_vision_assets: bool,
     filter_mode: str = "strict", max_extra_items: int = 8,
+    pool_mode: str = "legacy", asset_card_max_items: int = 20,
+    asset_card_char_ratio: float = 0.25,
 ) -> tuple[dict[str, Any], list[str] | None, int, dict[str, Any] | None, dict[str, Any]]:
     """构造最终回答器的证据视图（线上 chat.py 与离线回放共用同一实现）。
 
     - strict（默认）：reviewer=ready 且点名非空时，只保留点名证据（+ Final Open 资产证据）。
     - conservative_append：reviewer 点名证据优先排在最前，同时允许最多 max_extra_items 条
       当前基础视图里未点名的证据按原顺序补入剩余字符预算，避免“只点 1 条就只给看 1 条”。
+    - pool_mode="content_first"：正文/表格行与清单卡片分池，非点名卡片按文本去重并限额，
+      有图时不再把文本视图预算砍半，确保图片 evidence_id 与点名证据保留在视图内。
     返回 (evidence_view, answer_only_ids, final_view_chars, vision_trace, filter_trace)。
     """
     if filter_mode not in ANSWER_VIEW_FILTER_MODES:
         raise ValueError("answer_view_filter_mode_invalid")
     if type(max_extra_items) is not int or not 0 <= max_extra_items <= 50:
         raise ValueError("answer_view_filter_max_extra_invalid")
+    _validate_pool_options(pool_mode, asset_card_max_items, asset_card_char_ratio)
 
-    evidence_view = evidence_prompt_view(contexts, max_chars=view_chars)
+    pool_kwargs = {
+        "pool_mode": pool_mode,
+        "asset_card_max_items": asset_card_max_items,
+        "asset_card_char_ratio": asset_card_char_ratio,
+    }
+    evidence_view = evidence_prompt_view(contexts, max_chars=view_chars, **pool_kwargs)
     answer_only_ids: list[str] | None = None
     selected_ids: list[str] = []
     appended_ids: list[str] = []
@@ -348,40 +467,59 @@ def build_reviewer_answer_view(
             answer_only_ids = selected_ids
             if filter_mode == "conservative_append":
                 chosen = set(selected_ids)
-                for row in evidence_view["evidence"]:
+                extra_pool = list(evidence_view["evidence"])
+                if pool_mode == "content_first":
+                    # 补位名额优先给正文/表格行，避免少量补位名额又被 asset 卡片占满。
+                    extra_pool.sort(key=lambda r: 1 if is_asset_card_row(r) else 0)
+                for row in extra_pool:
                     item = row["evidence_id"]
                     if item not in chosen and len(appended_ids) < max_extra_items:
                         appended_ids.append(item)
                 answer_only_ids = list(dict.fromkeys([*selected_ids, *appended_ids]))
+                if pool_mode == "content_first":
+                    # 枚举/计数全量扫描（full_scan）行：放开 only_ids 白名单名额让它们按字符预算竞争，
+                    # 但不把它们塞进 priority_ids（非点名 asset 卡片仍受去重与清单池配额约束）。
+                    # 解决“full_scan 检索出 45 条、审稿只点 3 条，结果只给看 3+8=11 条”的枚举漏项。
+                    scan_whitelist = [
+                        row["evidence_id"] for row in evidence_view["evidence"]
+                        if row.get("retrieval_mode") == "full_scan" and row["evidence_id"] not in chosen
+                    ]
+                    answer_only_ids = list(dict.fromkeys([*answer_only_ids, *scan_whitelist]))
                 # 点名证据永远排在补入证据前面；预算不足时只会省略补入项，绝不挤掉点名项。
                 build_priority = list(dict.fromkeys([*selected_ids, *final_open_ids]))
                 evidence_view = evidence_prompt_view(
                     contexts, max_chars=view_chars,
-                    only_ids=answer_only_ids, priority_ids=build_priority,
+                    only_ids=answer_only_ids, priority_ids=build_priority, **pool_kwargs,
                 )
             else:
                 evidence_view = evidence_prompt_view(
                     contexts, max_chars=view_chars,
-                    only_ids=answer_only_ids, priority_ids=answer_only_ids,
+                    only_ids=answer_only_ids, priority_ids=answer_only_ids, **pool_kwargs,
                 )
             applied = True
 
     final_view_chars = view_chars
     vision_trace: dict[str, Any] | None = None
     if has_vision_assets and final_open_ids:
-        # 图片及其 evidence_id 优先进视图，随后是 reviewer 点名证据，其余按原顺序补位。
-        final_view_chars = max(1, view_chars // 2)
-        compact_priority = (
-            list(dict.fromkeys([*final_open_ids, *selected_ids]))
-            if applied else list(dict.fromkeys(final_open_ids))
-        )
+        if pool_mode == "legacy":
+            # 图片及其 evidence_id 优先进视图，随后是 reviewer 点名证据，其余按原顺序补位。
+            final_view_chars = max(1, view_chars // 2)
+            compact_priority = (
+                list(dict.fromkeys([*final_open_ids, *selected_ids]))
+                if applied else list(dict.fromkeys(final_open_ids))
+            )
+        else:
+            # content_first：图片正文仍优先保留，但不把文本视图字符预算一刀切砍半。
+            final_view_chars = view_chars
+            compact_priority = list(dict.fromkeys([*selected_ids, *final_open_ids]))
         evidence_view = evidence_prompt_view(
             contexts, max_chars=final_view_chars,
-            only_ids=answer_only_ids, priority_ids=compact_priority,
+            only_ids=answer_only_ids, priority_ids=compact_priority, **pool_kwargs,
         )
         visible_ids = {row["evidence_id"] for row in evidence_view["evidence"]}
         vision_trace = {
-            "mode": "vision_priority_compact", "limit_chars": final_view_chars,
+            "mode": "vision_priority_compact" if pool_mode == "legacy" else "content_first_vision_compact",
+            "limit_chars": final_view_chars,
             "used_chars": evidence_view["used_chars"],
             "priority_evidence_ids": [item for item in final_open_ids if item in visible_ids],
         }

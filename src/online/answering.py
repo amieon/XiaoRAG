@@ -1,6 +1,7 @@
 """回答 LLM 只消费本轮保留证据，并绑定可校验的 evidence_id 引用。"""
 from __future__ import annotations
 
+from copy import deepcopy
 import re
 from typing import Any, Mapping, Sequence
 
@@ -77,6 +78,65 @@ CONDITION_FIDELITY_EVAL_EXTRA = (
 )
 
 
+CITATION_REPAIR_MODES = ("off", "id_sync")
+
+
+def normalize_chat_answer_citations(
+    value: Any, *, allowed_evidence_ids: set[str],
+) -> Any:
+    """纯代码对齐正文 [ev_...] 与 evidence_ids 数组，绝不改动答案语义或编造证据 ID。
+
+    - 只保留并同步当前允许集合内的真实 ID；清除正文里不在允许集合中的伪造 [ev_...] 标记；
+    - 正文有合法引用但数组漏写/多写时：以正文实际引用为准重写数组（正文是用户与抽取器读取的内容）；
+    - 正文完全没写合法引用、但 evidence_ids 给了合法 ID 时：把该 ID 的 [ev_...] 追加到正文末尾；
+    - 两边都没有合法 ID 时原样交回 validate_chat_answer 走标准失败路径（不凭空补引用）。
+    """
+    if not isinstance(value, Mapping) or not isinstance(value.get("answer"), str):
+        return value
+    answer = value["answer"]
+    if not answer.strip():
+        return value
+    allowed = set(allowed_evidence_ids)
+
+    body_tokens = re.findall(r"\[(ev_[A-Za-z0-9_-]+)\]", answer)
+    invalid_tokens = {t for t in body_tokens if t not in allowed}
+    cleaned = answer
+    for token in sorted(invalid_tokens):
+        cleaned = cleaned.replace(f"[{token}]", "")
+    if invalid_tokens:
+        cleaned = re.sub(r"[^\S\n]{2,}", " ", cleaned).strip()
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+
+    valid_body: list[str] = []
+    for token in body_tokens:
+        if token in allowed and token not in valid_body:
+            valid_body.append(token)
+
+    raw_ids = value.get("evidence_ids")
+    valid_ids: list[str] = []
+    if isinstance(raw_ids, list):
+        for item in raw_ids:
+            if isinstance(item, str) and item in allowed and item not in valid_ids:
+                valid_ids.append(item)
+
+    if valid_body:
+        new_answer = cleaned.strip()
+        new_ids = valid_body
+    elif valid_ids:
+        base = cleaned.strip()
+        citations = "".join(f"[{item}]" for item in valid_ids)
+        new_answer = f"{base} {citations}" if base else citations
+        new_ids = valid_ids
+    else:
+        new_answer = cleaned.strip()
+        new_ids = list(raw_ids) if isinstance(raw_ids, list) else value.get("evidence_ids")
+
+    out = dict(value)
+    out["answer"] = new_answer
+    out["evidence_ids"] = new_ids
+    return out
+
+
 def validate_chat_answer(value: Any, *, allowed_evidence_ids: set[str]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError("chat_answer_requires_object")
@@ -117,7 +177,7 @@ class EvidenceAnswerer:
     def __init__(
         self, client: OpenAICompatibleChatClient, *, max_tokens: int = 3200,
         response_format: bool = True, output_instruction: str = "",
-        system_prompt_extra: str = "",
+        system_prompt_extra: str = "", citation_repair: str = "off",
     ) -> None:
         self.client = client
         self.max_tokens = max_tokens
@@ -126,6 +186,11 @@ class EvidenceAnswerer:
             raise ValueError("answer_output_instruction_requires_string")
         if not isinstance(system_prompt_extra, str):
             raise ValueError("answer_system_prompt_extra_requires_string")
+        if citation_repair not in CITATION_REPAIR_MODES:
+            raise ValueError("citation_repair_mode_invalid")
+        self.citation_repair = citation_repair
+        # 仅用于运行审计落盘：记录最近一次模型返回的原始候选 JSON，绝不回传给模型或进入 prompt。
+        self.last_raw_candidate: Any = None
         self.output_instruction = output_instruction.strip()
         self.system_prompt_extra = system_prompt_extra.strip()
         self.system_prompt = ANSWER_SYSTEM_PROMPT + (
@@ -140,6 +205,7 @@ class EvidenceAnswerer:
     ) -> dict[str, Any]:
         if answer_mode not in {"answered", "partial"}:
             raise ValueError("answer_mode_must_be_answered_or_partial")
+        self.last_raw_candidate = None
         evidence = evidence_view.get("evidence") or []
         if not evidence:
             raise ValueError("answerer_requires_retained_evidence")
@@ -184,6 +250,14 @@ class EvidenceAnswerer:
                 "（本条优先于前文关于改为 answered 的通用说明）；"
                 "若核心问题仍缺关键证据，请简短说明具体缺少哪项证据，不要虚构已经完整作答。"
             )
+        def _validate_candidate(value: Any) -> dict[str, Any]:
+            self.last_raw_candidate = deepcopy(value) if isinstance(value, Mapping) else value
+            candidate = (
+                normalize_chat_answer_citations(value, allowed_evidence_ids=allowed_ids)
+                if self.citation_repair == "id_sync" else value
+            )
+            return validate_chat_answer(candidate, allowed_evidence_ids=allowed_ids)
+
         return complete_json(
             self.client, system_prompt=(
                 self.system_prompt
@@ -195,7 +269,7 @@ class EvidenceAnswerer:
                 + ("\n" + extra_instruction if extra_instruction else "")
             ),
             payload=payload,
-            validator=lambda value: validate_chat_answer(value, allowed_evidence_ids=allowed_ids),
+            validator=_validate_candidate,
             budget=budget, max_tokens=self.max_tokens, response_format=self.response_format,
             images=images, use_reserved=True, disable_thinking=disable_thinking,
         )

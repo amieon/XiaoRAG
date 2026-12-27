@@ -2,7 +2,9 @@
 
 > **用途**：上下文压缩或换新会话后，**先读这一份文档**即可恢复全部关键上下文（实验数据、目录路径、git 状态、开关含义、踩坑记录、文献依据、用户红线、下一步计划）。
 > 记录时间：2026-12-27 03:10 之后。相关细粒度文档（可选读）：
-> - 逐题复盘明细：`docs/Holdout100-首轮AB结果逐题分析-2026-12-27.md`
+> - **v6fix 第一批纯代码修复实现与 0 API 回放验证（2026-12-27 下午已落地，src/ 改动在工作区未 commit，默认全 legacy 不影响旧行为）**：`docs/v6fix第一批纯代码修复与0API回放验证-2026-12-27.md`
+> - **38 道非满分题全面失因解剖（逐题翻原文+追代码行，0 API 离线核实）**：`docs/Holdout100-失分根因全面解剖-2026-12-27.md`
+> - 逐题复盘明细（14 道 A/B 变动题）：`docs/Holdout100-首轮AB结果逐题分析-2026-12-27.md`
 > - 方案与文献设计：`docs/Holdout100与v5改进包实验方案-2026-12-27.md`
 > - v3 历史记录：`docs/评测-MMLongBench-116题-v3实验记录.md`
 
@@ -10,11 +12,15 @@
 
 ## 0. 一页速览（TL;DR）
 
-- **当前代码 HEAD**：`ea488a3`（其前为 `03f0b56`、`acc6f0f`、`aee6d57`）。上述全部改进包代码、Holdout 构建/跑批脚本和单测**均已被用户本人 commit**；工作区没有未提交的 `src/` 代码改动。压缩上下文后第一件事是跑 `git status --short; git log -3 --oneline` 复核。
-- **全量单测基线**：改动合入后实测 **1011 passed, 1 skipped, 6 xfailed, 42 subtests passed**（跑批期间不要改 `src/` 文件，因为 `chat.py` 循环内有动态 import）。
-- **两条核心结论**：
-  1. **架构级改进跨文档泛化成功**：让审稿 `ready` 也按“只加图、不减字、上限 4 页”补整页原图（`conservative_append_all`），在全新 12 篇文档 100 题上帮助约 4.5 分增量（图表标签、合并求和、纯文本计数纠错、把表格拒答救活），且**模型调用次数零增长**（两臂均 310 次）、token 只多 14.1%（多几毛钱）。
-  2. **过拟合旧 116 题的窄提示词规则在新题上反噬**：回答端“问 how many people 给百分比必须换算成人数”直接害一道本已满分的题变成误拒（`000363` 丢 1 分）；“宁拒勿猜”式严格 grounding 让一道两臂拿到完全相同原页图的题被误拒（`000240` 丢 1 分）。而窄年份代码门禁 `year_consistency` 在新 100 题上**全程 0 次触发**（新文档 UNA 陷阱是国家/人群/品牌/型号替换，不是改年份）。
+- **当前代码状态（2026-12-27 下午 v6fix 第一批落地后）**：HEAD 仍为 `ea488a3`；工作区**新增了未 commit 的 v6fix 第一批 `src/` 代码改动**（`context_views.py`、`service.py`、`answering.py`、`chat.py`、`runner.py`、`scripts/eval/run_xiaorag.py`，全部带 `legacy`/`off` 默认开关），以及新增脚本 `scripts/eval/replay_evidence_views.py`、`scripts/eval/run_v6fix_exp116.py` 和 `tests/test_failure_rootcause_fixes.py`。压缩上下文后先跑 `git status --short` 复核；详见 `docs/v6fix第一批纯代码修复与0API回放验证-2026-12-27.md`。
+- **全量单测基线**：含 v6fix 第一批新增 17 项测试实测 **1028 passed, 1 skipped, 6 xfailed, 42 subtests passed**（原 HEAD `ea488a3` 基线为 1011 passed）。跑在线批期间不要改 `src/` 文件（`chat.py` 循环内有动态 import）。
+- **后续深度失因解剖（2026-12-27 下午补记，0 API）**：38 道非满分题已逐题翻原文、核 `task_contexts` 与最终 `answer_view` 行构成、追源码行号完成全面审计，详见 `docs/Holdout100-失分根因全面解剖-2026-12-27.md`。要点修正与深化：
+  1. A/B 实际同时改了 **3 个 frozen 开关**（`condition_fidelity_prompt`、`answer_context_page_delivery` 从 `conservative_append`→`conservative_append_all`、`constraint_gate`），因此单臂净增益不能全部归给某一个开关；但 `000363` 可直接归到“how many people 必须换算人数”规则误伤（审稿已 `ready` 仍被降级拒答，金标本是 `29%`）。
+  2. **`000240` 的主因不是“严格 grounding 拒答”，而是页码硬过滤 + 补检分组差异**：两臂第 0 轮都被 `Page 3` 硬过滤在物理页 {3,11}，而 `1890 | 1,862` 人口表在**第 17 页**；A 补检发了 2 个 `new_evidence_groups`（第 2 组无页过滤）拿到 p17 答对，B 补检只有 1 组且保留 `page 3` 触发 `page_hints=[3]`，两轮锁死在同一批 7 条单元。
+  3. **更大的共性主病灶（A/B 共享代码）**：`asset_inventory` 在 `_evidence_priority` 里被硬编码为 tier 0 排在正文前，导致视图被 `"asset inventory..."` 卡片塞满（多题回答视图 **100% 是 asset 卡片、0 条正文**）；另有引用校验失败覆盖正确答案（2 题）、`promoted_by_vision` 把 partial 硬答放行（3 道 UNA 失分）、`percentage points` 触发 `Float` 解析 0 分（2 题）及可实证的基准金标噪声（如 `000857` 原文只有 10 个案例金标写 11、`000305` 查表为 3.80 金标写 2.92）。
+- **早期两条阶段性观察（保留作历史对照，细因以上面深度解剖为准）**：
+  1. **整页原图交付方向有价值、调用次数零增长**（两臂均 310 次，B token +14.1%），但两臂还同时改了条件保真提示词与年份门控，单开关净增量需后续单变量 A/B 确认。
+  2. **过拟合旧 116 题的窄提示词规则在新题上反噬**：如“问 how many people 给百分比必须换算成人数”害 `000363` 误拒（丢 1 分，并参与 `000353` 错答）；而窄年份代码门禁 `year_consistency` 在新 100 题上**全程 0 次触发**。
 
 ---
 
@@ -23,6 +29,7 @@
 ### 1.1 评分口径（所有横向对比必须声明）
 - 我们用的官方分：官方评分规则（`datasets/MMLongBench-Doc/eval/eval_score.py` 的 `eval_score`）+ **替代抽取器 `deepseek-flash`**（`base_url=https://api.deepseek.com/v1`）。
 - 所有 `official_summary.json` 里都有 `protocol_meta.extractor_is_official_default_gpt4o: false`。**它不是官方默认 GPT-4o 抽取器的分数**，论文或对外报告里必须写明“官方规则分 + deepseek-flash 抽取器”口径。
+- **指标口径提醒（官方 `eval_acc_and_f1` 源码口径，`src/evaluation/official_mmlong.py` `_acc`）**：`overall_acc` 以及 `single_page / cross_page / Table / Chart` 里的 `accuracy` **全部是 `sum(score)/n` 的“平均得分”，不是通过率**（`Str`/`List` 的 ANLS 可以拿 0~1 小数部分分，如 `0.5238`）；而且各子集分母是各自的题数（本批单页 41、跨页 37、UNA 22、Table 16、Chart 25，且证据来源标签非互斥）。只有 `strict_full_score_rate` 才是整数满分题数占比（Arm A `58/100=58.00%`，Arm B `62/100=62.00%`）。UNA 因无部分分，`mean_acc == strict_full_rate`（`15/22`、`17/22`）。注意 Table 均分 0.75→0.7202 的背后严格满分题数其实是 `12/16 → 11/16`（少 1 道满分、部分分补回均分）；Chart 是实打实满分 `13/25 → 15/25`。
 - 论文对照坐标（judge 口径或官方 GPT-4o 口径）与我们的数字存在抽取器差异（KnowForge 实测换 judge 浮动约 2~3 分），横比时只能作参考坐标，不能说严格同条件超越。
 - `runs.jsonl` 的 `status="error"` 在 `src/evaluation/official_mmlong.py` 中直接按 `run_error` 记 **0 分**且不调用抽取器；`answered / partial / impossible` 都会把 `prediction`（去引用文本）交给抽取器抽成数值/短语/列表/`Not answerable`/`Fail to answer` 后算分。
 

@@ -127,6 +127,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--answer-view-filter-max-extra", type=int, default=8)
     parser.add_argument(
+        "--evidence-pool-mode", choices=("legacy", "content_first"), default="legacy",
+        help=(
+            "证据池分配模式：legacy 为历史顺序（资产清单优先）；content_first 让正文/表格行先占预算，"
+            "非点名资产清单卡片按文本去重并限额放后、有图时不砍半文本视图；默认 legacy"
+        ),
+    )
+    parser.add_argument("--asset-card-max-items", type=int, default=20)
+    parser.add_argument("--asset-card-char-ratio", type=float, default=0.25)
+    parser.add_argument(
+        "--citation-repair", choices=("off", "id_sync"), default="off",
+        help="id_sync：在严格校验前用纯代码对齐正文 [ev_...] 与 evidence_ids 数组，避免正确答案被占位句覆盖；默认 off",
+    )
+    parser.add_argument(
+        "--promotion-gate", choices=("legacy", "strict_image_citation"), default="legacy",
+        help=(
+            "strict_image_citation：收紧 partial→answered 上浮（审稿 impossible/无进展不上浮、必须引用本次发出图片 ID），"
+            "且审稿 impossible 时不追加候选页图；默认 legacy"
+        ),
+    )
+    parser.add_argument(
         "--direct-plan", action="store_true",
         help="首计划使用确定性单组语义检索，不调用规划 LLM；用于检索／回答基线",
     )
@@ -167,6 +187,11 @@ def _config(args: argparse.Namespace) -> dict:
         "condition_fidelity_prompt": bool(args.condition_fidelity_prompt),
         "answer_view_filter_mode": args.answer_view_filter_mode,
         "answer_view_filter_max_extra": args.answer_view_filter_max_extra,
+        "evidence_pool_mode": args.evidence_pool_mode,
+        "asset_card_max_items": args.asset_card_max_items,
+        "asset_card_char_ratio": args.asset_card_char_ratio,
+        "citation_repair": args.citation_repair,
+        "promotion_gate": args.promotion_gate,
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,
