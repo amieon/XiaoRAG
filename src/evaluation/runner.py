@@ -250,11 +250,13 @@ def run_from_chat_result(
 
 
 def _answer_output_instruction(
-    task: Mapping[str, Any], *, condition_fidelity: bool = False,
+    task: Mapping[str, Any], *, condition_fidelity: bool = False, eval_contract_v2: bool = False,
 ) -> str:
     # 仅评测 --concise-answers 开启时注入；严禁读取 task["answer_spec"]（防金标类型/数值泄漏）。
     # 通用拒答与 Final Open 规则已在基础 prompt 说明，这里只补评测格式契约与防猜极值约束。
-    from online.answering import CONDITION_FIDELITY_EVAL_EXTRA, EVAL_ANSWER_CONTRACT_PROMPT
+    from online.answering import (
+        CONDITION_FIDELITY_EVAL_EXTRA, EVAL_ANSWER_CONTRACT_PROMPT, EVAL_ANSWER_CONTRACT_V2_EXTRA,
+    )
 
     _ = task
     base = (
@@ -264,7 +266,10 @@ def _answer_output_instruction(
         + "若问题要求最大、最高、排名或完整比较，而证据未覆盖全部必要比较对象，"
         "不得给出确定答案、名次或唯一候选，也不得把当前唯一可见候选当成第一名。"
     )
-    return base + (CONDITION_FIDELITY_EVAL_EXTRA if condition_fidelity else "")
+    out = base + (CONDITION_FIDELITY_EVAL_EXTRA if condition_fidelity else "")
+    if eval_contract_v2:
+        out += EVAL_ANSWER_CONTRACT_V2_EXTRA
+    return out
 
 
 class DirectQueryPlanner:
@@ -312,13 +317,21 @@ def _engine_for_task(
         )
     )
     condition_fidelity = bool(config.get("condition_fidelity_prompt", False))
+    eval_v2 = bool(config.get("eval_contract_v2", False))
     reviewer_extra = ""
     answerer_extra = ""
     if condition_fidelity:
-        from online.planner import CONDITION_FIDELITY_REVIEWER_EXTRA
-        from online.answering import CONDITION_FIDELITY_ANSWERER_EXTRA
-        reviewer_extra = CONDITION_FIDELITY_REVIEWER_EXTRA
-        answerer_extra = CONDITION_FIDELITY_ANSWERER_EXTRA
+        from online.planner import (
+            CONDITION_FIDELITY_REVIEWER_EXTRA, CONDITION_FIDELITY_REVIEWER_EXTRA_V2,
+        )
+        from online.answering import (
+            CONDITION_FIDELITY_ANSWERER_EXTRA, CONDITION_FIDELITY_ANSWERER_EXTRA_V2,
+        )
+        reviewer_extra = CONDITION_FIDELITY_REVIEWER_EXTRA_V2 if eval_v2 else CONDITION_FIDELITY_REVIEWER_EXTRA
+        answerer_extra = CONDITION_FIDELITY_ANSWERER_EXTRA_V2 if eval_v2 else CONDITION_FIDELITY_ANSWERER_EXTRA
+    if eval_v2:
+        from online.planner import REVIEWER_REFILL_QUERY_V2_EXTRA
+        reviewer_extra = (reviewer_extra + "\n" + REVIEWER_REFILL_QUERY_V2_EXTRA).strip()
     return AdaptiveChatEngine(
         service=service, principals=set(config["principals"]),
         planner=planner,
@@ -329,7 +342,9 @@ def _engine_for_task(
         answerer=EvidenceAnswerer(
             client, max_tokens=config["answer_max_tokens"], response_format=response_format,
             output_instruction=(
-                _answer_output_instruction(task, condition_fidelity=condition_fidelity)
+                _answer_output_instruction(
+                    task, condition_fidelity=condition_fidelity, eval_contract_v2=eval_v2,
+                )
                 if config.get("concise_answers") else ""
             ),
             system_prompt_extra=answerer_extra,
@@ -361,6 +376,7 @@ def _engine_for_task(
         asset_card_max_items=config.get("asset_card_max_items", 20),
         asset_card_char_ratio=config.get("asset_card_char_ratio", 0.25),
         promotion_gate=config.get("promotion_gate", "legacy"),
+        delivery_page_mode=config.get("delivery_page_mode", "legacy"),
     )
 
 
@@ -446,6 +462,8 @@ def run_xiaorag_evaluation(
         routing={
             "neighbor_expansion": config.get("neighbor_expansion", "off"),
             "context_pool_mode": config.get("evidence_pool_mode", "legacy"),
+            "page_hint_mode": config.get("page_hint_mode", "hard"),
+            "page_direct_max_units": config.get("page_direct_max_units", 24),
         },
     )
     frozen = {

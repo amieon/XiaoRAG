@@ -5,6 +5,7 @@ from copy import deepcopy
 from typing import Any, Mapping, Sequence
 
 from .answering import EvidenceAnswerer
+from .answer_context_delivery import DELIVERY_PAGE_SELECTION_MODES
 from .context_views import (
     ANSWER_VIEW_FILTER_MODES, EVIDENCE_POOL_MODES,
     build_reviewer_answer_view, evidence_prompt_view,
@@ -98,6 +99,7 @@ class AdaptiveChatEngine:
         constraint_gate: str = "off",
         evidence_pool_mode: str = "legacy", asset_card_max_items: int = 20,
         asset_card_char_ratio: float = 0.25, promotion_gate: str = "legacy",
+        delivery_page_mode: str = "legacy",
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -192,17 +194,63 @@ class AdaptiveChatEngine:
             raise ValueError("asset_card_char_ratio_invalid")
         if promotion_gate not in PROMOTION_GATE_MODES:
             raise ValueError("promotion_gate_invalid")
+        if delivery_page_mode not in DELIVERY_PAGE_SELECTION_MODES:
+            raise ValueError("delivery_page_mode_invalid")
         self.evidence_pool_mode = evidence_pool_mode
         self.asset_card_max_items = asset_card_max_items
         self.asset_card_char_ratio = float(asset_card_char_ratio)
         self.promotion_gate = promotion_gate
+        self.delivery_page_mode = delivery_page_mode
+
+    def _page_offsets(self) -> dict[str, int]:
+        raw = getattr(self.service, "page_number_offsets", None)
+        merged: dict[str, int] = {}
+        if isinstance(raw, Mapping):
+            for sub in raw.values():
+                if isinstance(sub, Mapping):
+                    for k, v in sub.items():
+                        if isinstance(k, str) and type(v) is int and v != 0:
+                            merged[k] = v
+        return merged
 
     def _pool_kwargs(self) -> dict[str, Any]:
         return {
             "pool_mode": self.evidence_pool_mode,
             "asset_card_max_items": self.asset_card_max_items,
             "asset_card_char_ratio": self.asset_card_char_ratio,
+            "page_offsets": self._page_offsets(),
         }
+
+    @staticmethod
+    def _contexts_with_budget_extras(
+        contexts: list[dict[str, Any]], service: Any,
+    ) -> list[dict[str, Any]]:
+        """把最后一次检索中“已通过门禁但因 20k 预算未进 task_contexts”的证据并入交付用上下文副本。
+
+        只读取 group.evidence_ids（该上下文内已 _accept 的证据 ID 集合）与 service 纯内存缓存的交集，
+        绝不引入未经过权限/质量校验的行，也不改动原 contexts 列表或落盘 task_contexts。
+        返回的副本仅用于 candidate_pages 选页、补图与锚点视图重建。
+        """
+        cache = getattr(service, "_last_accepted_evidence", None)
+        if not isinstance(cache, Mapping) or not cache or not contexts:
+            return list(contexts)
+        out = [dict(c) for c in contexts[:-1]]
+        last = dict(contexts[-1])
+        allowed_eids: set[str] = set()
+        for group in last.get("evidence_groups") or []:
+            if isinstance(group, Mapping):
+                for eid in group.get("evidence_ids") or []:
+                    if isinstance(eid, str):
+                        allowed_eids.add(eid)
+        base_rows = [r for r in (last.get("evidence") or []) if isinstance(r, Mapping)]
+        have = {r.get("evidence_id") for r in base_rows}
+        extras = [
+            deepcopy(cache[eid]) for eid in sorted(allowed_eids - have)
+            if isinstance(cache.get(eid), Mapping)
+        ]
+        last["evidence"] = [*base_rows, *extras]
+        out.append(last)
+        return out
 
     def _budget(self) -> ModelCallBudget:
         return ModelCallBudget(max_calls=self.max_model_calls, max_tokens=self.max_model_tokens)
@@ -787,6 +835,7 @@ class AdaptiveChatEngine:
             })
 
         delivery_prompt: dict[str, Any] | None = None
+        delivery_contexts: list[dict[str, Any]] | None = None
         if block_unverified_text_answer and not scope_images:
             # 整页数值复核没做成却再附候选整页图，等于把「必须拒答」的门禁又开一次：
             # 交付页图会让模型直接读图作答，promoted_by_vision 随即放行。
@@ -815,18 +864,78 @@ class AdaptiveChatEngine:
                 }
             else:
                 from .answer_context_delivery import apply_answer_context_delivery
+                delivery_contexts = (
+                    self._contexts_with_budget_extras(contexts, self.service)
+                    if self.delivery_page_mode == "candidate_pages" else contexts
+                )
                 vision_images, delivery_trace, delivery_prompt = apply_answer_context_delivery(
-                    mode=self.answer_context_page_delivery, question=question, contexts=contexts,
+                    mode=self.answer_context_page_delivery, question=question, contexts=delivery_contexts,
                     evidence_view=evidence_view, reviews=reviews, current_images=vision_images,
                     service=self.service, asset_root=self.vision_asset_root,
                     page_root=self.vision_page_root, max_crops=self.vision_max_crops,
                     max_pages=self.vision_max_pages,
+                    selection_mode=self.delivery_page_mode,
                 )
                 result["answer_context_page_delivery"] = delivery_trace
                 if delivery_prompt is not None:
                     evidence_view = {
                         **evidence_view, "answer_context_page_delivery": delivery_prompt,
                     }
+
+        if self.delivery_page_mode == "candidate_pages" and delivery_prompt is not None:
+            # candidate_pages 选页可能来自 task_contexts 中未挤进原 answer_view 的锚点证据；
+            # 把这些锚点 ID 补进最终视图（同时优先保住 Final Open 图片 ID），并同步裁剪图片与交付说明，
+            # 保证随附图 evidence_id、模型可见 evidence 与合法引用集合三者严格一致。
+            attached_ids = [
+                e for e in (delivery_prompt.get("attached_delivery_evidence_ids") or [])
+                if isinstance(e, str)
+            ]
+            view_ids_now = set(_view_evidence_ids(evidence_view))
+            if any(e not in view_ids_now for e in attached_ids):
+                extra_fields = {
+                    k: evidence_view[k]
+                    for k in ("evidence_synthesis", "answer_context_page_delivery")
+                    if k in evidence_view
+                }
+                next_only_ids = (
+                    list(dict.fromkeys([*answer_only_ids, *attached_ids]))
+                    if answer_only_ids is not None else None
+                )
+                next_priority_ids = list(dict.fromkeys([
+                    *final_open_ids, *attached_ids, *_view_evidence_ids(evidence_view),
+                ]))
+                rebuilt_view = evidence_prompt_view(
+                    delivery_contexts if delivery_contexts is not None else contexts,
+                    max_chars=view_chars, only_ids=next_only_ids,
+                    priority_ids=next_priority_ids, **self._pool_kwargs(),
+                )
+                rebuilt_view.update(extra_fields)
+                rebuilt_ids = {r["evidence_id"] for r in rebuilt_view["evidence"]}
+                vision_images = [
+                    im for im in vision_images
+                    if (im.get("audit") or {}).get("evidence_id") in rebuilt_ids
+                ]
+                kept_delivery_ids = sorted(
+                    e for e in attached_ids if e in rebuilt_ids
+                )
+                delivery_trace_out = result.get("answer_context_page_delivery") or {}
+                delivery_trace_out["attached_delivery_evidence_ids"] = kept_delivery_ids
+                kept_pages = sorted({
+                    (im.get("audit") or {}).get("page_number")
+                    for im in vision_images
+                    if (im.get("audit") or {}).get("evidence_id") in kept_delivery_ids
+                    and (im.get("audit") or {}).get("source_type") == "page"
+                    and type((im.get("audit") or {}).get("page_number")) is int
+                })
+                delivery_trace_out["attached_delivery_pages"] = kept_pages
+                result["answer_context_page_delivery"] = delivery_trace_out
+                new_delivery_prompt = {
+                    **delivery_prompt, "attached_delivery_evidence_ids": kept_delivery_ids,
+                }
+                rebuilt_view["answer_context_page_delivery"] = new_delivery_prompt
+                evidence_view = rebuilt_view
+                delivery_prompt = new_delivery_prompt
+                result["answer_view_evidence_ids"] = _view_evidence_ids(evidence_view)
 
         answer: dict[str, Any] | None = None
         answer_error: Exception | None = None

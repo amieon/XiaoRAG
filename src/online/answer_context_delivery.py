@@ -5,14 +5,18 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Sequence
 
+from .context_views import _table_row_display_text, is_asset_card_row
+from .page_hints import cover_intent
 from .visual_count import visual_count_intent
 
 
 ANSWER_CONTEXT_DELIVERY_MODES = {
     "off", "conservative", "conservative_append", "conservative_append_all",
 }
+DELIVERY_PAGE_SELECTION_MODES = ("legacy", "candidate_pages")
 DELIVERY_SCHEMA = "answer-context-page-delivery.v1"
 # conservative_append：触发门槛与 conservative 相同，但只补尚未整页附上的页，只增不减地追加，
 # 允许最终整页总数达到该上限（off 臂 Final Open 本身仍按 max_pages=2 构建）。
@@ -252,6 +256,298 @@ def missing_page_candidates(
     return target_pages, page_ids
 
 
+_QUERY_STOPWORDS = frozenset({
+    "what", "which", "that", "with", "from", "this", "these", "those", "have", "were",
+    "does", "when", "where", "much", "many", "their", "they", "them", "into", "than",
+    "then", "about", "after", "before", "page", "pages", "document", "format", "answer",
+    "list", "name", "names", "give", "write", "please", "there", "more", "most", "less",
+    "who", "whom", "whose", "why", "how", "and", "the", "for", "are", "was", "will",
+    "would", "could", "should", "can", "may", "might", "shall", "been", "being", "has",
+    "had", "not", "all", "any", "each", "other", "according", "based", "following",
+    "shown", "show", "provided", "contain", "contains", "include", "includes",
+    "different", "between", "among", "compared", "compare", "largest", "smallest",
+    "highest", "lowest", "maximum", "minimum", "least", "int", "str", "float",
+    "table", "tables", "column", "columns", "row", "rows", "total", "number", "value",
+})
+# 句首大写常见词不当作专有名词加权，避免把 "Among"/"Write" 当实体
+_SENTENCE_START_NON_PROPER = frozenset({
+    "what", "which", "when", "where", "who", "whom", "whose", "why", "how",
+    "among", "in", "on", "at", "for", "from", "to", "by", "with", "without",
+    "according", "based", "write", "answer", "list", "give", "compare", "compared",
+    "does", "do", "did", "is", "are", "was", "were", "can", "could", "would", "should",
+    "may", "might", "find", "identify", "calculate", "compute", "name", "state",
+})
+_DOT_LEADER_RE = re.compile(r"\.{4,}")
+
+
+def _delivery_row_text_parts(row: Mapping[str, Any]) -> tuple[str, str]:
+    """返回 (正文/表格主体文本, 章节定位文本 context_prefix+title_path)。
+
+    table_row 行的 body_text/search_text 在上下文里常为空，单元格真实内容在 table_row.cells，
+    必须经 _table_row_display_text 渲染后才能被实体词与数值匹配看到。
+    """
+    body = row.get("body_text") or row.get("search_text") or ""
+    if row.get("record_type") == "table_row" and isinstance(row.get("table_row"), Mapping):
+        ttext = _table_row_display_text(row["table_row"])
+        body = f"{body}\n{ttext}".strip() if body else ttext
+    prefix_parts = [
+        row.get("context_prefix") or "",
+        " ".join(t for t in (row.get("title_path") or []) if isinstance(t, str)),
+    ]
+    prefix = " ".join(p for p in prefix_parts if p).strip()
+    return body, prefix
+
+
+def _table_unit_key(row: Mapping[str, Any]) -> str | None:
+    """提取同一物理表格的 family 前缀（形如 ...:table:<block_id>），用于跨页续表合并。"""
+    if row.get("record_type") != "table_row":
+        return None
+    uid = str(row.get("unit_id") or "")
+    if ":row" in uid:
+        return uid.split(":row", 1)[0]
+    return None
+
+
+def plan_candidate_delivery_pages(
+    contexts: Sequence[Mapping[str, Any]], evidence_view: Mapping[str, Any],
+    reviews: Sequence[Mapping[str, Any]], question: str,
+    current_images: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """candidate_pages 模式选页计划（纯函数，不读文件/不调模型）。
+
+    优先级原则（面向全部传入上下文行，含调用方并入的“已接受但预算外溢”行）：
+    - 第 0 梯队：明确封面意图时直接指定物理封面页 1（即使页 1 在索引里 0 单元，用同文档合法证据做锚点）；
+    - 第 1 梯队：非卡片正文/表格行的实体、短语与章节匹配页（目录点线行降权；表格问题加权真实 table_row；
+      同一 table family 跨页续表页紧随主表页，避免只给半张表）；
+    - 第 2 梯队：审稿 answer_evidence_ids / open_evidence_ids 中有非卡片正文的页（优先非卡片锚点）；
+    - 第 3 梯队：审稿点名但仅有卡片行的页（Final Open 往往已给过这些页的裁剪图，因此放最后而不是最前）；
+    - 第 4 梯队：当前基础视图非卡片页兜底。
+    每个返回项 {key:(doc,page), anchor_eid, direct}；chat.py 负责保证非视图内的 anchor_eid 被补入最终视图。
+    """
+    all_rows: list[Mapping[str, Any]] = []
+    seen_eids: set[str] = set()
+    row_by_eid: dict[str, Mapping[str, Any]] = {}
+    for context in contexts:
+        for row in context.get("evidence") or []:
+            if not isinstance(row, Mapping):
+                continue
+            eid = row.get("evidence_id")
+            if isinstance(eid, str) and eid and eid not in seen_eids:
+                seen_eids.add(eid)
+                all_rows.append(row)
+                row_by_eid[eid] = row
+
+    visible_ids = {
+        r["evidence_id"] for r in (evidence_view.get("evidence") or [])
+        if isinstance(r, Mapping) and isinstance(r.get("evidence_id"), str)
+    }
+    have_pages = {
+        key for key in (
+            _page_key((im.get("audit") or {}).get("document_id"), (im.get("audit") or {}).get("page_number"))
+            for im in current_images if (im.get("audit") or {}).get("source_type") == "page"
+        ) if key is not None
+    }
+    crop_pages = {
+        key for key in (
+            _page_key((im.get("audit") or {}).get("document_id"), (im.get("audit") or {}).get("page_number"))
+            for im in current_images if (im.get("audit") or {}).get("source_type") == "crop"
+        ) if key is not None
+    }
+
+    id_pages: dict[str, list[tuple[str | None, int]]] = {}
+    page_anchors: dict[tuple[str | None, int], list[str]] = {}
+    doc_eids: dict[str | None, list[str]] = {}
+    doc_noncard_eids: dict[str | None, list[str]] = {}
+    for row in all_rows:
+        eid = row["evidence_id"]
+        doc = row.get("document_id")
+        doc_eids.setdefault(doc, []).append(eid)
+        if not is_asset_card_row(row):
+            doc_noncard_eids.setdefault(doc, []).append(eid)
+        keys: list[tuple[str | None, int]] = []
+        for ref in row.get("source_refs") or []:
+            if not isinstance(ref, Mapping):
+                continue
+            key = _page_key(doc, ref.get("page_number"))
+            if key is None:
+                continue
+            row_pages = row.get("page_numbers") or []
+            if isinstance(row_pages, list) and row_pages and key[1] not in row_pages:
+                continue
+            if key not in keys:
+                keys.append(key)
+        if not keys:
+            for p in row.get("page_numbers") or []:
+                key = _page_key(doc, p)
+                if key is not None and key not in keys:
+                    keys.append(key)
+        id_pages[eid] = keys
+        for key in keys:
+            page_anchors.setdefault(key, []).append(eid)
+
+    def best_page_anchor(key: tuple[str | None, int], fallback_eids: Sequence[str]) -> str | None:
+        cands = page_anchors.get(key) or list(fallback_eids)
+
+        def rank(eid: str) -> tuple[int, int, int]:
+            row = row_by_eid.get(eid) or {}
+            return (
+                0 if not is_asset_card_row(row) else 1,
+                0 if eid in visible_ids else 1,
+                0 if (row.get("body_text") or "") else 1,
+            )
+
+        return sorted(cands, key=rank)[0] if cands else None
+
+    def has_non_card(key: tuple[str | None, int]) -> bool:
+        return any(
+            not is_asset_card_row(row_by_eid.get(e) or {})
+            for e in (page_anchors.get(key) or [])
+        )
+
+    ordered: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str | None, int]] = set(have_pages)
+
+    def push(key: tuple[str | None, int] | None, anchor: str | None, direct: bool) -> None:
+        if key is None or anchor is None or key in seen_keys or key[0] is None:
+            return
+        seen_keys.add(key)
+        ordered.append({"key": key, "anchor_eid": anchor, "direct": bool(direct)})
+
+    # 第 0 梯队：封面页直取
+    if cover_intent(question):
+        for doc in doc_eids:
+            key = (doc, 1)
+            anchor = (
+                next((e for e in doc_noncard_eids.get(doc, []) if e in visible_ids), None)
+                or next((e for e in doc_eids[doc] if e in visible_ids), None)
+                or (doc_noncard_eids.get(doc) or doc_eids[doc])[0]
+            )
+            push(key, anchor, True)
+
+    # 第 1 梯队：非卡片正文/表格行的实体、短语、章节匹配
+    q = question or ""
+    phrases: list[str] = []
+    for m in re.findall(r"[\"'“”]([^\"'“”]{3,60})[\"'“”]", q):
+        phrases.append(m.strip())
+    for m in re.findall(r"\b[A-Z][A-Za-z0-9&-]*(?:\s+[A-Z][A-Za-z0-9&-]*)+\b", q):
+        if not all(w.lower() in _QUERY_STOPWORDS for w in m.split()):
+            if m not in phrases:
+                phrases.append(m)
+
+    proper_list: list[str] = []
+    content_set: list[str] = []
+    for m in re.finditer(r"\b[A-Za-z][A-Za-z0-9-]*\b", q):
+        tok = m.group(0)
+        low = tok.lower()
+        if low in _QUERY_STOPWORDS or len(low) < 2:
+            continue
+        before = q[: m.start()].rstrip()
+        at_sentence_start = (not before) or before[-1] in ".?!:"
+        is_proper = tok.isupper() or (
+            tok[0].isupper() and not (at_sentence_start and low in _SENTENCE_START_NON_PROPER)
+        )
+        if is_proper and len(low) >= 2:
+            if tok not in proper_list:
+                proper_list.append(tok)
+        elif len(low) >= 4 and low not in content_set:
+            content_set.append(low)
+    proper_lows = {t.lower() for t in proper_list}
+    content_tokens = [t for t in content_set if t not in proper_lows]
+    is_table_question = bool(re.search(r"\b(table|tables|column|columns|row|rows)\b", q, re.IGNORECASE))
+
+    page_row_scores: dict[tuple[str | None, int], list[tuple[float, str, str | None]]] = {}
+    tkey_pages: dict[tuple[str, str | None], list[tuple[tuple[str | None, int], str]]] = {}
+    for row in all_rows:
+        if is_asset_card_row(row):
+            continue
+        body, prefix = _delivery_row_text_parts(row)
+        body_low, prefix_low = body.lower(), prefix.lower()
+        score = 0.0
+        for ph in phrases:
+            pl = ph.lower()
+            if pl and pl in body_low:
+                score += 10.0
+                if ph in body:
+                    score += 3.0
+        for tok in proper_list:
+            if tok in body:
+                score += 4.0
+            elif tok.lower() in body_low:
+                score += 1.5
+            if tok in prefix:
+                score += 1.5
+        for tok in content_tokens:
+            if tok in prefix_low:
+                score += 2.0
+            if tok in body_low:
+                score += 1.2
+        if is_table_question and row.get("record_type") == "table_row":
+            score += 4.0 if score > 0 else 2.5
+        if _DOT_LEADER_RE.search(body):
+            score *= 0.2
+        if row.get("record_type") != "table_row" and len(body.strip()) < 30:
+            score *= 0.3
+        eid = row["evidence_id"]
+        tkey = _table_unit_key(row)
+        for key in id_pages.get(eid) or []:
+            if tkey is not None:
+                tkey_pages.setdefault((tkey, key[0]), [])
+                if (key, eid) not in tkey_pages[(tkey, key[0])]:
+                    tkey_pages[(tkey, key[0])].append((key, eid))
+            if score <= 0:
+                continue
+            page_row_scores.setdefault(key, []).append((score, eid, tkey))
+
+    page_agg: list[tuple[float, tuple[str | None, int], str, set[str]]] = []
+    for key, items in page_row_scores.items():
+        items_sorted = sorted(items, key=lambda x: -x[0])
+        top4 = items_sorted[:4]
+        agg_score = top4[0][0] + 0.35 * sum(x[0] for x in top4[1:])
+        anchor_eid = top4[0][1]
+        top_score = top4[0][0]
+        tkeys = {
+            x[2] for x in items_sorted
+            if x[2] is not None and x[0] >= max(2.0, top_score * 0.4)
+        }
+        page_agg.append((agg_score, key, anchor_eid, tkeys))
+    page_agg.sort(key=lambda x: (-x[0], 1 if x[1] in crop_pages else 0, str(x[1])))
+
+    for _, key, anchor_eid, tkeys in page_agg:
+        push(key, anchor_eid, False)
+        # 同一张跨页表的续表页紧随主表页，避免只给半张表
+        for tk in sorted(tkeys):
+            siblings = tkey_pages.get((tk, key[0]), [])
+            sibling_pages = sorted({s_key for s_key, _ in siblings if s_key != key}, key=lambda k: k[1])
+            for s_key in sibling_pages:
+                s_eids = [eid for sk, eid in siblings if sk == s_key]
+                s_anchor = best_page_anchor(s_key, s_eids)
+                push(s_key, s_anchor, False)
+
+    # 第 2 梯队：审稿点名的非卡片页
+    for field in ("answer_evidence_ids", "open_evidence_ids"):
+        for review in reviews:
+            for eid in review.get(field) or []:
+                for key in id_pages.get(eid) or []:
+                    if has_non_card(key):
+                        push(key, best_page_anchor(key, [eid]), False)
+
+    # 第 3 梯队：审稿点名但仅有卡片行的页（放最后，避免空 caption 卡片挤占实体页名额）
+    for field in ("open_evidence_ids", "answer_evidence_ids"):
+        for review in reviews:
+            for eid in review.get(field) or []:
+                for key in id_pages.get(eid) or []:
+                    push(key, best_page_anchor(key, [eid]), False)
+
+    # 第 4 梯队：当前视图非卡片页兜底
+    for row in evidence_view.get("evidence") or []:
+        if not isinstance(row, Mapping) or is_asset_card_row(row):
+            continue
+        eid = row.get("evidence_id")
+        for key in id_pages.get(eid) or []:
+            push(key, best_page_anchor(key, [eid]), False)
+    return ordered
+
+
 def _build_single_eid_pages(
     contexts: Sequence[Mapping[str, Any]], eid: str, *, service: Any,
     asset_root: str, page_root: str | None,
@@ -278,6 +574,7 @@ def _apply_conservative_append(
     reviews: Sequence[Mapping[str, Any]], current_images: Sequence[Mapping[str, Any]],
     service: Any, asset_root: str, page_root: str | None, max_pages: int,
     trace: dict[str, Any], mode: str = "conservative_append",
+    question: str = "", selection_mode: str = "legacy",
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
     if int(max_pages) <= 0:
         # max_pages=0 是显式「不要整页图」，不能被保守下限悄悄抬回 4 页。
@@ -291,32 +588,71 @@ def _apply_conservative_append(
         (image.get("audit") or {}).get("source_type") == "page" for image in current_images
     )
     needed = max(0, page_cap - current_page_count)
-    target_keys, page_ids = missing_page_candidates(contexts, evidence_view, reviews, current_images)
-    trace["target_pages"] = [
-        {"document_id": document_id, "page_number": page} for document_id, page in target_keys
-    ]
-    if needed == 0 or not target_keys:
-        trace.update({
-            "status": "no_op",
-            "reason": "delivery_page_cap_already_full" if needed == 0 else "no_missing_target_pages",
-            "image_set_changed": False,
-        })
-        return list(current_images), trace, None
 
     eid_cache: dict[str, dict[int, dict[str, Any]]] = {}
     collected: list[dict[str, Any]] = []
-    for key in target_keys:
-        if len(collected) >= needed:
-            break
-        for eid in page_ids.get(key, []):
-            if eid not in eid_cache:
-                eid_cache[eid] = _build_single_eid_pages(
-                    contexts, eid, service=service, asset_root=asset_root, page_root=page_root,
+    if selection_mode == "candidate_pages":
+        from .vision import build_direct_page_image
+        plan = plan_candidate_delivery_pages(
+            contexts, evidence_view, reviews, question, current_images,
+        )
+        trace["selection_mode"] = selection_mode
+        trace["target_pages"] = [
+            {"document_id": item["key"][0], "page_number": item["key"][1]}
+            for item in plan[:max(needed, 1)]
+        ]
+        if needed == 0 or not plan:
+            trace.update({
+                "status": "no_op",
+                "reason": "delivery_page_cap_already_full" if needed == 0 else "no_missing_target_pages",
+                "image_set_changed": False,
+            })
+            return list(current_images), trace, None
+        for item in plan:
+            if len(collected) >= needed:
+                break
+            key = item["key"]
+            eid = item["anchor_eid"]
+            image = None
+            if not item["direct"]:
+                if eid not in eid_cache:
+                    eid_cache[eid] = _build_single_eid_pages(
+                        contexts, eid, service=service, asset_root=asset_root, page_root=page_root,
+                    )
+                image = eid_cache[eid].get(key)
+            if image is None:
+                image, _err = build_direct_page_image(
+                    contexts, key[0], key[1], eid, service=service,
+                    asset_root=asset_root, page_root=page_root,
                 )
-            image = eid_cache[eid].get(key)
             if image is not None:
                 collected.append(image)
+    else:
+        target_keys, page_ids = missing_page_candidates(
+            contexts, evidence_view, reviews, current_images,
+        )
+        trace["target_pages"] = [
+            {"document_id": document_id, "page_number": page} for document_id, page in target_keys
+        ]
+        if needed == 0 or not target_keys:
+            trace.update({
+                "status": "no_op",
+                "reason": "delivery_page_cap_already_full" if needed == 0 else "no_missing_target_pages",
+                "image_set_changed": False,
+            })
+            return list(current_images), trace, None
+        for key in target_keys:
+            if len(collected) >= needed:
                 break
+            for eid in page_ids.get(key, []):
+                if eid not in eid_cache:
+                    eid_cache[eid] = _build_single_eid_pages(
+                        contexts, eid, service=service, asset_root=asset_root, page_root=page_root,
+                    )
+                image = eid_cache[eid].get(key)
+                if image is not None:
+                    collected.append(image)
+                    break
 
     if not collected:
         trace.update({"status": "fallback", "reason": "no_new_delivery_pages_built"})
@@ -382,8 +718,11 @@ def apply_answer_context_delivery(
     evidence_view: Mapping[str, Any], reviews: Sequence[Mapping[str, Any]],
     current_images: Sequence[Mapping[str, Any]], service: Any, asset_root: str | None,
     page_root: str | None, max_crops: int, max_pages: int,
+    selection_mode: str = "legacy",
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
     """返回 (合并后的图片, trace, 给回答器的说明)；不修改输入列表。"""
+    if selection_mode not in DELIVERY_PAGE_SELECTION_MODES:
+        raise ValueError("delivery_page_selection_mode_invalid")
     gate = delivery_gate(question, reviews, mode=mode)
     trace: dict[str, Any] = {
         "schema_version": DELIVERY_SCHEMA, "status": "not_applicable", "reason": gate["reason"],
@@ -401,6 +740,7 @@ def apply_answer_context_delivery(
             contexts=contexts, evidence_view=evidence_view, reviews=reviews,
             current_images=current_images, service=service, asset_root=asset_root,
             page_root=page_root, max_pages=max_pages, trace=trace, mode=mode,
+            question=question, selection_mode=selection_mode,
         )
 
     visible_ids = {

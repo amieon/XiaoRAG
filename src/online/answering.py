@@ -137,6 +137,35 @@ def normalize_chat_answer_citations(
     return out
 
 
+# 评测契约 v2 补充段：仅在显式开启 --eval-contract-v2 且 --concise-answers 时追加，不进日常 ANSWER_SYSTEM_PROMPT。
+EVAL_ANSWER_CONTRACT_V2_EXTRA = (
+    "补充契约 v2（优先于前文冲突表述）："
+    "A）纯数字输出：数值、百分比以及两个百分比的差值（百分点）一律优先写纯数字（如写 35，不写 35 percentage points、"
+    "35 个百分点或带百分号的英文长句），禁止在数字后写 percentage points 等英文单词，保证纯数字可被直接解析。"
+    "B）短标签零加工：问术语、技术、名称、缩写或标签时只写原文核心短语本身，不加原文没有的后缀"
+    "（原文是 4G 就只写 4G，不写 4G connectivity），不写 Just after...、After approximately...、about... 等修饰从句"
+    "或括号补充估值；需要给出的就是答案本体本身，不把解释句接在答案主体里。"
+    "C）多并列项强制数组：题面要求 List、Enumerate、列出多个对象（章节名、图表标题、公司、课程、国家、页码等）"
+    "或答案确含两个及以上并列项时，答案主体必须写成 JSON 字符串数组字面量（如 [\"a\", \"b\"]），"
+    "每个元素只放原文短标签/短语/数字；页码列表在题面示例为 [\"p1\",\"p2\"] 时写 [\"p4\",\"p7\"] 形式短字符串，"
+    "优先按证据字段 printed_page_numbers（原文印刷页码）而非 page_numbers（物理页码）书写；"
+    "禁止把多个并列项揉成一段流程长散文或单个长句。"
+    "D）百分比与百分点口径忠于原文：若原文图表/表格给出的是百分比（%），题目询问差值、高多少、低多少或变化多少时，"
+    "按原文百分比的差值或数值直接作答（写纯数字如 35），在题面未明确要求按样本基数换算绝对人数时，"
+    "不要自行寻找样本基数换算成人数或四舍五入估算人数；问的是原文日期短语就按题面指定格式（如 YYYY-MM）写纯日期。"
+)
+
+
+# 开启 v2 评测契约时替代 CONDITION_FIDELITY_ANSWERER_EXTRA：去掉误杀百分比题的“强制人数换算”，改为按原文单位作答。
+CONDITION_FIDELITY_ANSWERER_EXTRA_V2 = (
+    "补充原则：1）用户明确指定的年份、期间、人群对象和机构/指标专名是硬条件：证据只有相邻年份、"
+    "其他人群或相近缩写实体时，不得当作笔误替代其数值作答；核对附带整页图后确认文档未提供该条件数据时，"
+    "直接如实说明文档没有提供所问条件的数据。2）百分比与人数口径以原文图表单位为准：若原文图表/表格给出的是"
+    "百分比（%）且题面未明确要求按样本基数换算绝对人数，直接按原文百分比作答，不要自行寻找样本基数换算成人数。"
+    "3）先给答案本体；整页图与 OCR 文字在表头、行列对齐、图注或数字上有出入时，以原页图为准。"
+)
+
+
 def validate_chat_answer(value: Any, *, allowed_evidence_ids: set[str]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError("chat_answer_requires_object")

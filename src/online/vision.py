@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
+import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -256,6 +257,59 @@ def build_final_open_images(
         "max_pages": max_pages,
     }
     return images, trace
+
+
+def build_direct_page_image(
+    contexts: Sequence[Mapping[str, Any]], document_id: str, page_number: int,
+    anchor_evidence_id: str, *, service: Any, asset_root: str | Path,
+    page_root: str | Path | None = None, max_file_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """按 (document_id, page_number) 直接编码整页原图（用于封面等索引 0 单元的页）。
+
+    安全约束：
+    - 锚点 evidence_id 必须来自已授权 TaskContext 中同一文档的真实证据行，图片 audit 复用该 evidence_id，
+      使回答器可以合法引用（该 ID 仍需由调用方确保在最终 evidence 视图中）；
+    - 相对路径只取同文档已有 source_refs 中 page_image_ref 的目录与文件名格式替换页码数字生成，
+      再经 resolve_asset_file 做受管目录解析与 _encoded_image 的大小/MIME/SHA-256 校验。
+    """
+    if type(page_number) is not int or page_number < 1:
+        return None, "direct_page_number_invalid"
+    anchor_row: Mapping[str, Any] | None = None
+    sample_ref: str | None = None
+    for context in contexts:
+        for row in (context.get("evidence") or []):
+            if not isinstance(row, Mapping) or row.get("document_id") != document_id:
+                continue
+            if sample_ref is None:
+                for ref in row.get("source_refs") or []:
+                    if isinstance(ref, Mapping) and isinstance(ref.get("page_image_ref"), str) and ref["page_image_ref"]:
+                        sample_ref = ref["page_image_ref"]
+                        break
+            if row.get("evidence_id") == anchor_evidence_id:
+                anchor_row = row
+    if anchor_row is None:
+        return None, "direct_page_anchor_not_in_context"
+    if sample_ref is None:
+        return None, "direct_page_image_ref_missing"
+    match = re.search(r"(\d+)(\.[^./\\]+)$", sample_ref)
+    if match:
+        digits = match.group(1)
+        relative = sample_ref[: match.start(1)] + str(page_number).zfill(len(digits)) + match.group(2)
+    else:
+        relative = f"pages/{page_number:04d}.png"
+    try:
+        page_roots = _page_roots(page_root)
+        if page_root is not None and document_id not in page_roots:
+            return None, "vision_page_document_root_missing"
+        resolved_root = page_roots[document_id] if page_root is not None else Path(asset_root)
+        path = resolve_asset_file(resolved_root, relative)
+        image, _audit_row = _encoded_image(
+            path, anchor_row, block_id=None, page_number=page_number,
+            source_type="page", max_file_bytes=max_file_bytes,
+        )
+        return image, None
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
 
 
 def validate_vision_images(images: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:

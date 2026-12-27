@@ -136,6 +136,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--asset-card-max-items", type=int, default=20)
     parser.add_argument("--asset-card-char-ratio", type=float, default=0.25)
     parser.add_argument(
+        "--page-hint-mode", choices=("hard", "soft_union"), default="hard",
+        help=(
+            "hard：页码线索硬过滤候选集（默认旧行为）；soft_union：不缩小语义检索集合，另按目标物理页与前 4 页窗口"
+            "直取非卡片正文单元注入（识别英文 second page 等序数），防页码位置词锁死跨页证据；默认 hard"
+        ),
+    )
+    parser.add_argument("--page-direct-max-units", type=int, default=24)
+    parser.add_argument(
+        "--delivery-page-mode", choices=("legacy", "candidate_pages"), default="legacy",
+        help=(
+            "整页交付选页方式：legacy 仅在被截断的最终视图内选页（默认）；candidate_pages 面向全部候选上下文"
+            "按封面直取/审稿 open/问题实体正文页选页并同步把锚点证据补入视图；默认 legacy"
+        ),
+    )
+    parser.add_argument(
+        "--eval-contract-v2", action="store_true",
+        help=(
+            "启用评测专用契约 v2（仅评测 concise_answers 下注入：百分点写纯数字禁 percentage points、短标签零后缀、"
+            "多并列项强制数组、审稿补检拆短查询；配合 condition_fidelity 时去除强制人数换算）；默认关闭"
+        ),
+    )
+    parser.add_argument(
         "--citation-repair", choices=("off", "id_sync"), default="off",
         help="id_sync：在严格校验前用纯代码对齐正文 [ev_...] 与 evidence_ids 数组，避免正确答案被占位句覆盖；默认 off",
     )
@@ -192,6 +214,10 @@ def _config(args: argparse.Namespace) -> dict:
         "asset_card_char_ratio": args.asset_card_char_ratio,
         "citation_repair": args.citation_repair,
         "promotion_gate": args.promotion_gate,
+        "page_hint_mode": args.page_hint_mode,
+        "page_direct_max_units": args.page_direct_max_units,
+        "delivery_page_mode": args.delivery_page_mode,
+        "eval_contract_v2": bool(args.eval_contract_v2),
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,

@@ -21,7 +21,9 @@ from hybrid_retrieval.reranking import rerank_rrf_hits
 
 from .conflicts import detect_conflicts
 from .context_views import EVIDENCE_POOL_MODES, is_asset_card_row
-from .page_hints import parse_page_hints
+from .page_hints import (
+    PAGE_HINT_MODES, cover_intent, parse_page_hints, parse_page_hints_extended,
+)
 from .planning import validate_query_plan
 
 
@@ -156,6 +158,9 @@ class EvidenceTaskService:
         self.session = next(iter(sessions.values()))
         # 页码线索是印刷页码，索引的 page_numbers 是物理页；偏移来自索引清单。
         self.page_number_offsets: dict[str, dict[str, int]] = {}
+        # 纯内存缓存：最近一次 build_task_context 所有已通过 _accept 门禁的证据（含 20k 预算外溢行）。
+        # 不写进 TaskContext JSON、不改变落盘 schema；仅供 candidate_pages 交付选页/锚点恢复按需读取。
+        self._last_accepted_evidence: dict[str, dict[str, Any]] = {}
         for source, item in sessions.items():
             manifest = getattr(item, "local_manifest", None)
             raw = manifest.get("page_number_offsets") if isinstance(manifest, Mapping) else None
@@ -219,9 +224,17 @@ class EvidenceTaskService:
         page_hint_filter = config.get("page_hint_filter", True)
         if type(page_hint_filter) is not bool:
             raise ValueError("routing_page_hint_filter_must_be_boolean")
+        page_hint_mode = config.get("page_hint_mode", "hard")
+        if page_hint_mode not in PAGE_HINT_MODES:
+            raise ValueError("routing_page_hint_mode_invalid")
+        page_direct_max_units = config.get("page_direct_max_units", 24)
+        if type(page_direct_max_units) is not int or not 1 <= page_direct_max_units <= 60:
+            raise ValueError("routing_page_direct_max_units_invalid")
         self.table_family_expansion = table_family
         self.table_family_max_rows = table_family_max_rows
         self.page_hint_filter = page_hint_filter
+        self.page_hint_mode = page_hint_mode
+        self.page_direct_max_units = page_direct_max_units
         inventory_scope = config.get("asset_inventory_scope", "always")
         if inventory_scope not in ASSET_INVENTORY_SCOPES:
             raise ValueError(
@@ -879,6 +892,25 @@ class EvidenceTaskService:
         # 印刷页码 = 物理页 + offset  =>  物理页 = 印刷页码 - offset
         return bool(pages & {hint - offset for hint in wanted if hint - offset >= 1})
 
+    def _page_direct_unit_ids(
+        self, source: str, allowed: set[str], target_pages: set[int],
+    ) -> list[str]:
+        """返回目标物理页上的非资产检索单元（按页码与 unit_id 确定性排序），供 soft_union 直取。
+
+        走 allowed（已授权组候选）且只取 retrieval-unit.v1 正文单元，后续仍逐一过 _accept 权限/质量门禁。
+        """
+        catalog = self.sessions[source].units_by_id
+        picked: list[tuple[int, str]] = []
+        for uid in allowed:
+            unit = catalog.get(uid)
+            if not isinstance(unit, Mapping) or unit.get("schema_version") != "retrieval-unit.v1":
+                continue
+            hit_pages = self._unit_pages(source, uid) & target_pages
+            if hit_pages:
+                picked.append((min(hit_pages), uid))
+        picked.sort()
+        return [uid for _, uid in picked][: self.page_direct_max_units]
+
     def _table_family_ids(self, source: str, hit: Mapping[str, Any]) -> list[str]:
         """同一张表的全部行记录 + 承载该表的父单元。
 
@@ -1111,12 +1143,31 @@ class EvidenceTaskService:
             if not allowed:
                 return
             for query in queries:
+                use_soft_page = self.page_hint_mode == "soft_union"
                 hints = (
-                    parse_page_hints(query)
+                    parse_page_hints_extended(query, include_ordinals=use_soft_page)
                     if (self.page_hint_filter and page_filter) else None
                 )
                 query_allowed = allowed
-                if hints:
+                soft_direct_pages: set[int] = set()
+                if hints and use_soft_page:
+                    # soft_union：页码只做“直接页单元注入 + 记录线索”，绝不用 filtered 缩小语义检索集合，
+                    # 避免题面 “map on Page 3” 把位于第 17 页的人口表/其他页证据硬排除。
+                    state["page_hints"] = hints
+                    offsets = {
+                        off for off in self.page_number_offsets.get(source, {}).values()
+                        if type(off) is int
+                    }
+                    phys_pages = {h for h in hints if h >= 1}
+                    for h in hints:
+                        for off in offsets:
+                            if h - off >= 1:
+                                phys_pages.add(h - off)
+                    # 前置页偏移与正文偏移不同（封面/空白页/书名页）：小页码或封面意图补查物理前 4 页窗口。
+                    if min(hints) <= 4 or cover_intent(query):
+                        phys_pages.update({1, 2, 3, 4})
+                    soft_direct_pages = phys_pages
+                elif hints:
                     filtered = {
                         unit_id for unit_id in allowed
                         if self._page_hint_matches(source, unit_id, hints)
@@ -1200,7 +1251,28 @@ class EvidenceTaskService:
                             item["unit_id"] for item in state["evidence"].values()
                         }:
                             state["evidence"][scan_evidence["evidence_id"]] = scan_evidence
-                state["attempts"].append({
+                page_direct_added = 0
+                if use_soft_page and soft_direct_pages and source == "knowledge_units":
+                    existing_uids = {item["unit_id"] for item in state["evidence"].values()}
+                    for direct_uid in self._page_direct_unit_ids(source, allowed, soft_direct_pages):
+                        if direct_uid in processed_unit_ids or direct_uid in existing_uids:
+                            continue
+                        direct_ev, direct_rej = self._accept(
+                            {
+                                "unit_id": direct_uid, "mode": "page_direct",
+                                "rank": 1, "score": 0.0,
+                            },
+                            allowed, source,
+                        )
+                        if direct_rej is not None:
+                            state["rejected"][direct_rej] += 1
+                            continue
+                        if direct_ev["unit_id"] not in existing_uids:
+                            state["evidence"][direct_ev["evidence_id"]] = direct_ev
+                            existing_uids.add(direct_ev["unit_id"])
+                            page_direct_added += 1
+
+                attempt_record = {
                     "round": round_no, "source": source, "scoped": scoped,
                     "query": query, "candidate_k": candidate_k, "hit_count": len(hits),
                     "page_hints": hints, "allowed_count": len(query_allowed),
@@ -1211,7 +1283,11 @@ class EvidenceTaskService:
                         "truncated": full_scan_truncated,
                     },
                     "accepted_new_count": len(state["evidence"]) - before,
-                })
+                }
+                if use_soft_page:
+                    attempt_record["soft_page_union"] = True
+                    attempt_record["page_direct_added"] = page_direct_added
+                state["attempts"].append(attempt_record)
                 state["refill_rounds"] = max(state["refill_rounds"], round_no)
                 if source not in state["sources_used"]:
                     state["sources_used"].append(source)
@@ -1349,6 +1425,7 @@ class EvidenceTaskService:
             for evidence_id, evidence in states[group["group_id"]]["evidence"].items():
                 evidence_by_id.setdefault(evidence_id, evidence)
                 group_ids_by_evidence.setdefault(evidence_id, set()).add(group["group_id"])
+        self._last_accepted_evidence = dict(evidence_by_id)
 
         retrieved_coverage = {
             group["group_id"]: self._covered(group, states[group["group_id"]]["evidence"].values())
@@ -1657,6 +1734,7 @@ class EvidenceTaskService:
                 "page_filter": {
                     "applied": state["page_filter_applied"],
                     "fallback_used": state["page_filter_fallback_used"],
+                    **({"mode": self.page_hint_mode} if self.page_hint_mode != "hard" else {}),
                 },
             })
 

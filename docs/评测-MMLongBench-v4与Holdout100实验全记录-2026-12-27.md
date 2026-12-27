@@ -1,8 +1,9 @@
 # MMLongBench-Doc 实验全记录与交接文档：v4 → 交付切片 → Holdout-100 首轮 A/B
 
 > **用途**：上下文压缩或换新会话后，**先读这一份文档**即可恢复全部关键上下文（实验数据、目录路径、git 状态、开关含义、踩坑记录、文献依据、用户红线、下一步计划）。
-> 记录时间：2026-12-27 03:10 之后。相关细粒度文档（可选读）：
-> - **v6fix 第一批纯代码修复实现与 0 API 回放验证（2026-12-27 下午已落地，src/ 改动在工作区未 commit，默认全 legacy 不影响旧行为）**：`docs/v6fix第一批纯代码修复与0API回放验证-2026-12-27.md`
+> 记录时间：2026-12-27 03:10 之后（2026-12-27 15:30 更新代码状态）。相关细粒度文档（可选读）：
+> - **【最新】v6fix 完整包（批次 1 + 选项 A）实现、0 API 验证数据与一键跑批命令**：`docs/v6fix完整包第二批实现与0API验证-2026-12-27.md`
+> - v6fix 第一批纯代码修复实现与 0 API 回放验证（已由用户提交进 `7ce356c`）：`docs/v6fix第一批纯代码修复与0API回放验证-2026-12-27.md`
 > - **38 道非满分题全面失因解剖（逐题翻原文+追代码行，0 API 离线核实）**：`docs/Holdout100-失分根因全面解剖-2026-12-27.md`
 > - 逐题复盘明细（14 道 A/B 变动题）：`docs/Holdout100-首轮AB结果逐题分析-2026-12-27.md`
 > - 方案与文献设计：`docs/Holdout100与v5改进包实验方案-2026-12-27.md`
@@ -12,8 +13,9 @@
 
 ## 0. 一页速览（TL;DR）
 
-- **当前代码状态（2026-12-27 下午 v6fix 第一批落地后）**：HEAD 仍为 `ea488a3`；工作区**新增了未 commit 的 v6fix 第一批 `src/` 代码改动**（`context_views.py`、`service.py`、`answering.py`、`chat.py`、`runner.py`、`scripts/eval/run_xiaorag.py`，全部带 `legacy`/`off` 默认开关），以及新增脚本 `scripts/eval/replay_evidence_views.py`、`scripts/eval/run_v6fix_exp116.py` 和 `tests/test_failure_rootcause_fixes.py`。压缩上下文后先跑 `git status --short` 复核；详见 `docs/v6fix第一批纯代码修复与0API回放验证-2026-12-27.md`。
-- **全量单测基线**：含 v6fix 第一批新增 17 项测试实测 **1028 passed, 1 skipped, 6 xfailed, 42 subtests passed**（原 HEAD `ea488a3` 基线为 1011 passed）。跑在线批期间不要改 `src/` 文件（`chat.py` 循环内有动态 import）。
+- **当前代码状态（2026-12-27 15:30 更新）**：HEAD 为 **`7ce356c`**（用户已提交批次 1 与失因解剖文档）。工作区现有**未 commit 的“选项 A”完整 v6 包改动**：新增 `--page-hint-mode soft_union`（序数页识别 + 前置页直取 + 取消位置页码硬封杀）、`--delivery-page-mode candidate_pages`（实体/跨页表选页 + 预算外溢已接受行恢复 + 封面直取 + 锚点同步入视图 + `printed_page_numbers` 透传）、`--eval-contract-v2`（去强制人数换算、百分点纯数字、短标签零后缀、多并列项数组、补检拆短且不带位置页硬过滤），全部默认 `hard`/`legacy`/`False` 可复现旧行为；付费在线验证**尚未跑**，跑批脚本为 `scripts/eval/run_v6fix_exp116.py`（默认 `--tag v6fix-full-exp116-v1` 只跑 v6fix 一臂复用 v4 基线 `overall_acc=54.49%`）。详见 `docs/v6fix完整包第二批实现与0API验证-2026-12-27.md`。压缩上下文后先跑 `git status --short` 复核。
+- **全量单测基线**：当前工作区（含选项 A 新增 11 项测试）实测 **1039 passed, 1 skipped, 6 xfailed, 42 subtests passed**（HEAD `7ce356c` 含批次 1 时为 1028 passed；最早 `ea488a3` 基线为 1011 passed）。跑在线批期间不要改 `src/` 文件（`chat.py` 循环内有动态 import）。
+- **v6fix 离线预验证关键数字（0 API，非在线模型得分）**：① 检索：Holdout `000237`/`000238` 在 `hard` 下完全没搜到金标物理页 3，`soft_union` 经 `page_direct` 把页 3 正文送进模型视图；`000240` 在 `hard` 下 0 条人口表行可见，`soft_union` 把地图页 11 和含 `1,862` 的页 17 表格行同时送进视图。② 选页交付回放（对照 Holdout B 非满分 ANS 33 题最终桌上整页）：金标页召回 `34/87 (39.08%) → 40/87 (45.98%)`，金标页全在桌面的题数 `13/33 → 16/33`（`000312` 桌上页从 `[1,4,5,6]` 变 `[31,32,33,38]`，`000480` 封面页 1 上桌，`000994` 页 22 上桌）。③ 官方 `eval_score` 静态验算：纯数字 `35`/`29`/`19` 对 `'35%'`/`'29%'`/`'19%'`(`Float`) 均 1.0，`percentage points` 写法 0 分；`4G connectivity` 对 `'4G'` 0 分、`about 150k` 对 `'150k'` 0 分；`000238` 官方金标字符串带单引号方括号 `"['combshj@unk.edu']"`，干净正确邮箱只得 0.7895 部分分（基准标注噪音，写论文误差分析用）。
 - **后续深度失因解剖（2026-12-27 下午补记，0 API）**：38 道非满分题已逐题翻原文、核 `task_contexts` 与最终 `answer_view` 行构成、追源码行号完成全面审计，详见 `docs/Holdout100-失分根因全面解剖-2026-12-27.md`。要点修正与深化：
   1. A/B 实际同时改了 **3 个 frozen 开关**（`condition_fidelity_prompt`、`answer_context_page_delivery` 从 `conservative_append`→`conservative_append_all`、`constraint_gate`），因此单臂净增益不能全部归给某一个开关；但 `000363` 可直接归到“how many people 必须换算人数”规则误伤（审稿已 `ready` 仍被降级拒答，金标本是 `29%`）。
   2. **`000240` 的主因不是“严格 grounding 拒答”，而是页码硬过滤 + 补检分组差异**：两臂第 0 轮都被 `Page 3` 硬过滤在物理页 {3,11}，而 `1890 | 1,862` 人口表在**第 17 页**；A 补检发了 2 个 `new_evidence_groups`（第 2 组无页过滤）拿到 p17 答对，B 补检只有 1 组且保留 `page 3` 触发 `page_hints=[3]`，两轮锁死在同一批 7 条单元。

@@ -364,6 +364,25 @@ CONDITION_FIDELITY_REVIEWER_EXTRA = (
 )
 
 
+CONDITION_FIDELITY_REVIEWER_EXTRA_V2 = (
+    "补充硬条件核对：问题明确写出的年份/期间、人群对象（如年龄组、特定身份）和机构/平台/指标专名"
+    "（含英文缩写）不可擅改。若现有证据只覆盖相邻年份、不同人群或相近缩写实体，不得把差异当“笔误”"
+    "替用户换条件后判 ready；应判 need_more 并保留这些数据硬条件词；若已补检仍只有替代口径，则判 impossible "
+    "并在 reason 写明仅找到哪些替代条件。注意：题面中的页码（如 map on Page 3 的 Page 3）常只是图/表的位置参照，"
+    "不是数据取值条件，允许跨页检索关联表格或数值所在页。只有措辞本身指代多义且一种读法明显最自然时，才按最自然口径判 ready。"
+)
+
+REVIEWER_REFILL_QUERY_V2_EXTRA = (
+    "补充补检改写规则（need_more 时遵守）："
+    "1）把缺口拆成 2~4 个简短、各自只查一个事实的 new_evidence_groups 并行子查询（每个 query 尽量控制在 5~18 个英文词"
+    "或短中文关键词组合，聚焦专名/指标/年份/图表名），不要写堆砌整题背景的长复合句；"
+    "2）不要把定位图片/地图/章节位置的页码数字（如 page 3、page 6）当作数据所在页的硬过滤条件写进每个补检 query，"
+    "数据表/人口/数值可能在其他页，独立成组检索更容易命中。"
+    "3）条件忠实边界：题面中的页码（如 map on Page 3 的 Page 3）常只是图/表的位置参照，不是数据取值条件，"
+    "允许跨页检索关联表格或数值所在页；但题面明确写出的年份/期间、人群对象（如年龄组）和机构专名不可擅自替换成相邻年份或其他人群。"
+)
+
+
 class EvidenceReviewer:
     def __init__(
         self, client: OpenAICompatibleChatClient, *, max_tokens: int = 2400,

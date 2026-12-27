@@ -104,7 +104,7 @@ def _validate_pool_options(
         raise ValueError("asset_card_char_ratio_invalid")
 
 
-def _candidate_row(row: Mapping[str, Any]) -> dict[str, Any]:
+def _candidate_row(row: Mapping[str, Any], page_offset: int | None = None) -> dict[str, Any]:
     text = row.get("body_text") or row.get("search_text") or ""
     prefix = row.get("context_prefix") or ""
     prompt_refs, omitted_ref_count = _prompt_source_refs(row.get("source_refs"))
@@ -138,6 +138,12 @@ def _candidate_row(row: Mapping[str, Any]) -> dict[str, Any]:
     if row.get("record_type") == "table_row":
         candidate["table_row"] = deepcopy(row.get("table_row") or {})
         candidate["derivation"] = row.get("derivation")
+    pages = candidate.get("page_numbers")
+    if (
+        type(page_offset) is int and page_offset != 0 and isinstance(pages, list)
+        and all(type(p) is int for p in pages) and pages
+    ):
+        candidate["printed_page_numbers"] = [p + page_offset for p in pages]
     return candidate
 
 
@@ -146,6 +152,7 @@ def evidence_prompt_view(
     only_ids: Iterable[str] | None = None, priority_ids: Iterable[str] | None = None,
     pool_mode: str = "legacy", asset_card_max_items: int = 20,
     asset_card_char_ratio: float = 0.25,
+    page_offsets: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError("evidence_view_max_chars_must_be_positive_integer")
@@ -205,7 +212,11 @@ def evidence_prompt_view(
             return True
         if wanted is not None and evidence_id not in wanted:
             return False
-        candidate = _candidate_row(row)
+        offset = (
+            page_offsets.get(row.get("document_id"))
+            if isinstance(page_offsets, Mapping) else None
+        )
+        candidate = _candidate_row(row, page_offset=offset)
         # 真实预算记账：按最终发给模型的紧凑 JSON 字符数（含键名、标点与转义）计费。
         cost = len(json.dumps(model_evidence_row(candidate), ensure_ascii=False)) + 2
         if used + cost > char_limit:
@@ -394,6 +405,9 @@ def model_evidence_row(row: Mapping[str, Any]) -> dict[str, Any]:
     pages = row.get("page_numbers")
     if isinstance(pages, list) and pages:
         out["page_numbers"] = list(pages)
+    printed = row.get("printed_page_numbers")
+    if isinstance(printed, list) and printed and printed != pages:
+        out["printed_page_numbers"] = list(printed)
     title_path = row.get("title_path")
     if isinstance(title_path, list) and title_path:
         out["title_path"] = list(title_path)
@@ -427,6 +441,7 @@ def build_reviewer_answer_view(
     filter_mode: str = "strict", max_extra_items: int = 8,
     pool_mode: str = "legacy", asset_card_max_items: int = 20,
     asset_card_char_ratio: float = 0.25,
+    page_offsets: Mapping[str, int] | None = None,
 ) -> tuple[dict[str, Any], list[str] | None, int, dict[str, Any] | None, dict[str, Any]]:
     """构造最终回答器的证据视图（线上 chat.py 与离线回放共用同一实现）。
 
@@ -447,6 +462,7 @@ def build_reviewer_answer_view(
         "pool_mode": pool_mode,
         "asset_card_max_items": asset_card_max_items,
         "asset_card_char_ratio": asset_card_char_ratio,
+        "page_offsets": page_offsets,
     }
     evidence_view = evidence_prompt_view(contexts, max_chars=view_chars, **pool_kwargs)
     answer_only_ids: list[str] | None = None

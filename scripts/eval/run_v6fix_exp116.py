@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
-"""v6fix 第一批纯代码机制（视图分池 + 引用对齐 + 严格上浮门控）在 exp-116 开发集上的验证脚本。
+"""v6fix 完整验证包（批次 1 + 选项 A）在 exp-116 开发集上的一键验证脚本。
+
+完整 v6fix 默认开启的机制（全部有独立开关，基线/legacy 默认全部保持原行为）：
+- 批次 1：视图正文优先分池（--evidence-pool-mode content_first）、引用 ID 对齐（--citation-repair id_sync）、
+  严格视觉上浮门控（--promotion-gate strict_image_citation）；
+- 选项 A 页码与封面：页码线索软并集 + 前置页/目标页正文直取（--page-hint-mode soft_union --page-direct-max-units N）；
+- 选项 A 页图交付：按审稿 open IDs / 问题实体命中页 / 封面页 1 选真实候选页补图，并同步锚点证据进回答视图
+  （--delivery-page-mode candidate_pages），同时视图透传 printed_page_numbers 印刷页码；
+- 选项 A 评测契约 v2（仅评测 prompt，不动日常对话 prompt，绝不读金标 answer_spec）：--eval-contract-v2
+  （去强制人数换算、百分点写纯数字、短标签零后缀、多并列项强制数组、补检拆短并行子查询且不写位置页码硬条件）。
 
 特点：
 - 复用 scripts/eval/run_v4_full116.py 已验证的检索/视觉/评分参数，保证除指定开关外与 v4 基线一致；
@@ -28,19 +37,28 @@ from run_v4_full116 import (  # noqa: E402
     build_run_args, is_main_run_completed, preflight, _run_step,
 )
 
-# 本批新增的 5 个 frozen 配置键（旧 manifest 没有这些键时，默认值等价于 legacy/off）
+# 本包新增的 frozen 配置键（旧 manifest 没有这些键时，默认值等价于 legacy/off/hard/False）
 NEW_FROZEN_DEFAULTS = {
     "evidence_pool_mode": "legacy",
     "asset_card_max_items": 20,
     "asset_card_char_ratio": 0.25,
     "citation_repair": "off",
     "promotion_gate": "legacy",
+    "page_hint_mode": "hard",
+    "page_direct_max_units": 24,
+    "delivery_page_mode": "legacy",
+    "eval_contract_v2": False,
+    # 老 v4 manifest 尚未记录这两个键时的语义默认值（False/off 与现默认完全一致）
+    "condition_fidelity_prompt": False,
+    "constraint_gate": "off",
 }
 
 
 def build_v6fix_run_args(
     base_args: list[str], *, evidence_pool_mode: str, citation_repair: str,
     promotion_gate: str, asset_card_max_items: int, asset_card_char_ratio: float,
+    page_hint_mode: str = "hard", page_direct_max_units: int = 24,
+    delivery_page_mode: str = "legacy", eval_contract_v2: bool = False,
 ) -> list[str]:
     extra = [
         "--evidence-pool-mode", evidence_pool_mode,
@@ -48,7 +66,12 @@ def build_v6fix_run_args(
         "--asset-card-char-ratio", str(asset_card_char_ratio),
         "--citation-repair", citation_repair,
         "--promotion-gate", promotion_gate,
+        "--page-hint-mode", page_hint_mode,
+        "--page-direct-max-units", str(page_direct_max_units),
+        "--delivery-page-mode", delivery_page_mode,
     ]
+    if eval_contract_v2:
+        extra.append("--eval-contract-v2")
     return [*base_args, *extra]
 
 
@@ -174,7 +197,7 @@ def _write_comparison(
         return f"{v * 100:.2f}%" if isinstance(v, (int, float)) else "-"
 
     lines = [
-        "# v6fix 第一批验证对比（exp-116 开发集）",
+        "# v6fix 完整包验证对比（exp-116 开发集）",
         "",
         f"- 口径：官方规则 + `{new_summary.get('protocol_meta', {}).get('extractor_model')}` 抽取器（非官方 GPT-4o 口径）。",
         f"- frozen 差异审计（忽略新增键的 legacy 默认值）：`{json.dumps(frozen_diff, ensure_ascii=False)}`",
@@ -215,7 +238,7 @@ def _write_comparison(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--tag", default="v6fix-batch1-exp116-v1")
+    ap.add_argument("--tag", default="v6fix-full-exp116-v1")
     ap.add_argument("--arm", choices=("v6fix", "base", "both"), default="v6fix",
                     help="默认只跑 v6fix 一臂复用现成 v4 基线；both 则用同代码新跑 base 与 v6fix 严格配对")
     ap.add_argument("--index", type=Path, default=Path("var/mmlong-exp-116-v4-hfix/unit-index"))
@@ -228,6 +251,11 @@ def main() -> int:
     ap.add_argument("--promotion-gate", choices=("legacy", "strict_image_citation"), default="strict_image_citation")
     ap.add_argument("--asset-card-max-items", type=int, default=20)
     ap.add_argument("--asset-card-char-ratio", type=float, default=0.25)
+    ap.add_argument("--page-hint-mode", choices=("hard", "soft_union"), default="soft_union")
+    ap.add_argument("--page-direct-max-units", type=int, default=24)
+    ap.add_argument("--delivery-page-mode", choices=("legacy", "candidate_pages"), default="candidate_pages")
+    ap.add_argument("--eval-contract-v2", action=argparse.BooleanOptionalAction, default=True,
+                    help="默认开启评测契约 v2；传 --no-eval-contract-v2 可单独关掉做消融")
     ap.add_argument("--model", default="deepseek-flash")
     ap.add_argument("--base-url", default="https://api.deepseek.com/v1")
     ap.add_argument("--extractor-model", default="deepseek-flash")
@@ -270,6 +298,10 @@ def main() -> int:
                 citation_repair=args.citation_repair, promotion_gate=args.promotion_gate,
                 asset_card_max_items=args.asset_card_max_items,
                 asset_card_char_ratio=args.asset_card_char_ratio,
+                page_hint_mode=args.page_hint_mode,
+                page_direct_max_units=args.page_direct_max_units,
+                delivery_page_mode=args.delivery_page_mode,
+                eval_contract_v2=args.eval_contract_v2,
             )
 
         if completed:
