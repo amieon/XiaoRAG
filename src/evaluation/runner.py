@@ -364,6 +364,7 @@ def _engine_for_task(
         review_handoff=config.get("review_handoff", "off"),
         review_self_consistency_gate=config.get("review_self_consistency_gate", "off"),
         ready_list_count_delivery=config.get("ready_list_count_delivery", "off"),
+        protect_full_scan_inventory=config.get("protect_full_scan_inventory", False),
     )
 
 

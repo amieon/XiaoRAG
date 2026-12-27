@@ -153,6 +153,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="on 时若清单/条目计数题审稿 ready 但未附任何图，窄触发只增不减补至多 2 页原图核对漏项；默认 off",
     )
     parser.add_argument(
+        "--protect-full-scan-inventory", choices=("off", "on"), default="off",
+        help="on 时保护 full_scan 全量资产清单不被 content_first 卡片配额/20 条上限截断；默认 off",
+    )
+    parser.add_argument(
         "--citation-repair", choices=("off", "id_sync"), default="off",
         help="id_sync：在严格校验前用纯代码对齐正文 [ev_...] 与 evidence_ids 数组，避免正确答案被占位句覆盖；默认 off",
     )
@@ -212,6 +216,7 @@ def _config(args: argparse.Namespace) -> dict:
         "review_self_consistency_gate": args.review_self_consistency_gate,
         "eval_contract_v3": bool(args.eval_contract_v3),
         "ready_list_count_delivery": args.ready_list_count_delivery,
+        "protect_full_scan_inventory": args.protect_full_scan_inventory == "on",
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,

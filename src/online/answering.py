@@ -258,14 +258,32 @@ class EvidenceAnswerer:
         handoff = evidence_view.get("review_handoff")
         handoff_prompt = ""
         if isinstance(handoff, Mapping) and str(handoff.get("note") or "").strip():
+            review_status = str(handoff.get("review_status") or "")
             handoff_prompt = (
                 "\nreview_handoff 是检索审稿环节对证据覆盖情况的核对备注（只是审稿意见，不是标准答案，也不是更权威的事实来源）。"
                 "审稿器只负责判断证据够不够，并不掌握最终作答口径：备注里若出现它自己推算的数值、百分比、差值或计算结论，"
                 "一律只当作定位线索，严禁直接照抄为答案；具体数值、单位与形式必须由你回到 evidence 原文与附图，按题面所问对象、人群、年份和口径独立核算。"
-                "若备注明确指出缺少题目要求的特定年份、人群、指标或机构主体，"
-                "而现有文字证据只有相邻年份、其他人群、其他指标或其他主体的替代数据，不得拿替代数据冒充原问答案；"
-                "若随附整页图中也未明确提供原问条件的数据，请用简短自然语言说明缺少哪项条件数据（句中不要夹带替代数值）并保持 status 为 partial。"
             )
+            if review_status == "need_more":
+                handoff_prompt += (
+                    "备注状态为 need_more 只代表审稿人希望继续补全或核对，不代表材料里没有答案。"
+                    "请结合 evidence 原文与随附图片独立判断：若原文或图中确有题目所问对象、年份/期间、人群与指标对应的数据，"
+                    "就直接按题面要求给出答案本体（数值或原文短语）与真实引用，不要因为审稿人追求完整枚举而把已知答案改写成“无法确定”；"
+                    "只有当你自己确认所问特定对象、年份、人群或指标本身在材料与附图中确实不存在"
+                    "（只有其他年份、其他型号、其他人群或相邻指标）时，才简短说明缺少哪项条件数据，且不得拿替代数据冒充原问答案。"
+                )
+            elif review_status == "impossible":
+                handoff_prompt += (
+                    "备注状态为 impossible 代表审稿人已核对并认为文档无法支撑作答。请最后核对一次原文与附图："
+                    "若确实找不到题目要求的特定对象、年份、人群或指标本身，answer 正文直接写简短拒答句说明未提供该项数据（不要写成数值答案），"
+                    "尤其不要因为题面问 how many 就把缺失信息当作计数 0（只有原文明确写出数值 0 时才可答 0）。"
+                )
+            else:
+                handoff_prompt += (
+                    "若备注明确指出缺少题目要求的特定年份、人群、指标或机构主体，"
+                    "而现有文字证据只有相邻年份、其他人群、其他指标或其他主体的替代数据，不得拿替代数据冒充原问答案；"
+                    "若随附整页图中也未明确提供原问条件的数据，请用简短自然语言说明缺少哪项条件数据（句中不要夹带替代数值）并保持 status 为 partial。"
+                )
         evidence_prompt = {
             key: value for key, value in model_evidence_view(evidence_view).items()
             if key != "answer_context_page_delivery"
@@ -281,15 +299,8 @@ class EvidenceAnswerer:
                 "review_status": handoff.get("review_status"),
                 "note": str(handoff["note"])[:1200],
             }
-        no_image_partial_prompt = ""
-        if answer_mode == "partial" and not images:
-            # 与状态门控对齐：无图 partial 轮次返回 answered 会被门控拒绝并记 error，
-            # 把约束写进 prompt，而不是让模型去猜门控口径。
-            no_image_partial_prompt = (
-                "\n本轮门控口径说明：answer_mode=partial 且未附带图片时，status 必须保持 partial"
-                "（本条优先于前文关于改为 answered 的通用说明）；"
-                "若核心问题仍缺关键证据，请简短说明具体缺少哪项证据，不要虚构已经完整作答。"
-            )
+        # 注：门控已改为「未放行上浮时降级运行时 status 为 partial 但保留 answer 原文」，不再因 status=answered 记 error，
+        # 因此不再注入“无图 partial 必须保持 partial/只写缺失项”的提示，避免诱导回答器把可答数值改写成拒答句。
         def _validate_candidate(value: Any) -> dict[str, Any]:
             self.last_raw_candidate = deepcopy(value) if isinstance(value, Mapping) else value
             candidate = (
@@ -302,7 +313,6 @@ class EvidenceAnswerer:
             self.client, system_prompt=(
                 self.system_prompt
                 + (VISION_IMAGE_COUNTING_PROMPT if images else "")
-                + no_image_partial_prompt
                 + delivery_prompt
                 + handoff_prompt
                 + ("\n" + self.output_instruction if self.output_instruction else "")

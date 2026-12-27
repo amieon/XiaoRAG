@@ -89,11 +89,40 @@ def is_asset_card_row(row: Mapping[str, Any]) -> bool:
     return row.get("full_scan_kind") == "asset_inventory"
 
 
+def is_full_scan_inventory_row(row: Mapping[str, Any]) -> bool:
+    """是否为 full_scan 通道枚举出的紧凑资产清单记录（每个视觉块一条，按页序完整枚举）。
+
+    这类行是 service 层为计数/枚举题专门拉取的全量清单，不应被普通检索卡片的
+    文本去重、条数上限与 25% 卡片配额截断（否则审稿会看到“只到第 20 页”的残缺清单）。
+    """
+    if not isinstance(row, Mapping):
+        return False
+    if row.get("full_scan_kind") == "asset_inventory":
+        return True
+    retrieval = row.get("retrieval")
+    return isinstance(retrieval, Mapping) and retrieval.get("full_scan_kind") == "asset_inventory"
+
+
+_FULL_SCAN_INVENTORY_CHAR_RATIO = 0.45
+
+
+def _full_scan_inventory_sort_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    pages = [p for p in (row.get("page_numbers") or []) if type(p) is int]
+    first_page = min(pages) if pages else 10**9
+    retrieval = row.get("retrieval") if isinstance(row.get("retrieval"), Mapping) else {}
+    rank = retrieval.get("full_scan_rank")
+    rank = rank if type(rank) is int else 10**9
+    return (first_page, rank, str(row.get("document_id") or ""), str(row.get("unit_id") or ""), str(row.get("evidence_id") or ""))
+
+
 def _validate_pool_options(
     pool_mode: str, asset_card_max_items: int, asset_card_char_ratio: float,
+    protect_full_scan_inventory: bool = False,
 ) -> None:
     if pool_mode not in EVIDENCE_POOL_MODES:
         raise ValueError("evidence_pool_mode_invalid")
+    if not isinstance(protect_full_scan_inventory, bool):
+        raise ValueError("protect_full_scan_inventory_must_be_bool")
     if type(asset_card_max_items) is not int or not 0 <= asset_card_max_items <= 500:
         raise ValueError("asset_card_max_items_invalid")
     if (
@@ -153,10 +182,11 @@ def evidence_prompt_view(
     pool_mode: str = "baseline", asset_card_max_items: int = 20,
     asset_card_char_ratio: float = 0.25,
     page_offsets: Mapping[str, int] | None = None,
+    protect_full_scan_inventory: bool = False,
 ) -> dict[str, Any]:
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError("evidence_view_max_chars_must_be_positive_integer")
-    _validate_pool_options(pool_mode, asset_card_max_items, asset_card_char_ratio)
+    _validate_pool_options(pool_mode, asset_card_max_items, asset_card_char_ratio, protect_full_scan_inventory)
     if only_ids is None:
         wanted: set[str] | None = None
     else:
@@ -242,7 +272,19 @@ def evidence_prompt_view(
             if eid in rows_by_id and eligible(rows_by_id[eid])
         ]
         prio_content = [r for r in prio_rows if not is_asset_card_row(r)]
-        prio_cards = [r for r in prio_rows if is_asset_card_row(r)]
+        if protect_full_scan_inventory:
+            prio_prot = [r for r in prio_rows if is_full_scan_inventory_row(r)]
+            prio_prot_ids = {
+                r["evidence_id"] for r in prio_prot if isinstance(r.get("evidence_id"), str)
+            }
+            prio_cards = [
+                r for r in prio_rows
+                if is_asset_card_row(r) and r.get("evidence_id") not in prio_prot_ids
+            ]
+        else:
+            prio_prot = []
+            prio_prot_ids = set()
+            prio_cards = [r for r in prio_rows if is_asset_card_row(r)]
 
         rest_rows: list[Mapping[str, Any]] = []
         seen_rest: set[str] = set()
@@ -266,31 +308,63 @@ def evidence_prompt_view(
                 break
             if not is_asset_card_row(r):
                 continue
+            if protect_full_scan_inventory and is_full_scan_inventory_row(r):
+                continue
             t = str(r.get("body_text") or r.get("search_text") or "")
             if t in seen_card_text:
                 continue
             seen_card_text.add(t)
             cards_rest.append(r)
 
-        has_cards = bool(prio_cards or cards_rest)
-        card_quota = int(max_chars * float(asset_card_char_ratio)) if has_cards else 0
-        content_limit = max(1, max_chars - card_quota) if card_quota > 0 else max_chars
-        card_stage_limit = min(max_chars, content_limit + card_quota) if card_quota > 0 else max_chars
-
         # 1) 显式点名的正文与卡片在完整预算内优先落位。
-        for r in [*prio_content, *prio_cards]:
+        for r in [*prio_content, *prio_prot, *prio_cards]:
             try_add(r, max_chars)
-        # 2) 其余正文先用“正文保底额度”填充，给清单池留出配额。
-        for r in content_rest:
-            try_add(r, content_limit)
-        # 3) 去重限额后的清单卡片在清单配额内补入。
-        if card_quota > 0:
-            for r in cards_rest:
-                try_add(r, card_stage_limit)
-        # 4) 溢出回填：清单池没用完的预留空间，继续给还没进视图的正文使用（绝不浪费预算）。
-        for r in content_rest:
-            if r["evidence_id"] not in selected:
+
+        if protect_full_scan_inventory:
+            # 受保护的全量资产清单（full_scan asset_inventory）按物理页/full_scan_rank 顺序独立装填，
+            # 不做跨行文本去重、不受 asset_card_max_items 与 25% 卡片配额截断；预算单列，不抵扣正文额度。
+            prot_rows: dict[str, Mapping[str, Any]] = {}
+            for r in rest_rows:
+                if is_full_scan_inventory_row(r):
+                    prot_rows.setdefault(r["evidence_id"], r)
+            prot_rest = sorted(
+                (r for eid, r in prot_rows.items() if eid not in prio_prot_ids),
+                key=_full_scan_inventory_sort_key,
+            )
+            inv_budget = int(max_chars * _FULL_SCAN_INVENTORY_CHAR_RATIO)
+            inv_used = 0
+            for r in prot_rest:
+                eid = r["evidence_id"]
+                if eid in selected:
+                    continue
+                offset = page_offsets.get(r.get("document_id")) if isinstance(page_offsets, Mapping) else None
+                cand = _candidate_row(r, page_offset=offset)
+                cost = len(json.dumps(model_evidence_row(cand), ensure_ascii=False)) + 2
+                if inv_used + cost > inv_budget:
+                    continue
+                if try_add(r, max_chars):
+                    inv_used += cost
+            # 非卡片正文优先吃剩余空间，普通非点名卡片最后只填真正的剩余预算。
+            for r in content_rest:
                 try_add(r, max_chars)
+            for r in cards_rest:
+                try_add(r, max_chars)
+        else:
+            has_cards = bool(prio_cards or cards_rest)
+            card_quota = int(max_chars * float(asset_card_char_ratio)) if has_cards else 0
+            content_limit = max(1, max_chars - card_quota) if card_quota > 0 else max_chars
+            card_stage_limit = min(max_chars, content_limit + card_quota) if card_quota > 0 else max_chars
+            # 2) 其余正文先用“正文保底额度”填充，给清单池留出配额。
+            for r in content_rest:
+                try_add(r, content_limit)
+            # 3) 去重限额后的清单卡片在清单配额内补入。
+            if card_quota > 0:
+                for r in cards_rest:
+                    try_add(r, card_stage_limit)
+            # 4) 溢出回填：清单池没用完的预留空间，继续给还没进视图的正文使用（绝不浪费预算）。
+            for r in content_rest:
+                if r["evidence_id"] not in selected:
+                    try_add(r, max_chars)
         omitted.update(eid for eid in rows_by_id if eid not in selected)
     return {
         "evidence_source": evidence_source,
@@ -443,6 +517,7 @@ def build_reviewer_answer_view(
     asset_card_char_ratio: float = 0.25,
     page_offsets: Mapping[str, int] | None = None,
     extra_priority_ids: Iterable[str] | None = None,
+    protect_full_scan_inventory: bool = False,
 ) -> tuple[dict[str, Any], list[str] | None, int, dict[str, Any] | None, dict[str, Any]]:
     """构造最终回答器的证据视图（线上 chat.py 与离线回放共用同一实现）。
 
@@ -457,13 +532,14 @@ def build_reviewer_answer_view(
         raise ValueError("answer_view_filter_mode_invalid")
     if type(max_extra_items) is not int or not 0 <= max_extra_items <= 50:
         raise ValueError("answer_view_filter_max_extra_invalid")
-    _validate_pool_options(pool_mode, asset_card_max_items, asset_card_char_ratio)
+    _validate_pool_options(pool_mode, asset_card_max_items, asset_card_char_ratio, protect_full_scan_inventory)
 
     pool_kwargs = {
         "pool_mode": pool_mode,
         "asset_card_max_items": asset_card_max_items,
         "asset_card_char_ratio": asset_card_char_ratio,
         "page_offsets": page_offsets,
+        "protect_full_scan_inventory": protect_full_scan_inventory,
     }
     # 额外优先证据（如题面显式页范围内的资产卡片）：排在点名与 Final Open 之后，
     # 进入 priority 集合从而豁免非点名卡片按文本去重与条数上限，但仍受 only_ids 白名单约束。

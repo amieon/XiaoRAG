@@ -367,6 +367,10 @@ REVIEWER_REFILL_QUERY_V2_EXTRA = (
     "（除非原文明确写出 0，或题面问的就是该清单内某类条目的个数）；比较/求差时若其中一方实体未出现，"
     "判 need_more（补检后仍无则 impossible），不得拿相邻列其他实体（如把 Airbus 当 Boeing）的数值代入计算。"
     "题面问某页的图或图标题时，若该页只有章节文字或标题、没有对应图或图题，不得拿章节标题或其他页标题顶替判 ready。"
+    "5）全量资产清单与页码口径：retrieval_mode=full_scan 且 full_scan_kind=asset_inventory 的 asset inventory 记录"
+    "是对当前文档索引内全部资产的完整枚举，其 text 中的 page N 与 page_numbers 均为 PDF 物理页码；"
+    "目录（Table of Contents）里的页码数字常是原书印刷页码。节选/分册 PDF 的物理页数可能远小于目录印刷页码，"
+    "判“清单缺页”前须先核对是否混用了两套页码口径，不得仅因目录印刷页码大于资产清单最大物理页码就认定清单缺页而判 need_more。"
 )
 
 

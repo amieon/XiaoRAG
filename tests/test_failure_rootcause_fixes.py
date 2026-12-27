@@ -482,9 +482,10 @@ def test_engine_rejected_promotion_keeps_candidate_audit():
         max_replan_rounds=0, promotion_gate="baseline",
     )
     res = engine.run_turn("问题", {})
-    # 无图情况下 partial 不可上浮 answered：保持拦截，同时保留被拦截原答供离线审计
+    # 无图情况下 partial 不上浮 answered：运行状态保持 partial，但保留模型候选答案文本且不置 error
     assert res["status"] == "partial"
-    assert "chat_answer_status_does_not_match_runtime_mode" in res["error"]
+    assert res.get("error") is None
+    assert res["answer"] == ans["answer"]
     assert res["rejected_promotion_candidate"] == ans
     assert res["promotion_gate_trace"]["promoted_by_vision"] is False
 

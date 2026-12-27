@@ -144,6 +144,8 @@ def test_build_holdout_run_args_arm_isolation_and_sign_test():
     assert improved[improved.index("--review-self-consistency-gate") + 1] == "on"
     assert base[base.index("--ready-list-count-delivery") + 1] == "off"
     assert improved[improved.index("--ready-list-count-delivery") + 1] == "on"
+    assert base[base.index("--protect-full-scan-inventory") + 1] == "off"
+    assert improved[improved.index("--protect-full-scan-inventory") + 1] == "on"
     assert "--eval-contract-v3" in improved and "--eval-contract-v3" not in base
     assert "--eval-contract-v2" in improved and improved[-1] == "--resume"
 
@@ -152,7 +154,7 @@ def test_build_holdout_run_args_arm_isolation_and_sign_test():
         "--output-dir", "--evidence-pool-mode", "--citation-repair",
         "--promotion-gate", "--page-hint-mode", "--page-direct-max-units",
         "--delivery-page-mode", "--review-handoff", "--review-self-consistency-gate",
-        "--ready-list-count-delivery",
+        "--ready-list-count-delivery", "--protect-full-scan-inventory",
     }
 
     def pairs_of(argv):

@@ -59,6 +59,7 @@ NEW_FROZEN_DEFAULTS = {
     "review_self_consistency_gate": "off",
     "eval_contract_v3": False,
     "ready_list_count_delivery": "off",
+    "protect_full_scan_inventory": False,
 }
 
 
@@ -77,6 +78,7 @@ def build_v6fix_run_args(
     delivery_page_mode: str = "baseline", eval_contract_v2: bool = False,
     review_handoff: str = "off", review_self_consistency_gate: str = "off",
     eval_contract_v3: bool = False, ready_list_count_delivery: str = "off",
+    protect_full_scan_inventory: str = "off",
 ) -> list[str]:
     extra = [
         "--evidence-pool-mode", evidence_pool_mode,
@@ -90,6 +92,7 @@ def build_v6fix_run_args(
         "--review-handoff", review_handoff,
         "--review-self-consistency-gate", review_self_consistency_gate,
         "--ready-list-count-delivery", ready_list_count_delivery,
+        "--protect-full-scan-inventory", protect_full_scan_inventory,
     ]
     if eval_contract_v2:
         extra.append("--eval-contract-v2")
@@ -288,6 +291,8 @@ def main() -> int:
                     help="默认开启评测契约 v3；传 --no-eval-contract-v3 复现纯 v6.2 契约做消融")
     ap.add_argument("--ready-list-count-delivery", choices=("off", "on"), default="on",
                     help="默认开启零附图清单计数窄补图；传 --ready-list-count-delivery off 关闭做消融")
+    ap.add_argument("--protect-full-scan-inventory", choices=("off", "on"), default="on",
+                    help="默认保护 full_scan 全量资产清单不被卡片配额截断；传 --protect-full-scan-inventory off 关闭做消融")
     ap.add_argument("--review-self-consistency-gate", choices=("off", "on"), default="on",
                     help="默认开启审稿自证冲突护栏（v6.3）；传 --review-self-consistency-gate off 复现纯 v6.2 对照/消融")
     ap.add_argument("--review-handoff", choices=("off", "on"), default="on",
@@ -342,6 +347,7 @@ def main() -> int:
                 review_self_consistency_gate=args.review_self_consistency_gate,
                 eval_contract_v3=args.eval_contract_v3,
                 ready_list_count_delivery=args.ready_list_count_delivery,
+                protect_full_scan_inventory=args.protect_full_scan_inventory,
             )
 
         if completed:

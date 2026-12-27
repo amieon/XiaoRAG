@@ -542,8 +542,9 @@ def test_answerer_correction_and_runtime_answer_mode_gate():
         StubReviewer(review("impossible")), StubAnswerer(wrong_mode),
     )
     result = engine.run_turn("问题", {})
-    assert result["status"] == "partial" and "status_does_not_match" in result["error"]
-    assert result["evidence_ids"] == []
+    assert result["status"] == "partial" and result.get("error") is None
+    assert result["answer"] == "确定回答 [ev_a]"
+    assert result["evidence_ids"] == ["ev_a"]
 
 
 def test_answerer_final_open_prompt_allows_resolved_partial_answer():

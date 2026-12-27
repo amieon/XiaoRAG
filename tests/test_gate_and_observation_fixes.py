@@ -337,11 +337,12 @@ def test_retry_gate_uses_images_actually_sent(monkeypatch):
     assert answerer.calls[0]["images"] and answerer.calls[1]["images"] == []
     assert result.get("answer_promoted_from_partial") is not True
     assert result["status"] == "partial"
-    assert result.get("error") == "chat_answer_status_does_not_match_runtime_mode"
+    assert result.get("error") is None
+    assert result["answer"].startswith("answer [")
 
 
 # ---------------------------------------------------------------- 必修 9
-def test_no_image_partial_round_prompt_matches_the_gate(monkeypatch):
+def test_no_image_partial_round_prompt_does_not_force_partial_refusal(monkeypatch):
     import online.answering as answering_module
 
     captured = {}
@@ -362,7 +363,7 @@ def test_no_image_partial_round_prompt_matches_the_gate(monkeypatch):
     view = {"evidence": [{"evidence_id": "ev_a", "text": "x", "record_type": "fact"}]}
 
     answerer.answer("q", view, answer_mode="partial", gaps=[], budget=object())
-    assert "status 必须保持 partial" in captured["system"]
+    assert "status 必须保持 partial" not in captured["system"]
     assert captured["images"] == []
 
     answerer.answer(

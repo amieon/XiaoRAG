@@ -85,6 +85,7 @@ def build_holdout_run_args(
             "--review-handoff", "off",
             "--review-self-consistency-gate", "off",
             "--ready-list-count-delivery", "off",
+            "--protect-full-scan-inventory", "off",
         ])
     else:
         args.extend([
@@ -97,6 +98,7 @@ def build_holdout_run_args(
             "--review-handoff", "on",
             "--review-self-consistency-gate", "on",
             "--ready-list-count-delivery", "on",
+            "--protect-full-scan-inventory", "on",
             "--eval-contract-v3",
             "--eval-contract-v2",
         ])
@@ -357,7 +359,7 @@ def write_standalone_or_ab_report(
 
 
 def _run_single_arm(arm: str, *, args: argparse.Namespace, task_info: Mapping[str, Any]) -> int:
-    tag = args.tag or ("holdout-v4-baseline" if arm == "baseline" else "holdout-v63-improved")
+    tag = args.tag or ("holdout-v4-baseline" if arm == "baseline" else "holdout-v64-improved")
     run_dir = Path(f"outputs/eval/mmlong-{tag}-run")
     score_dir = Path(f"outputs/eval/mmlong-{tag}-score")
     official_dir = Path(f"outputs/eval/mmlong-{tag}-official-flash")
@@ -433,7 +435,7 @@ def main() -> int:
         "--arm", choices=("baseline", "improved", "both"), required=True,
         help="baseline=跑 v4 基线臂；improved=跑 v6.2 最优配置臂；both=依次跑两臂并自动输出配对检验报告",
     )
-    parser.add_argument("--tag", help="自定义实验标识（默认 holdout-v4-baseline / holdout-v63-improved，输出到 outputs/eval/mmlong-<tag>-*；不可与 --arm both 同用）")
+    parser.add_argument("--tag", help="自定义实验标识（默认 holdout-v4-baseline / holdout-v64-improved，输出到 outputs/eval/mmlong-<tag>-*；不可与 --arm both 同用）")
     parser.add_argument("--tasks", type=Path, default=Path("outputs/eval/mmlong-holdout100/tasks.jsonl"))
     parser.add_argument("--task-manifest", type=Path, default=Path("outputs/eval/mmlong-holdout100/manifest.json"))
     parser.add_argument("--index", type=Path, default=Path("var/mmlong-holdout100/unit-index"))

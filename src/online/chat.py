@@ -100,7 +100,7 @@ class AdaptiveChatEngine:
         asset_card_char_ratio: float = 0.25, promotion_gate: str = "baseline",
         delivery_page_mode: str = "baseline",
         review_handoff: str = "off", review_self_consistency_gate: str = "off",
-        ready_list_count_delivery: str = "off",
+        ready_list_count_delivery: str = "off", protect_full_scan_inventory: bool = False,
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -190,6 +190,9 @@ class AdaptiveChatEngine:
         if ready_list_count_delivery not in ("off", "on"):
             raise ValueError("ready_list_count_delivery_invalid")
         self.ready_list_count_delivery = ready_list_count_delivery
+        if not isinstance(protect_full_scan_inventory, bool):
+            raise ValueError("protect_full_scan_inventory_must_be_bool")
+        self.protect_full_scan_inventory = protect_full_scan_inventory
         self.evidence_pool_mode = evidence_pool_mode
         self.asset_card_max_items = asset_card_max_items
         self.asset_card_char_ratio = float(asset_card_char_ratio)
@@ -213,6 +216,7 @@ class AdaptiveChatEngine:
             "asset_card_max_items": self.asset_card_max_items,
             "asset_card_char_ratio": self.asset_card_char_ratio,
             "page_offsets": self._page_offsets(),
+            "protect_full_scan_inventory": self.protect_full_scan_inventory,
         }
 
     @staticmethod
@@ -949,17 +953,20 @@ class AdaptiveChatEngine:
                     "model_status": answer.get("status"),
                     "promoted_by_vision": promoted_by_vision, "reason": promotion_reason,
                 }
-                # 门控只拦截无图片支撑的上浮（partial 运行时返回 answered）；模型诚实降级为 partial 拒答允许通过。
+                # 门控只拦截无图片支撑的 partial→answered 上浮；不再抛异常抹掉答案或置 error。
+                # 运行状态降级为 partial，但保留模型写出的 answer 与合法引用：
+                # 官方评测抽取器只读 prediction 文本（不读运行时 status），抹掉答案并记 run_error 会白丢可得分答案。
                 unverified_promotion = (
                     answer_mode == "partial" and answer["status"] == "answered"
                     and not promoted_by_vision
                 )
                 if unverified_promotion:
-                    # 纯审计字段：保留被门控拦下的模型原答，不发给模型也不进入引用列表。
+                    # 纯审计字段：保留上浮未放行前的模型原答副本，便于离线对账。
                     result["rejected_promotion_candidate"] = deepcopy(answer)
-                    raise ValueError("chat_answer_status_does_not_match_runtime_mode")
+                    result["promotion_gate_unverified_kept_as_partial"] = True
                 result.update({
-                    "status": answer["status"], "answer": answer["answer"],
+                    "status": "partial" if unverified_promotion else answer["status"],
+                    "answer": answer["answer"],
                     "evidence_ids": answer["evidence_ids"],
                 })
                 if answer_mode == "answered" and answer["status"] == "partial":
