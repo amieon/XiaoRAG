@@ -153,6 +153,8 @@ EVAL_ANSWER_CONTRACT_V2_EXTRA = (
     "D）百分比与百分点口径忠于原文：若原文图表/表格给出的是百分比（%），题目询问差值、高多少、低多少或变化多少时，"
     "按原文百分比的差值或数值直接作答（写纯数字如 35），在题面未明确要求按样本基数换算绝对人数时，"
     "不要自行寻找样本基数换算成人数或四舍五入估算人数；问的是原文日期短语就按题面指定格式（如 YYYY-MM）写纯日期。"
+    "E）数量写法：问数量（how many / 多少）时答案主体只写整数本身，数字后不接破折号、括号年份注释或解释句；"
+    "若原文枚举口径完整且可确认所问对象计数确为 0，直接写纯数字 0，不要写成“未提及/未给出数量”的陈述句。"
 )
 
 
@@ -258,6 +260,15 @@ class EvidenceAnswerer:
                 "它们用于核对原文与跨页信息，不是独立的新事实来源；只采用符合问题目标平台、期间、对象和指标的图内内容，"
                 "不要因附带整页而强行使用无关信息。答案仍只能引用当前 evidence 中真实存在的 evidence_id。"
             )
+        handoff = evidence_view.get("review_handoff")
+        handoff_prompt = ""
+        if isinstance(handoff, Mapping) and str(handoff.get("note") or "").strip():
+            handoff_prompt = (
+                "\nreview_handoff 是检索审稿环节对当前证据条件匹配情况的核对备注（属于审查意见而非新的原始事实，请结合原文证据与附图核对）。"
+                "请优先参考其中已核实的数值对应关系与计算口径；若备注明确指出缺少题目要求的特定年份、人群、指标或机构主体，"
+                "而现有文字证据只有相邻年份、其他人群、其他指标或其他主体的替代数据，不得拿替代数据冒充原问答案；"
+                "若随附整页图中也未明确提供原问条件的数据，请用简短自然语言说明缺少哪项条件数据（句中不要夹带替代数值）并保持 status 为 partial。"
+            )
         evidence_prompt = {
             key: value for key, value in model_evidence_view(evidence_view).items()
             if key not in {"evidence_synthesis", "answer_context_page_delivery"}
@@ -270,6 +281,11 @@ class EvidenceAnswerer:
             payload["evidence_synthesis"] = synthesis
         if delivery_prompt:
             payload["answer_context_page_delivery"] = delivery
+        if handoff_prompt:
+            payload["review_handoff"] = {
+                "review_status": handoff.get("review_status"),
+                "note": str(handoff["note"])[:1200],
+            }
         no_image_partial_prompt = ""
         if answer_mode == "partial" and not images:
             # 与状态门控对齐：无图 partial 轮次返回 answered 会被门控拒绝并记 error，
@@ -294,6 +310,7 @@ class EvidenceAnswerer:
                 + no_image_partial_prompt
                 + synthesis_prompt
                 + delivery_prompt
+                + handoff_prompt
                 + ("\n" + self.output_instruction if self.output_instruction else "")
                 + ("\n" + extra_instruction if extra_instruction else "")
             ),

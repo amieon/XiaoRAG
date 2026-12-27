@@ -11,7 +11,8 @@ from .context_views import (
     build_reviewer_answer_view, evidence_prompt_view,
 )
 from .conversation import ConversationSession, principal_scope_hash
-from .model_client import ModelBudgetExceeded, ModelCallBudget
+from .model_client import ModelBudgetExceeded, ModelCallBudget, complete_json
+from .page_hints import parse_page_hints_extended
 from .query_cleaning import (
     QUERY_CLEANING_SCHEMA,
     QueryRejectedError,
@@ -100,6 +101,7 @@ class AdaptiveChatEngine:
         evidence_pool_mode: str = "legacy", asset_card_max_items: int = 20,
         asset_card_char_ratio: float = 0.25, promotion_gate: str = "legacy",
         delivery_page_mode: str = "legacy",
+        review_handoff: str = "off", promotion_verify: str = "off",
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -196,6 +198,12 @@ class AdaptiveChatEngine:
             raise ValueError("promotion_gate_invalid")
         if delivery_page_mode not in DELIVERY_PAGE_SELECTION_MODES:
             raise ValueError("delivery_page_mode_invalid")
+        if review_handoff not in ("off", "on"):
+            raise ValueError("review_handoff_mode_invalid")
+        if promotion_verify not in ("off", "on"):
+            raise ValueError("promotion_verify_mode_invalid")
+        self.review_handoff = review_handoff
+        self.promotion_verify = promotion_verify
         self.evidence_pool_mode = evidence_pool_mode
         self.asset_card_max_items = asset_card_max_items
         self.asset_card_char_ratio = float(asset_card_char_ratio)
@@ -251,6 +259,99 @@ class AdaptiveChatEngine:
         last["evidence"] = [*base_rows, *extras]
         out.append(last)
         return out
+
+    def _hint_asset_priority_ids(
+        self, contexts: Sequence[Mapping[str, Any]], question: str,
+    ) -> list[str] | None:
+        """candidate_pages 模式下把题面显式页码范围内的资产卡片 ID 置顶进审稿视图。
+
+        content_first 的非点名卡片配额会把目标页卡片挤出审稿视图，导致审稿无法点名 open_evidence_ids、
+        Final Open 裁剪图归零（000907/000910 教训）。这里只放题面点名的页（上限 24 张卡片防爆预算），
+        让审稿能看到目标页卡片并正常点名，0 额外模型调用。
+        """
+        if self.delivery_page_mode != "candidate_pages":
+            return None
+        hints = set(parse_page_hints_extended(question, include_ordinals=True) or [])
+        if not hints:
+            return None
+        out: list[str] = []
+        for context in contexts:
+            for row in context.get("evidence") or []:
+                if not isinstance(row, Mapping) or row.get("record_type") != "asset":
+                    continue
+                eid = row.get("evidence_id")
+                pages = row.get("page_numbers") or []
+                if (
+                    isinstance(eid, str) and eid and isinstance(pages, list)
+                    and (hints & {p for p in pages if type(p) is int})
+                    and eid not in out
+                ):
+                    out.append(eid)
+                    if len(out) >= 24:
+                        return out
+        return out or None
+
+    def _run_promotion_verification(
+        self, *, question: str, answer: Mapping[str, Any],
+        latest_review: Mapping[str, Any] | None,
+        sent_images: Sequence[Mapping[str, Any]], budget: ModelCallBudget,
+    ) -> tuple[bool | None, dict[str, Any]]:
+        """仅对准备上浮的 partial→answered 候选做一次短视觉核验（最多 1 次 API 调用，max_corrections=0）。"""
+        client = getattr(self.answerer, "client", None) or getattr(self.planner, "client", None)
+        if client is None:
+            return None, {"status": "skipped_no_client"}
+        # 优先整页图，最多带 4 张已发过的图，控制单次复核 token 开销
+        imgs_sorted = sorted(
+            sent_images,
+            key=lambda im: (
+                0 if (im.get("audit") or {}).get("source_type") == "page" else 1,
+                (im.get("audit") or {}).get("page_number") or 0,
+            ),
+        )[:4]
+
+        def _validate_verify(value: Any) -> dict[str, Any]:
+            if not isinstance(value, Mapping) or type(value.get("supported")) is not bool:
+                raise ValueError("promotion_verify_schema_invalid")
+            return {
+                "supported": bool(value["supported"]),
+                "reason": str(value.get("reason") or "")[:300],
+            }
+
+        review_note = ""
+        if isinstance(latest_review, Mapping):
+            review_note = str(latest_review.get("reason") or "")[:1000]
+        system_prompt = (
+            "你是严格的事实核验员。输入给出用户问题、候选答案、审稿阶段指出的缺口说明，以及随消息附带的原始页面图片。"
+            "请只依据附图中明确可见的内容判断候选答案是否成立："
+            "1）条件一致：年份/期间、年龄或人群、机构/平台/主体、指标口径必须与问题一致。"
+            "若候选答案是用相邻年份（如用2013年数据代替2022年）、其他人群、其他指标（如把Twitter推文数当blogs数）"
+            "或表中未列出实体直接推断出的0得出的，判 supported=false。"
+            "2）图中有据：候选答案的数值或事实必须能在附图上找到明确依据（允许对图中确属所问条件的数值做简单加减），"
+            "找不到依据或只是复述文字中的替代数字判 supported=false。"
+            "3）若候选答案确实由附图明确支持且所有条件一致，判 supported=true。"
+            "只输出 JSON 对象：{\"supported\": true 或 false, \"reason\": \"50字以内简短理由\"}，不要输出其他文字。"
+        )
+        payload = {
+            "question": question,
+            "candidate_answer": answer.get("answer"),
+            "review_missing_note": review_note,
+            "instruction": "只根据附图与输入判断 supported 布尔值并给出简短 reason。",
+        }
+        try:
+            res = complete_json(
+                client, system_prompt=system_prompt, payload=payload,
+                validator=_validate_verify, budget=budget, max_tokens=512,
+                response_format=getattr(self.answerer, "response_format", True),
+                max_corrections=0, images=imgs_sorted, use_reserved=True,
+                disable_thinking=True,
+            )
+        except (ValueError, RuntimeError, ModelBudgetExceeded) as exc:
+            # 复核调用本身失败时不擅自改变原门控结论，只记审计
+            return None, {"status": "verify_error", "error": str(exc)[:200]}
+        return bool(res["supported"]), {
+            "status": "completed", "supported": bool(res["supported"]),
+            "reason": res["reason"], "image_count": len(imgs_sorted),
+        }
 
     def _budget(self) -> ModelCallBudget:
         return ModelCallBudget(max_calls=self.max_model_calls, max_tokens=self.max_model_tokens)
@@ -600,7 +701,11 @@ class AdaptiveChatEngine:
             # 预算并把 stop_reason 推向 reviewer_impossible。首轮检索已拿到候选资产时
             # 直接尝试 A/B；成功即交卷，失败则回退正常审稿流程且不重复跑第二次级联。
             if outer_round == 0 and self.vision_cascade_mode in {"a", "b"}:
-                early_view = evidence_prompt_view(contexts, max_chars=view_chars, **self._pool_kwargs())
+                early_view = evidence_prompt_view(
+                    contexts, max_chars=view_chars,
+                    priority_ids=self._hint_asset_priority_ids(contexts, question),
+                    **self._pool_kwargs(),
+                )
                 early_open_ids = [
                     row["evidence_id"] for row in (early_view.get("evidence") or [])
                     if isinstance(row, dict) and isinstance(row.get("evidence_id"), str)
@@ -626,7 +731,11 @@ class AdaptiveChatEngine:
                     early_output["model_usage"] = budget.snapshot()
                     return early_output
 
-            evidence_view = evidence_prompt_view(contexts, max_chars=view_chars, **self._pool_kwargs())
+            evidence_view = evidence_prompt_view(
+                contexts, max_chars=view_chars,
+                priority_ids=self._hint_asset_priority_ids(contexts, question),
+                **self._pool_kwargs(),
+            )
             try:
                 review = self.reviewer.review(
                     question, contexts, evidence_view, reviews, budget=budget,
@@ -937,6 +1046,21 @@ class AdaptiveChatEngine:
                 delivery_prompt = new_delivery_prompt
                 result["answer_view_evidence_ids"] = _view_evidence_ids(evidence_view)
 
+        def _with_review_handoff(view: dict[str, Any]) -> dict[str, Any]:
+            if self.review_handoff != "on" or not isinstance(latest_review, Mapping):
+                return view
+            note = str(latest_review.get("reason") or "").strip()
+            if not note:
+                return view
+            return {
+                **view,
+                "review_handoff": {
+                    "review_status": latest_review.get("status"),
+                    "note": note[:1200],
+                },
+            }
+
+        evidence_view = _with_review_handoff(evidence_view)
         answer: dict[str, Any] | None = None
         answer_error: Exception | None = None
         answer_options = {"images": vision_images} if self.vision_asset_root is not None else {}
@@ -1009,6 +1133,7 @@ class AdaptiveChatEngine:
                                 "attached_delivery_evidence_ids": kept_delivery_ids,
                             },
                         }
+                evidence_view = _with_review_handoff(evidence_view)
                 result["answer_retry_count"] = 1
                 result["answer_view_evidence_ids"] = _view_evidence_ids(evidence_view)
                 retry_call_kwargs = {
@@ -1034,32 +1159,61 @@ class AdaptiveChatEngine:
                     answer_mode=answer_mode, answer=answer, sent_images=sent_images,
                     stop_reason=stop_reason, latest_review=latest_review, mode=self.promotion_gate,
                 )
+                verify_blocked = False
+                if promoted_by_vision and self.promotion_verify == "on":
+                    supported, verify_trace = self._run_promotion_verification(
+                        question=question, answer=answer, latest_review=latest_review,
+                        sent_images=sent_images, budget=budget,
+                    )
+                    verify_trace["gate_reason_before_verify"] = promotion_reason
+                    result["promotion_verify_trace"] = verify_trace
+                    if supported is False:
+                        verify_blocked = True
+                        promoted_by_vision = False
+                        promotion_reason = "promotion_verify_rejected"
                 result["promotion_gate_trace"] = {
                     "mode": self.promotion_gate, "answer_mode": answer_mode,
                     "model_status": answer.get("status"),
                     "promoted_by_vision": promoted_by_vision, "reason": promotion_reason,
                 }
-                # 门控只拦截无图片支撑的上浮（partial 运行时返回 answered）；模型诚实降级为 partial 拒答允许通过。
-                unverified_promotion = (
-                    answer_mode == "partial" and answer["status"] == "answered"
-                    and not promoted_by_vision
-                )
-                if unverified_promotion:
-                    # 纯审计字段：保留被门控拦下的模型原答，不发给模型也不进入引用列表。
+                if verify_blocked:
+                    # 复核拦截不能落 error：否则 runner 把 run 映射为 status=error，官方评分不调抽取器直接记 0，
+                    # 即使真缺条件（UNA）也丢掉本应拿到的拒答分。这里落成不含数字的自然语言 partial 说明，
+                    # 让抽取器正常判 Not answerable（UNA 得分），同时保留被拦原答供离线审计。
                     result["rejected_promotion_candidate"] = deepcopy(answer)
-                    raise ValueError("chat_answer_status_does_not_match_runtime_mode")
-                result.update({
-                    "status": answer["status"], "answer": answer["answer"],
-                    "evidence_ids": answer["evidence_ids"],
-                })
-                if answer_mode == "answered" and answer["status"] == "partial":
-                    result["answer_downgraded_from_ready"] = True
-                if promoted_by_vision:
-                    # reviewer 未见过 Final Open 图片；允许回答器根据新证据解除文本阶段的 partial。
-                    result["answer_promoted_from_partial"] = True
-                if degraded_from is not None:
-                    # 循环降级（重规划契约/裁判失败）但仍产出答案：调用方可据此按答案评分。
-                    result["degraded_from"] = degraded_from
+                    result["answer_promotion_verify_abstained"] = True
+                    result.update({
+                        "status": "partial",
+                        "answer": (
+                            "经核对随附原始页面，文档目前只提供了相近条件或部分口径的信息，"
+                            "未明确给出题目所要求条件下的对应数据，因此不能给出可靠确定答案。"
+                        ),
+                        "evidence_ids": [],
+                    })
+                    if degraded_from is not None:
+                        result["degraded_from"] = degraded_from
+                else:
+                    # 门控只拦截无图片支撑的上浮（partial 运行时返回 answered）；模型诚实降级为 partial 拒答允许通过。
+                    unverified_promotion = (
+                        answer_mode == "partial" and answer["status"] == "answered"
+                        and not promoted_by_vision
+                    )
+                    if unverified_promotion:
+                        # 纯审计字段：保留被门控拦下的模型原答，不发给模型也不进入引用列表。
+                        result["rejected_promotion_candidate"] = deepcopy(answer)
+                        raise ValueError("chat_answer_status_does_not_match_runtime_mode")
+                    result.update({
+                        "status": answer["status"], "answer": answer["answer"],
+                        "evidence_ids": answer["evidence_ids"],
+                    })
+                    if answer_mode == "answered" and answer["status"] == "partial":
+                        result["answer_downgraded_from_ready"] = True
+                    if promoted_by_vision:
+                        # reviewer 未见过 Final Open 图片；允许回答器根据新证据解除文本阶段的 partial。
+                        result["answer_promoted_from_partial"] = True
+                    if degraded_from is not None:
+                        # 循环降级（重规划契约/裁判失败）但仍产出答案：调用方可据此按答案评分。
+                        result["degraded_from"] = degraded_from
             except (ValueError, RuntimeError) as exc:
                 answer_error = exc
         if answer_error is not None:

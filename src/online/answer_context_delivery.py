@@ -9,7 +9,7 @@ import re
 from typing import Any, Mapping, Sequence
 
 from .context_views import _table_row_display_text, is_asset_card_row
-from .page_hints import cover_intent
+from .page_hints import cover_intent, parse_page_hints_extended
 from .visual_count import visual_count_intent
 
 
@@ -298,6 +298,18 @@ def _delivery_row_text_parts(row: Mapping[str, Any]) -> tuple[str, str]:
     return body, prefix
 
 
+def _service_page_offsets(service: Any) -> dict[str, int]:
+    raw = getattr(service, "page_number_offsets", None)
+    merged: dict[str, int] = {}
+    if isinstance(raw, Mapping):
+        for sub in raw.values():
+            if isinstance(sub, Mapping):
+                for k, v in sub.items():
+                    if isinstance(k, str) and type(v) is int and v != 0:
+                        merged[k] = v
+    return merged
+
+
 def _table_unit_key(row: Mapping[str, Any]) -> str | None:
     """提取同一物理表格的 family 前缀（形如 ...:table:<block_id>），用于跨页续表合并。"""
     if row.get("record_type") != "table_row":
@@ -312,6 +324,7 @@ def plan_candidate_delivery_pages(
     contexts: Sequence[Mapping[str, Any]], evidence_view: Mapping[str, Any],
     reviews: Sequence[Mapping[str, Any]], question: str,
     current_images: Sequence[Mapping[str, Any]],
+    page_offsets: Mapping[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """candidate_pages 模式选页计划（纯函数，不读文件/不调模型）。
 
@@ -424,6 +437,42 @@ def plan_candidate_delivery_pages(
             )
             push(key, anchor, True)
 
+    # 第 0.5 梯队：题面显式页码线索（Pages 25-28 / Page 3 / second page）直取题面原页
+    hints = parse_page_hints_extended(question, include_ordinals=True) or []
+    explicit_order: list[int] = []
+    for h in hints:
+        if type(h) is int and h >= 1 and h not in explicit_order:
+            explicit_order.append(h)
+    # 追加按印刷页偏移换算的对应物理页（排在题面物理页之后，如 Page 3 且 offset=-8 时附带物理页 11）
+    for doc in doc_eids:
+        off = page_offsets.get(doc) if isinstance(page_offsets, Mapping) else None
+        if type(off) is int and off != 0:
+            for h in hints:
+                p_off = h - off
+                if p_off >= 1 and p_off not in explicit_order:
+                    explicit_order.append(p_off)
+    for p in explicit_order:
+        for doc in doc_eids:
+            key = (doc, p)
+            anchor = (
+                next(
+                    (
+                        e for e in (page_anchors.get(key) or [])
+                        if not is_asset_card_row(row_by_eid.get(e) or {})
+                    ),
+                    None,
+                )
+                or next((e for e in doc_noncard_eids.get(doc, []) if e in visible_ids), None)
+                or (doc_noncard_eids.get(doc) or doc_eids[doc])[0]
+            )
+            push(key, anchor, True)
+    # 多页显式范围（如 Pages 18-19、Pages 25-28）只交付题面指定的页，不硬塞无关页凑满上限
+    is_explicit_range = len(hints) >= 2 or bool(
+        re.search(r"\bpages\s*\d+\s*(?:-|–|—|~|to|and)\s*\d+", question or "", re.IGNORECASE)
+    )
+    if hints and ordered and is_explicit_range:
+        return ordered
+
     # 第 1 梯队：非卡片正文/表格行的实体、短语、章节匹配
     q = question or ""
     phrases: list[str] = []
@@ -453,6 +502,7 @@ def plan_candidate_delivery_pages(
             content_set.append(low)
     proper_lows = {t.lower() for t in proper_list}
     content_tokens = [t for t in content_set if t not in proper_lows]
+    year_tokens = re.findall(r"\b(?:18|19|20)\d{2}\b", q)
     is_table_question = bool(re.search(r"\b(table|tables|column|columns|row|rows)\b", q, re.IGNORECASE))
 
     page_row_scores: dict[tuple[str | None, int], list[tuple[float, str, str | None]]] = {}
@@ -481,6 +531,9 @@ def plan_candidate_delivery_pages(
                 score += 2.0
             if tok in body_low:
                 score += 1.2
+        for yt in year_tokens:
+            if re.search(rf"(?<!\d){re.escape(yt)}(?!\d)", body):
+                score += 2.0
         if is_table_question and row.get("record_type") == "table_row":
             score += 4.0 if score > 0 else 2.5
         if _DOT_LEADER_RE.search(body):
@@ -595,6 +648,7 @@ def _apply_conservative_append(
         from .vision import build_direct_page_image
         plan = plan_candidate_delivery_pages(
             contexts, evidence_view, reviews, question, current_images,
+            page_offsets=_service_page_offsets(service),
         )
         trace["selection_mode"] = selection_mode
         trace["target_pages"] = [

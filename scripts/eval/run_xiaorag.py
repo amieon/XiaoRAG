@@ -158,6 +158,18 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--review-handoff", choices=("off", "on"), default="off",
+        help=(
+            "on 时把最后一轮审稿 reason 摘要作为审查备注传入回答器 payload 辅助条件与数值口径核对（0 额外模型调用）；默认 off"
+        ),
+    )
+    parser.add_argument(
+        "--promotion-verify", choices=("off", "on"), default="off",
+        help=(
+            "on 时仅对即将发生 partial→answered 上浮的候选追加一次短视觉核验调用，拦截拿替代年份/指标硬答的上浮；默认 off"
+        ),
+    )
+    parser.add_argument(
         "--citation-repair", choices=("off", "id_sync"), default="off",
         help="id_sync：在严格校验前用纯代码对齐正文 [ev_...] 与 evidence_ids 数组，避免正确答案被占位句覆盖；默认 off",
     )
@@ -218,6 +230,8 @@ def _config(args: argparse.Namespace) -> dict:
         "page_direct_max_units": args.page_direct_max_units,
         "delivery_page_mode": args.delivery_page_mode,
         "eval_contract_v2": bool(args.eval_contract_v2),
+        "review_handoff": args.review_handoff,
+        "promotion_verify": args.promotion_verify,
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,

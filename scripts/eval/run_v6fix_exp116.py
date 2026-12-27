@@ -51,6 +51,8 @@ NEW_FROZEN_DEFAULTS = {
     # 老 v4 manifest 尚未记录这两个键时的语义默认值（False/off 与现默认完全一致）
     "condition_fidelity_prompt": False,
     "constraint_gate": "off",
+    "review_handoff": "off",
+    "promotion_verify": "off",
 }
 
 
@@ -59,6 +61,7 @@ def build_v6fix_run_args(
     promotion_gate: str, asset_card_max_items: int, asset_card_char_ratio: float,
     page_hint_mode: str = "hard", page_direct_max_units: int = 24,
     delivery_page_mode: str = "legacy", eval_contract_v2: bool = False,
+    review_handoff: str = "off", promotion_verify: str = "off",
 ) -> list[str]:
     extra = [
         "--evidence-pool-mode", evidence_pool_mode,
@@ -69,6 +72,8 @@ def build_v6fix_run_args(
         "--page-hint-mode", page_hint_mode,
         "--page-direct-max-units", str(page_direct_max_units),
         "--delivery-page-mode", delivery_page_mode,
+        "--review-handoff", review_handoff,
+        "--promotion-verify", promotion_verify,
     ]
     if eval_contract_v2:
         extra.append("--eval-contract-v2")
@@ -145,6 +150,7 @@ def _frozen_diff(run_dir_a: Path | None, run_dir_b: Path | None) -> dict[str, An
 def _write_comparison(
     *, base_official_dir: Path | None, base_run_dir: Path | None,
     new_official_dir: Path, new_run_dir: Path, cmp_dir: Path,
+    tag: str = "v6fix",
 ) -> None:
     new_sum_p = new_official_dir / "official_summary.json"
     if not new_sum_p.is_file():
@@ -197,7 +203,7 @@ def _write_comparison(
         return f"{v * 100:.2f}%" if isinstance(v, (int, float)) else "-"
 
     lines = [
-        "# v6fix 完整包验证对比（exp-116 开发集）",
+        f"# {tag} 验证对比（exp-116 开发集）",
         "",
         f"- 口径：官方规则 + `{new_summary.get('protocol_meta', {}).get('extractor_model')}` 抽取器（非官方 GPT-4o 口径）。",
         f"- frozen 差异审计（忽略新增键的 legacy 默认值）：`{json.dumps(frozen_diff, ensure_ascii=False)}`",
@@ -205,7 +211,7 @@ def _write_comparison(
     if base_summary:
         lines += [
             "",
-            "| 指标 | 基线 | v6fix | 变化 |",
+            "| 指标 | 基线 | 新臂 | 变化 |",
             "|---|---:|---:|---:|",
         ]
         mb, mn = report["metrics"]["baseline"], report["metrics"]["v6fix"]
@@ -238,7 +244,7 @@ def _write_comparison(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--tag", default="v6fix-full-exp116-v1")
+    ap.add_argument("--tag", default="v61-free-exp116-v1")
     ap.add_argument("--arm", choices=("v6fix", "base", "both"), default="v6fix",
                     help="默认只跑 v6fix 一臂复用现成 v4 基线；both 则用同代码新跑 base 与 v6fix 严格配对")
     ap.add_argument("--index", type=Path, default=Path("var/mmlong-exp-116-v4-hfix/unit-index"))
@@ -256,6 +262,10 @@ def main() -> int:
     ap.add_argument("--delivery-page-mode", choices=("legacy", "candidate_pages"), default="candidate_pages")
     ap.add_argument("--eval-contract-v2", action=argparse.BooleanOptionalAction, default=True,
                     help="默认开启评测契约 v2；传 --no-eval-contract-v2 可单独关掉做消融")
+    ap.add_argument("--review-handoff", choices=("off", "on"), default="on",
+                    help="默认开启审稿交接备注给回答器（0 额外模型调用）；传 --review-handoff off 关闭")
+    ap.add_argument("--promotion-verify", choices=("off", "on"), default="off",
+                    help="默认关闭定向视觉核验以控制预算；传 --promotion-verify on 可对上浮候选各加 1 次短核验")
     ap.add_argument("--model", default="deepseek-flash")
     ap.add_argument("--base-url", default="https://api.deepseek.com/v1")
     ap.add_argument("--extractor-model", default="deepseek-flash")
@@ -302,6 +312,8 @@ def main() -> int:
                 page_direct_max_units=args.page_direct_max_units,
                 delivery_page_mode=args.delivery_page_mode,
                 eval_contract_v2=args.eval_contract_v2,
+                review_handoff=args.review_handoff,
+                promotion_verify=args.promotion_verify,
             )
 
         if completed:
@@ -349,6 +361,7 @@ def main() -> int:
         _write_comparison(
             base_official_dir=base_off, base_run_dir=base_run,
             new_official_dir=dirs[new_arm][1], new_run_dir=dirs[new_arm][0], cmp_dir=cmp_dir,
+            tag=args.tag,
         )
     return 0
 

@@ -377,6 +377,8 @@ def _engine_for_task(
         asset_card_char_ratio=config.get("asset_card_char_ratio", 0.25),
         promotion_gate=config.get("promotion_gate", "legacy"),
         delivery_page_mode=config.get("delivery_page_mode", "legacy"),
+        review_handoff=config.get("review_handoff", "off"),
+        promotion_verify=config.get("promotion_verify", "off"),
     )
 
 
