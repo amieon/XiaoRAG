@@ -40,15 +40,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bm25-weight", type=float, default=1.0, help="仅 local_hybrid 生效")
     parser.add_argument("--embedding-device", default="cpu", help="仅 local_hybrid 生效")
     parser.add_argument("--embedding-batch-size", type=int, default=16, help="仅 local_hybrid 生效")
-    parser.add_argument("--reranker-model", help="本地 Cross-Encoder；默认不启用，禁止隐式下载")
-    parser.add_argument("--reranker-device", default="cpu")
-    parser.add_argument("--reranker-batch-size", type=int, default=8)
-    parser.add_argument("--reranker-max-length", type=int, default=512)
-    parser.add_argument("--rerank-k", type=int, default=50, help="RRF 后进入 CE 的候选数")
-    parser.add_argument(
-        "--boilerplate-demotion", action="store_true",
-        help="在最终排序中稳定降权跨页重复脚注，不删除证据",
-    )
     parser.add_argument("--base-url", default=os.environ.get("XIAORAG_LLM_BASE_URL"))
     parser.add_argument("--model", default=os.environ.get("XIAORAG_LLM_MODEL"))
     parser.add_argument("--api-key-env", default="XIAORAG_LLM_API_KEY")
@@ -85,12 +76,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--vision-max-crops", type=int, default=4)
     parser.add_argument("--vision-max-pages", type=int, default=2)
     parser.add_argument(
-        "--vision-cascade-mode", choices=("off", "a", "b", "d"), default="off",
-        help="实验性单图 bbox 观察与级联；默认 off 完全保持原行为",
+        "--vision-cascade-mode", choices=("off", "b"), default="off",
+        help="实验性单图 bbox 观察与级联 B；默认 off 完全保持原行为",
     )
     parser.add_argument("--vision-cascade-max-images", type=int, default=8)
     parser.add_argument("--vision-cascade-max-calls", type=int, default=10)
-    parser.add_argument("--vision-cascade-max-verifier-calls", type=int, default=2)
     parser.add_argument("--vision-cascade-max-tokens", type=int, default=1600)
     parser.add_argument(
         "--vision-cascade-unresolved", choices=("partial", "keep_original"), default="partial",
@@ -100,26 +90,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="MAGE-Lite：固定预算内以相关邻页证据置换低分尾部；默认 off",
     )
     parser.add_argument(
-        "--evidence-synthesis", choices=("off", "auto"), default="off",
-        help="SLIDERS-Lite：对数值/比较/列表证据做结构化调和与保守计算；默认 off",
-    )
-    parser.add_argument("--evidence-synthesis-max-tokens", type=int, default=1600)
-    parser.add_argument(
         "--answer-context-page-delivery",
-        choices=("off", "conservative", "conservative_append", "conservative_append_all"),
+        choices=("off", "conservative_append"),
         default="off",
-        help=(
-            "独立整页交付：off 关闭；conservative 保守门槛选页替换合并；conservative_append 非 ready 只增不减补页；"
-            "conservative_append_all 不分 ready/non-ready 均只增不减补页至上限；默认 off"
-        ),
-    )
-    parser.add_argument(
-        "--constraint-gate", choices=("off", "year_consistency"), default="off",
-        help="代码级显式条件一致性门禁：year_consistency 在 ready 证据与问题显式年份零交集时转复核拒答/整页图复核；默认 off",
-    )
-    parser.add_argument(
-        "--condition-fidelity-prompt", action="store_true",
-        help="注入硬条件保真补充提示词（审稿不改年份/人群/专名、回答人数换算与整页图核对、单值不套数组等）；默认关闭",
+        help="独立整页交付：off 关闭（默认）；conservative_append 审稿非 ready 时只增不减补候选页整图",
     )
     parser.add_argument(
         "--answer-view-filter-mode", choices=("strict", "conservative_append"), default="strict",
@@ -127,10 +101,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--answer-view-filter-max-extra", type=int, default=8)
     parser.add_argument(
-        "--evidence-pool-mode", choices=("legacy", "content_first"), default="legacy",
+        "--evidence-pool-mode", choices=("baseline", "content_first"), default="baseline",
         help=(
-            "证据池分配模式：legacy 为历史顺序（资产清单优先）；content_first 让正文/表格行先占预算，"
-            "非点名资产清单卡片按文本去重并限额放后、有图时不砍半文本视图；默认 legacy"
+            "证据池分配模式：baseline 为历史顺序（资产清单优先）；content_first 让正文/表格行先占预算，"
+            "非点名资产清单卡片按文本去重并限额放后、有图时不砍半文本视图；默认 baseline"
         ),
     )
     parser.add_argument("--asset-card-max-items", type=int, default=20)
@@ -144,17 +118,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--page-direct-max-units", type=int, default=24)
     parser.add_argument(
-        "--delivery-page-mode", choices=("legacy", "candidate_pages"), default="legacy",
+        "--delivery-page-mode", choices=("baseline", "candidate_pages"), default="baseline",
         help=(
-            "整页交付选页方式：legacy 仅在被截断的最终视图内选页（默认）；candidate_pages 面向全部候选上下文"
-            "按封面直取/审稿 open/问题实体正文页选页并同步把锚点证据补入视图；默认 legacy"
+            "整页交付选页方式：baseline 仅在被截断的最终视图内选页（默认）；candidate_pages 面向全部候选上下文"
+            "按封面直取/审稿 open/问题实体正文页选页并同步把锚点证据补入视图；默认 baseline"
         ),
     )
     parser.add_argument(
         "--eval-contract-v2", action="store_true",
         help=(
             "启用评测专用契约 v2（仅评测 concise_answers 下注入：百分点写纯数字禁 percentage points、短标签零后缀、"
-            "多并列项强制数组、审稿补检拆短查询；配合 condition_fidelity 时去除强制人数换算）；默认关闭"
+            "多并列项强制数组、审稿补检拆短查询、按原文百分比口径作答）；默认关闭"
         ),
     )
     parser.add_argument(
@@ -164,20 +138,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--promotion-verify", choices=("off", "on"), default="off",
-        help=(
-            "on 时仅对即将发生 partial→answered 上浮的候选追加一次短视觉核验调用，拦截拿替代年份/指标硬答的上浮；默认 off"
-        ),
-    )
-    parser.add_argument(
         "--citation-repair", choices=("off", "id_sync"), default="off",
         help="id_sync：在严格校验前用纯代码对齐正文 [ev_...] 与 evidence_ids 数组，避免正确答案被占位句覆盖；默认 off",
     )
     parser.add_argument(
-        "--promotion-gate", choices=("legacy", "strict_image_citation"), default="legacy",
+        "--promotion-gate", choices=("baseline", "strict_image_citation"), default="baseline",
         help=(
             "strict_image_citation：收紧 partial→answered 上浮（审稿 impossible/无进展不上浮、必须引用本次发出图片 ID），"
-            "且审稿 impossible 时不追加候选页图；默认 legacy"
+            "且审稿 impossible 时不追加候选页图；默认 baseline"
         ),
     )
     parser.add_argument(
@@ -210,15 +178,10 @@ def _config(args: argparse.Namespace) -> dict:
         "vision_cascade_mode": args.vision_cascade_mode,
         "vision_cascade_max_images": args.vision_cascade_max_images,
         "vision_cascade_max_calls": args.vision_cascade_max_calls,
-        "vision_cascade_max_verifier_calls": args.vision_cascade_max_verifier_calls,
         "vision_cascade_max_tokens": args.vision_cascade_max_tokens,
         "vision_cascade_unresolved": args.vision_cascade_unresolved,
         "neighbor_expansion": args.neighbor_expansion,
-        "evidence_synthesis": args.evidence_synthesis,
-        "evidence_synthesis_max_tokens": args.evidence_synthesis_max_tokens,
         "answer_context_page_delivery": args.answer_context_page_delivery,
-        "constraint_gate": args.constraint_gate,
-        "condition_fidelity_prompt": bool(args.condition_fidelity_prompt),
         "answer_view_filter_mode": args.answer_view_filter_mode,
         "answer_view_filter_max_extra": args.answer_view_filter_max_extra,
         "evidence_pool_mode": args.evidence_pool_mode,
@@ -231,19 +194,12 @@ def _config(args: argparse.Namespace) -> dict:
         "delivery_page_mode": args.delivery_page_mode,
         "eval_contract_v2": bool(args.eval_contract_v2),
         "review_handoff": args.review_handoff,
-        "promotion_verify": args.promotion_verify,
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,
         "retrieval_bm25_weight": args.bm25_weight,
         "retrieval_device": args.embedding_device,
         "retrieval_embed_batch_size": args.embedding_batch_size,
-        "reranker_model": args.reranker_model,
-        "reranker_device": args.reranker_device,
-        "reranker_batch_size": args.reranker_batch_size,
-        "reranker_max_length": args.reranker_max_length,
-        "rerank_k": args.rerank_k,
-        "boilerplate_demotion": args.boilerplate_demotion,
         "guardrails": {
             "max_groups": args.max_groups, "max_top_k": args.max_top_k,
             "max_candidate_k": args.max_candidate_k,
@@ -263,14 +219,10 @@ def _config(args: argparse.Namespace) -> dict:
 def validate_vision_cascade_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     if args.vision_cascade_mode != "off" and not args.vision_final_open:
         parser.error("--vision-cascade-mode_requires_--vision-final-open")
-    if args.vision_cascade_mode in {"a", "d"} and not args.vision_page_root:
-        parser.error("--vision-cascade-mode_a_or_d_requires_--vision-page-root")
     for value, option, minimum in (
         (args.vision_cascade_max_images, "--vision-cascade-max-images", 0),
         (args.vision_cascade_max_calls, "--vision-cascade-max-calls", 1),
-        (args.vision_cascade_max_verifier_calls, "--vision-cascade-max-verifier-calls", 0),
         (args.vision_cascade_max_tokens, "--vision-cascade-max-tokens", 128),
-        (args.evidence_synthesis_max_tokens, "--evidence-synthesis-max-tokens", 128),
     ):
         if value < minimum:
             parser.error(f"{option}_must_be_at_least_{minimum}")

@@ -15,7 +15,7 @@ from chapter_tree.heading_classifier import (
 
 
 class InferenceFeatureGuardTests(unittest.TestCase):
-    def test_text_features_and_legacy_summary_are_accepted(self):
+    def test_text_features_and_baseline_summary_are_accepted(self):
         check_inference_features({"features": "text"}, Path("model"))
         check_inference_features({}, Path("model"))
         check_inference_features(

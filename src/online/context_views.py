@@ -72,7 +72,7 @@ def _visible_conflicts(
     return result
 
 
-EVIDENCE_POOL_MODES = ("legacy", "content_first")
+EVIDENCE_POOL_MODES = ("baseline", "content_first")
 
 
 def is_asset_card_row(row: Mapping[str, Any]) -> bool:
@@ -150,7 +150,7 @@ def _candidate_row(row: Mapping[str, Any], page_offset: int | None = None) -> di
 def evidence_prompt_view(
     contexts: Sequence[Mapping[str, Any]], *, max_chars: int,
     only_ids: Iterable[str] | None = None, priority_ids: Iterable[str] | None = None,
-    pool_mode: str = "legacy", asset_card_max_items: int = 20,
+    pool_mode: str = "baseline", asset_card_max_items: int = 20,
     asset_card_char_ratio: float = 0.25,
     page_offsets: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
@@ -227,7 +227,7 @@ def evidence_prompt_view(
         omitted.discard(evidence_id)
         return True
 
-    if pool_mode == "legacy":
+    if pool_mode == "baseline":
         for row in ordered:
             try_add(row, max_chars)
     else:
@@ -439,7 +439,7 @@ def build_reviewer_answer_view(
     view_chars: int, latest_review: Mapping[str, Any] | None,
     final_open_ids: Sequence[str] = (), has_vision_assets: bool,
     filter_mode: str = "strict", max_extra_items: int = 8,
-    pool_mode: str = "legacy", asset_card_max_items: int = 20,
+    pool_mode: str = "baseline", asset_card_max_items: int = 20,
     asset_card_char_ratio: float = 0.25,
     page_offsets: Mapping[str, int] | None = None,
     extra_priority_ids: Iterable[str] | None = None,
@@ -529,7 +529,7 @@ def build_reviewer_answer_view(
     final_view_chars = view_chars
     vision_trace: dict[str, Any] | None = None
     if has_vision_assets and final_open_ids:
-        if pool_mode == "legacy":
+        if pool_mode == "baseline":
             # 图片及其 evidence_id 优先进视图，随后是 reviewer 点名证据，其余按原顺序补位。
             final_view_chars = max(1, view_chars // 2)
             compact_priority = (
@@ -546,7 +546,7 @@ def build_reviewer_answer_view(
         )
         visible_ids = {row["evidence_id"] for row in evidence_view["evidence"]}
         vision_trace = {
-            "mode": "vision_priority_compact" if pool_mode == "legacy" else "content_first_vision_compact",
+            "mode": "vision_priority_compact" if pool_mode == "baseline" else "content_first_vision_compact",
             "limit_chars": final_view_chars,
             "used_chars": evidence_view["used_chars"],
             "priority_evidence_ids": [item for item in final_open_ids if item in visible_ids],

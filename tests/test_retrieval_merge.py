@@ -178,13 +178,13 @@ def test_vectorized_merge_rejects_conflicts_and_mixed_contracts(tmp_path):
 
 
 def test_merge_rejects_export_without_explicit_path_identity(tmp_path):
-    legacy = write_export(tmp_path, "legacy", "doc1", "chapter_tree")
-    manifest_path = legacy / "manifest.json"
+    baseline = write_export(tmp_path, "baseline", "doc1", "chapter_tree")
+    manifest_path = baseline / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest.pop("identity_scheme")
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="requires_source-path-sha256-v1"):
-        merge_retrieval_exports([legacy], tmp_path / "out")
+        merge_retrieval_exports([baseline], tmp_path / "out")
 
 
 

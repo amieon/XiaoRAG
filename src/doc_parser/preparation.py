@@ -247,7 +247,7 @@ def _extract_xlsx(path: Path) -> dict:
     return {"format": "xlsx", "sheets": sheets}
 
 
-def _read_legacy_text(path: Path) -> tuple[str, str]:
+def _read_fallback_text(path: Path) -> tuple[str, str]:
     """文本严格按 BOM／UTF-8／GB18030 解码；不把替换字符静默写进知识库。"""
     data = path.read_bytes()
     # UTF-32LE 的 BOM 也以 FF FE 开头，必须先于 UTF-16 判断。
@@ -274,7 +274,7 @@ def _extract_native(path: Path, kind: str) -> dict:
     if kind == "json":
         return {"format": "json", "value": json.loads(path.read_text(encoding="utf-8-sig"))}
     if kind == "text":
-        text, encoding = _read_legacy_text(path)
+        text, encoding = _read_fallback_text(path)
         return {"format": "text", "text": text, "encoding": encoding}
     if kind in {"doc", "ppt", "pps", "xls"}:
         return {"format": kind, "extraction": "office_to_pdf_text_layer"}

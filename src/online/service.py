@@ -252,12 +252,12 @@ class EvidenceTaskService:
             raise ValueError("routing_full_scan_max_records_must_be_positive_integer")
         self.full_scan_mode = full_scan_mode
         self.full_scan_max_records = full_scan_max_records
-        context_pool_mode = config.get("context_pool_mode", "legacy")
+        context_pool_mode = config.get("context_pool_mode", "baseline")
         if context_pool_mode not in EVIDENCE_POOL_MODES:
             raise ValueError("routing_context_pool_mode_invalid")
         self.context_pool_mode = context_pool_mode
         self._priority_key = (
-            self._evidence_priority if context_pool_mode == "legacy"
+            self._evidence_priority if context_pool_mode == "baseline"
             else self._content_first_evidence_priority
         )
         neighbor_mode = config.get("neighbor_expansion", "off")

@@ -127,13 +127,13 @@ def _asset_unit(uid: str, page: int) -> dict:
 # 1. evidence_prompt_view 分池
 # ---------------------------------------------------------------------------
 
-def test_legacy_pool_keeps_asset_first_for_backward_compat():
+def test_baseline_pool_keeps_asset_first_for_backward_compat():
     rows = [_card(f"c{i}", 4) for i in range(10)] + [
         _row(f"t{i}", f"real content sentence {i} " * 20, page=i + 2) for i in range(5)
     ]
     view = evidence_prompt_view([_context(rows)], max_chars=20000)
     assert view["evidence"][0]["record_type"] == "asset"
-    # legacy 非点名卡片不去重：10 张完全相同的卡片全部保留
+    # baseline 非点名卡片不去重：10 张完全相同的卡片全部保留
     texts = [r["text"] for r in view["evidence"] if r["record_type"] == "asset"]
     assert texts.count("asset inventory: page 4; type image; caption: none") == 10
 
@@ -262,8 +262,8 @@ def test_service_retention_content_first_keeps_text_before_cards():
         task_type="semantic", document_ids=["doc1"],
         limits={"top_k": 18, "candidate_k": 18, "context_budget_chars": 1100, "max_refill_rounds": 0},
     )
-    # 小预算下 legacy 被排在最前的 12 张卡片吃满字符；content_first 应先保留正文单元
-    svc_old = _build_service_with_cards("legacy")
+    # 小预算下 baseline 被排在最前的 12 张卡片吃满字符；content_first 应先保留正文单元
+    svc_old = _build_service_with_cards("baseline")
     ctx_old = svc_old.build_task_context(plan, principals={"group:dev"}, question="How many charts are in the report?")
     svc_new = _build_service_with_cards("content_first")
     ctx_new = svc_new.build_task_context(plan, principals={"group:dev"}, question="How many charts are in the report?")
@@ -391,10 +391,10 @@ def test_evaluate_vision_promotion_modes():
     ans_cite_img = {"status": "answered", "answer": "red [ev_img1]", "evidence_ids": ["ev_img1"]}
     ans_cite_text = {"status": "answered", "answer": "red [ev_t]", "evidence_ids": ["ev_t"]}
 
-    # legacy：只要有图就放行
+    # baseline：只要有图就放行
     assert _evaluate_vision_promotion(
         answer_mode="partial", answer=ans_cite_text, sent_images=sent,
-        stop_reason="reviewer_impossible", latest_review={"status": "impossible"}, mode="legacy",
+        stop_reason="reviewer_impossible", latest_review={"status": "impossible"}, mode="baseline",
     )[0] is True
 
     # strict：引用错对象/错页文本 ID 但没用图 ID → 不放行
@@ -479,7 +479,7 @@ def test_engine_rejected_promotion_keeps_candidate_audit():
         service=_StubService(evidence), principals={"group:dev"},
         planner=_StubPlanner(), reviewer=_StubReviewer(_review("need_more")),
         answerer=_StubAnswerer(ans), guardrails=PlanGuardrails(),
-        max_replan_rounds=0, promotion_gate="legacy",
+        max_replan_rounds=0, promotion_gate="baseline",
     )
     res = engine.run_turn("问题", {})
     # 无图情况下 partial 不可上浮 answered：保持拦截，同时保留被拦截原答供离线审计
@@ -497,7 +497,7 @@ def test_engine_strict_promotion_gate_skips_delivery_on_impossible():
         planner=_StubPlanner(), reviewer=_StubReviewer(_review("impossible")),
         answerer=_StubAnswerer(ans), guardrails=PlanGuardrails(),
         vision_asset_root="unused_root_for_skip_branch",
-        answer_context_page_delivery="conservative_append_all",
+        answer_context_page_delivery="conservative_append",
         promotion_gate="strict_image_citation",
     )
     res = engine.run_turn("How many people?", {})
@@ -519,9 +519,9 @@ def test_content_first_full_scan_enumeration_not_capped_at_max_extra_whitelist()
     ev_old, _, _, _, _ = build_reviewer_answer_view(
         [_context(scan_rows)], view_chars=20000, latest_review=review,
         final_open_ids=[], has_vision_assets=False, filter_mode="conservative_append",
-        max_extra_items=3, pool_mode="legacy",
+        max_extra_items=3, pool_mode="baseline",
     )
-    assert len(ev_old["evidence"]) == 5  # legacy：点名 2 + 补 3 = 5 条封顶
+    assert len(ev_old["evidence"]) == 5  # baseline：点名 2 + 补 3 = 5 条封顶
 
     ev_new, _, _, _, ftrace_new = build_reviewer_answer_view(
         [_context(scan_rows)], view_chars=20000, latest_review=review,

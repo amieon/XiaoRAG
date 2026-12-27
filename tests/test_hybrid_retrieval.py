@@ -160,7 +160,7 @@ def test_query_bm25_cli_does_not_load_embedding_dependency(tmp_path):
     assert result["hits"][0]["text"] == units()[0]["embedding_text"]
 
 
-def test_bm25_authorized_subcorpus_recomputes_statistics_and_preserves_legacy_search():
+def test_bm25_authorized_subcorpus_recomputes_statistics_and_preserves_baseline_search():
     records = [
         {"unit_id": "a", "embedding_text": "增量 更新 增量"},
         {"unit_id": "b", "embedding_text": "版本 管理"},

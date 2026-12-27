@@ -1,6 +1,6 @@
 """AdaptiveChatEngine 的视觉计数级联编排。
 
-只在实验模式非 off 时运行。原回答先产生并作为 D 的比较对象；策略成功或明确 partial
+只在级联模式为 b 时运行。原回答先产生并作为回退兜底；策略成功或明确 partial
 才改写结果，其余情况保留原回答。所有引用均限制在当前可见证据或已授权扩展证据中。
 """
 from __future__ import annotations
@@ -10,13 +10,7 @@ from typing import Any, Mapping
 
 from .answering import validate_chat_answer
 from .model_client import ModelBudgetExceeded, ModelCallBudget
-from .visual_count import (
-    has_multi_page_scope,
-    run_mode_a,
-    run_mode_b,
-    run_mode_d,
-    visual_count_intent,
-)
+from .visual_count import has_multi_page_scope, run_mode_b, visual_count_intent
 from .visual_observations import (
     build_visual_candidate_pool,
     expand_same_page_evidence_rows,
@@ -99,7 +93,7 @@ def apply_visual_cascade(
     budget: ModelCallBudget, service: Any, principals: set[str],
     vision_asset_root: str, vision_page_root: str | None, client: Any,
     response_format: bool, mode: str, max_images: int, max_local_calls: int,
-    max_verifier_calls: int, max_tokens: int, unresolved: str,
+    max_tokens: int, unresolved: str,
 ) -> dict[str, Any]:
     if mode == "off":
         return dict(result)
@@ -177,17 +171,6 @@ def apply_visual_cascade(
     except (ValueError, OSError, ModelBudgetExceeded) as exc:
         return keep_original(f"candidate_preparation_{_safe_error_code(exc)}")
 
-    target_page = initial_target_page
-    if target_page is None and len(pool.target_pages) == 1:
-        target_page = pool.target_pages[0]
-    page_candidates = [
-        item for item in pool.page_candidates
-        if item.unavailable_reason is None and (target_page is None or item.scope.page_number == target_page)
-    ]
-    page_candidate = sorted(page_candidates, key=lambda item: item.key)[0] if page_candidates else None
-    if mode in {"a", "d"} and page_candidate is None:
-        return keep_original("whole_page_candidate_unavailable")
-
     original_answer = {
         "schema_version": "chat-answer.v1",
         "status": output.get("status") if output.get("status") in {"answered", "partial"} else "partial",
@@ -200,30 +183,14 @@ def apply_visual_cascade(
     }
 
     try:
-        if mode == "a":
-            strategy = run_mode_a(
-                client, question=question, page_candidate=page_candidate, budget=budget,
-                allowed_evidence_ids=allowed_answer_ids, max_local_calls=max_local_calls,
-                max_tokens=max_tokens, response_format=response_format,
-                unresolved=unresolved, fallback_answer=original_answer,
-            )
-        elif mode == "b":
-            strategy = run_mode_b(
-                client, question=question, pool=pool, budget=budget,
-                allowed_evidence_ids=allowed_answer_ids, max_local_calls=max_local_calls,
-                max_tokens=max_tokens, response_format=response_format,
-                unresolved=unresolved, fallback_answer=original_answer,
-            )
-        elif mode == "d":
-            strategy = run_mode_d(
-                client, question=question, pool=pool, page_candidate=page_candidate,
-                current_answer=original_answer, budget=budget,
-                allowed_evidence_ids=allowed_answer_ids, max_local_calls=max_local_calls,
-                max_verifier_calls=max_verifier_calls, max_tokens=max_tokens,
-                response_format=response_format, unresolved=unresolved,
-            )
-        else:
+        if mode != "b":
             return keep_original("unsupported_cascade_mode", decision="not_applicable")
+        strategy = run_mode_b(
+            client, question=question, pool=pool, budget=budget,
+            allowed_evidence_ids=allowed_answer_ids, max_local_calls=max_local_calls,
+            max_tokens=max_tokens, response_format=response_format,
+            unresolved=unresolved, fallback_answer=original_answer,
+        )
     except (ValueError, OSError, ModelBudgetExceeded) as exc:
         return keep_original(f"strategy_{_safe_error_code(exc)}")
 

@@ -229,7 +229,7 @@ class HierarchyResponseFormatTests(unittest.TestCase):
             calls.append(payload)
             return json_response({"parent_id": "h000"})
 
-        class LegacyClient:
+        class BaselineClient:
             model = "fake"
             max_tokens = 4096
             use_response_format = True
@@ -238,7 +238,7 @@ class HierarchyResponseFormatTests(unittest.TestCase):
             def _post(self, payload):
                 return transport(payload)
 
-        HeadingHierarchyResolver(LegacyClient(), mode="streaming").resolve(
+        HeadingHierarchyResolver(BaselineClient(), mode="streaming").resolve(
             items, [prediction(item, level=6) for item in items],
         )
         self.assertEqual(calls[0]["response_format"], {"type": "json_object"})

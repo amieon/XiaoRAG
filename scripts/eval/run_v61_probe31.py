@@ -8,14 +8,11 @@
 3. 随机满分对照组（12 题）：v4 与 v6fix 均为满分（score==1.0）的题目中按固定种子 20261227 抽取，
    检查审稿新规则（缺失≠0、防顶替）是否误伤原本正确的题。
 
-默认跑“免费修复包”（review_handoff=on，promotion_verify=off）；
-传 --promotion-verify on 可在同一脚本中测带定向核验的版本（默认自动使用独立 tag 目录，不会混续跑）。
+默认跑当前 v6.2 最优配置（review_handoff=on，整页图门控 strict_image_citation，0 额外核验调用）。
 
 用法（PowerShell，先设好 $env:XIAORAG_LLM_API_KEY）：
   .venv\\Scripts\\python.exe scripts/eval/run_v61_probe31.py --dry-run
   .venv\\Scripts\\python.exe scripts/eval/run_v61_probe31.py
-  # 或带核验版：
-  .venv\\Scripts\\python.exe scripts/eval/run_v61_probe31.py --promotion-verify on
 """
 from __future__ import annotations
 
@@ -106,8 +103,6 @@ def ensure_probe_slice() -> tuple[Path, Path, dict[str, list[str]]]:
 
 def _turn_usage(run_dir: Path) -> dict[str, Any]:
     used_tokens = used_calls = 0
-    pv_triggered = pv_supported = pv_rejected = pv_error = 0
-    abstain_extracted_note = 0
     for f in (run_dir / "turns").glob("*.json"):
         try:
             r = json.loads(f.read_text(encoding="utf-8"))["result"]
@@ -116,23 +111,8 @@ def _turn_usage(run_dir: Path) -> dict[str, Any]:
         mu = r.get("model_usage") or {}
         used_tokens += mu.get("used_tokens", 0) or 0
         used_calls += mu.get("used_calls", 0) or 0
-        pv = r.get("promotion_verify_trace") or {}
-        st = pv.get("status")
-        if st == "completed":
-            pv_triggered += 1
-            if pv.get("supported") is True:
-                pv_supported += 1
-            elif pv.get("supported") is False:
-                pv_rejected += 1
-        elif st == "verify_error":
-            pv_error += 1
-        if r.get("answer_promotion_verify_abstained"):
-            abstain_extracted_note += 1
     return {
         "used_tokens": used_tokens, "used_calls": used_calls,
-        "pv_triggered": pv_triggered, "pv_supported": pv_supported,
-        "pv_rejected": pv_rejected, "pv_error": pv_error,
-        "abstain_count": abstain_extracted_note,
     }
 
 
@@ -188,26 +168,6 @@ def write_report(
         f"- 本次切片模型主跑用量（不含抽取器）：**{usage_new['used_calls']} calls / {usage_new['used_tokens']:,} tokens**；官方抽取调用 {new_sum.get('api_calls_this_run')} 次。",
     ]
 
-    if usage_new["pv_triggered"] or usage_new["pv_rejected"]:
-        lines.append(
-            f"- 定向核验统计：触发 {usage_new['pv_triggered']} 次，放行 {usage_new['pv_supported']} 次，"
-            f"拦截 {usage_new['pv_rejected']} 次，核验调用异常 {usage_new['pv_error']} 次。"
-        )
-        abstain_rows = []
-        # 直接按 task_id 索引轮次结果，简洁可靠
-        for f in (new_run / "turns").glob("*.json"):
-            d = json.loads(f.read_text(encoding="utf-8"))
-            r = d["result"]
-            tid = d.get("task_id") or ""
-            if tid in new_rows and r.get("answer_promotion_verify_abstained"):
-                abstain_rows.append(
-                    f"  - `{tid.split(':')[-1]}`：新得分 {new_rows[tid]['score']}，"
-                    f"新抽取 pred=`{new_rows[tid]['pred']}`，金标 `{new_rows[tid]['answer']}`"
-                )
-        if abstain_rows:
-            lines.append("- 被复核拦截后转为拒答的题目明细：")
-            lines.extend(sorted(abstain_rows))
-
     lines.append("")
     for gkey in ("drops", "protect", "control"):
         lines.append(f"## {labels[gkey]} 逐题对照")
@@ -236,8 +196,7 @@ def write_report(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--tag", default=None, help="输出目录前缀；默认按是否开启 promotion_verify 自动命名")
-    ap.add_argument("--promotion-verify", choices=("off", "on"), default="off")
+    ap.add_argument("--tag", default=None, help="输出目录前缀；默认 v61-probe31-free")
     ap.add_argument("--review-handoff", choices=("off", "on"), default="on")
     ap.add_argument("--index", type=Path, default=Path("var/mmlong-exp-116-v4-hfix/unit-index"))
     ap.add_argument("--model", default="deepseek-flash")
@@ -247,7 +206,7 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="0 API 生成切片并预检打印命令，不调用任何模型")
     args = ap.parse_args()
 
-    tag = args.tag or ("v61-probe31-verify" if args.promotion_verify == "on" else "v61-probe31-free")
+    tag = args.tag or "v61-probe31-free"
     tasks, manifest, groups = ensure_probe_slice()
     n_tasks = len(groups["drops"]) + len(groups["protect"]) + len(groups["control"])
     print(f"切片已就绪：{tasks}（共 {n_tasks} 题：抢救 {len(groups['drops'])} / 保护 {len(groups['protect'])} / 对照 {len(groups['control'])}）")
@@ -278,7 +237,7 @@ def main() -> int:
         asset_card_max_items=20, asset_card_char_ratio=0.25,
         page_hint_mode="soft_union", page_direct_max_units=24,
         delivery_page_mode="candidate_pages", eval_contract_v2=True,
-        review_handoff=args.review_handoff, promotion_verify=args.promotion_verify,
+        review_handoff=args.review_handoff,
     )
 
     if completed:

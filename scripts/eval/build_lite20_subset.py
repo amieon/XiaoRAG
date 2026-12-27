@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 from collections import Counter
 import hashlib
 from pathlib import Path
@@ -13,7 +14,6 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from evaluation.io import canonical_json, jsonl_bytes, prepare_empty_output_directory, read_json, read_jsonl, write_json, write_jsonl
 from evaluation.tasks import validate_eval_tasks
-from online.evidence_synthesis import evidence_synthesis_intent
 from online.visual_count import visual_count_intent
 
 
@@ -52,6 +52,54 @@ def has_adjacent_missing(gold: list[int], retrieved: set[int]) -> bool:
         page not in retrieved and (page - 1 in retrieved or page + 1 in retrieved)
         for page in gold
     )
+
+
+def evidence_synthesis_intent(question: str, evidence_view: dict) -> dict:
+    """历史 SLIDERS-Lite 子集分桶用的纯规则操作意图判定（仅用于离线子集复现，不在线调用）。"""
+    evidence = evidence_view.get("evidence") or []
+    if visual_count_intent(question).get("supported"):
+        return {"trigger": False, "reason": "visual_count_handled_elsewhere"}
+    if len(evidence) < 2:
+        return {"trigger": False, "reason": "fewer_than_two_evidence_items"}
+    text = question.casefold()
+
+    operation = None
+    if re.search(r"\b(?:average|mean)\b|平均", text):
+        operation = "mean"
+    elif re.search(r"\b(?:total|sum|altogether|combined|in\s+total)\b|总计|合计|求和", text):
+        if not re.search(r"\bhow\s+many\b", text):
+            operation = "sum"
+    elif re.search(r"\b(?:percentage\s+change|percent\s+change|what\s+percentage)\b|百分比变化|变化率", text):
+        operation = "percentage"
+    elif re.search(r"\b(?:ratio|proportion)\b|比例", text):
+        operation = "ratio"
+    elif re.search(
+        r"\b(?:difference|gap|how\s+much\s+(?:more|less|higher|lower)|how\s+many\s+more|"
+        r"higher\s+by|lower\s+by|increase\s+by|decrease\s+by)\b|相差|差多少|多多少|少多少",
+        text,
+    ) or re.search(r"\bgap\b|差距", text):
+        operation = "difference"
+    elif re.search(r"\b(?:highest|maximum|max|largest)\b|最高|最大", text):
+        operation = "max"
+    elif re.search(r"\b(?:lowest|minimum|min|smallest)\b|最低|最小", text):
+        operation = "min"
+    elif re.search(r"\bcompare\b|\bcomparison\b|\bwhich\b.*\b(?:higher|lower|greater|more|less)\b|比较|对比", text):
+        operation = "comparison"
+
+    if operation is not None:
+        return {
+            "trigger": True, "record_kind": "numeric", "operation": operation,
+            "reason": "numeric_operation_intent",
+        }
+    if re.search(
+        r"\b(?:list\s+(?:all|the)|name\s+all|enumerate)\b|列出全部|逐一列出|枚举",
+        question, re.IGNORECASE,
+    ):
+        return {
+            "trigger": True, "record_kind": "list", "operation": "list_consolidate",
+            "reason": "explicit_list_consolidation_intent",
+        }
+    return {"trigger": False, "reason": "no_supported_synthesis_intent"}
 
 
 def intent_for_question(task, run):

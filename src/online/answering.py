@@ -60,24 +60,6 @@ EVAL_ANSWER_CONTRACT_PROMPT = (
 )
 
 
-# 可选的硬条件保真补充规则（默认不注入；日常对话同样适用的通用原则，不含评测专用话术）。
-CONDITION_FIDELITY_ANSWERER_EXTRA = (
-    "补充原则：1）用户明确指定的年份、期间、人群对象和机构/指标专名是硬条件：证据只有相邻年份、"
-    "其他人群或相近缩写实体时，不得当作笔误替代其数值作答；核对附带整页图后确认文档未提供该条件数据时，"
-    "直接如实说明文档没有提供所问条件的数据。2）问“多少人/how many people”而证据给百分比时，"
-    "先找准该百分比所属人群的样本基数（区分总体样本数与子群体样本数），换算成人数并四舍五入取整，不要只给百分比。"
-    "3）第一句先给答案本体，解释放后面；整页图与 OCR 文字在表头、行列对齐、图注或数字上有出入时，以原页图为准。"
-)
-
-CONDITION_FIDELITY_EVAL_EXTRA = (
-    "补充契约：只有答案确含两个及以上并列条目时才写 JSON 字符串数组；只有一个名称、数值或短语时"
-    "直接写原文本身，绝不套 [\"...\"] 方括号。数值与百分比答案不带 % 符号（写 41 不写 41%），"
-    "短答案末尾不加句号，数值直接写在开头不要藏在长括号说明后。确实未找到所问条件的数据时，"
-    "明确写 Not answerable 或用 The document does not provide ... 句式说明文档未提供该项数据"
-    "（不要说看不清或无法读取文档），且拒答句里不要列出其他年份或邻近对象的数值。"
-)
-
-
 CITATION_REPAIR_MODES = ("off", "id_sync")
 
 
@@ -158,16 +140,6 @@ EVAL_ANSWER_CONTRACT_V2_EXTRA = (
 )
 
 
-# 开启 v2 评测契约时替代 CONDITION_FIDELITY_ANSWERER_EXTRA：去掉误杀百分比题的“强制人数换算”，改为按原文单位作答。
-CONDITION_FIDELITY_ANSWERER_EXTRA_V2 = (
-    "补充原则：1）用户明确指定的年份、期间、人群对象和机构/指标专名是硬条件：证据只有相邻年份、"
-    "其他人群或相近缩写实体时，不得当作笔误替代其数值作答；核对附带整页图后确认文档未提供该条件数据时，"
-    "直接如实说明文档没有提供所问条件的数据。2）百分比与人数口径以原文图表单位为准：若原文图表/表格给出的是"
-    "百分比（%）且题面未明确要求按样本基数换算绝对人数，直接按原文百分比作答，不要自行寻找样本基数换算成人数。"
-    "3）先给答案本体；整页图与 OCR 文字在表头、行列对齐、图注或数字上有出入时，以原页图为准。"
-)
-
-
 def validate_chat_answer(value: Any, *, allowed_evidence_ids: set[str]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError("chat_answer_requires_object")
@@ -241,17 +213,6 @@ class EvidenceAnswerer:
         if not evidence:
             raise ValueError("answerer_requires_retained_evidence")
         allowed_ids = {row["evidence_id"] for row in evidence}
-        synthesis = evidence_view.get("evidence_synthesis")
-        synthesis_prompt = ""
-        if isinstance(synthesis, Mapping):
-            synthesis_prompt = (
-                "\nevidence_synthesis 是程序对当前证据做去重和原文定位后的结构化记录，不是额外事实来源。"
-                "每条记录必须回查其 quote 和 evidence_id；conflict 非空或记录标为 conflict 时，不得静默选择冲突值。"
-                "calculation_results 中给出了通过数值与单位检查的确定性计算，只有其输入记录确实对应问题所问对象、平台、期间和口径时才采用；"
-                "quote_source=page_image 的记录来自程序核验后附带的整页图，quote 不要求能在 OCR 文本中找到，可用于补足或纠正该页 OCR 缺漏／错配。"
-                "source_mode=verified_page_images 时，records 为空是正常的：直接阅读随消息附带的整页图和 target_scope，以图中明确印出的数值为准；"
-                "但答案只能引用当前 evidence 中的真实 evidence_id，且不得把表中不存在的对象写入答案。"
-            )
         delivery = evidence_view.get("answer_context_page_delivery")
         delivery_prompt = ""
         if isinstance(delivery, Mapping):
@@ -271,14 +232,12 @@ class EvidenceAnswerer:
             )
         evidence_prompt = {
             key: value for key, value in model_evidence_view(evidence_view).items()
-            if key not in {"evidence_synthesis", "answer_context_page_delivery"}
+            if key != "answer_context_page_delivery"
         }
         payload: dict[str, Any] = {
             "question": question, "answer_mode": answer_mode,
             "evidence": evidence_prompt, "gaps": list(gaps),
         }
-        if synthesis_prompt:
-            payload["evidence_synthesis"] = synthesis
         if delivery_prompt:
             payload["answer_context_page_delivery"] = delivery
         if handoff_prompt:
@@ -308,7 +267,6 @@ class EvidenceAnswerer:
                 self.system_prompt
                 + (VISION_IMAGE_COUNTING_PROMPT if images else "")
                 + no_image_partial_prompt
-                + synthesis_prompt
                 + delivery_prompt
                 + handoff_prompt
                 + ("\n" + self.output_instruction if self.output_instruction else "")

@@ -115,10 +115,9 @@ def main() -> int:
         "--vision-final-open", "--vision-page-root", "var/mmlong-exp-116-v2/parsed/documents",
         "--vision-max-crops", "4", "--vision-max-pages", "2",
         "--vision-cascade-mode", "b", "--vision-cascade-max-images", "10",
-        "--vision-cascade-max-calls", "24", "--vision-cascade-max-verifier-calls", "2",
+        "--vision-cascade-max-calls", "24",
         "--vision-cascade-max-tokens", "1600", "--vision-cascade-unresolved", "keep_original",
         "--neighbor-expansion", "auto",
-        "--evidence-synthesis", "off", "--evidence-synthesis-max-tokens", "1600",
         "--answer-context-page-delivery", "conservative_append",
         "--answer-view-filter-mode", args.view_filter_mode,
     ]

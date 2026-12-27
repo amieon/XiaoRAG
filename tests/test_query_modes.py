@@ -198,7 +198,7 @@ def test_main_rejects_missing_mode_requirements(argv, expected_error, capsys):
     assert expected_error in capsys.readouterr().err
 
 
-def test_legacy_rerank_model_without_mode_still_selects_rrf_rerank():
+def test_baseline_rerank_model_without_mode_still_selects_rrf_rerank():
     ns = namespace()
     selected = []
 

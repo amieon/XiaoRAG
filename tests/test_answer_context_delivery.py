@@ -9,8 +9,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from online.answer_context_delivery import (
-    apply_answer_context_delivery, candidate_evidence_ids, delivery_gate,
-    merge_append_only_pages, merge_delivery_images, missing_page_candidates,
+    apply_answer_context_delivery, delivery_gate,
+    merge_append_only_pages, missing_page_candidates,
 )
 from online.answering import EvidenceAnswerer
 from online.chat import AdaptiveChatEngine
@@ -29,21 +29,14 @@ def image(sha, *, page=20, kind="page", eid="ev_a"):
 def test_gate_triggers_on_nonready_review_without_keyword_gate():
     # 自然语言问数值/矩形位置时题面不带 table/chart 字样，非 ready 也必须能补页图
     rev_need = [{"status": "need_more"}]
-    g1 = delivery_gate("What is the revenue?", rev_need, mode="conservative")
+    g1 = delivery_gate("What is the revenue?", rev_need, mode="conservative_append")
     assert g1["trigger"] and g1["visual_or_table_question"] is False
-    g2 = delivery_gate("What words are inside the first rectangle on page 2?", rev_need, mode="conservative")
+    g2 = delivery_gate("What words are inside the first rectangle on page 2?", rev_need, mode="conservative_append")
     assert g2["trigger"] and g2["visual_or_table_question"] is False
-    g3 = delivery_gate("What is in the chart?", rev_need, mode="conservative")
+    g3 = delivery_gate("What is in the chart?", rev_need, mode="conservative_append")
     assert g3["trigger"] and g3["visual_or_table_question"] is True
-    assert not delivery_gate("What is in the chart?", [{"status": "ready"}], mode="conservative")["trigger"]
+    assert not delivery_gate("What is in the chart?", [{"status": "ready"}], mode="conservative_append")["trigger"]
     assert not delivery_gate("What is in the chart?", rev_need, mode="off")["trigger"]
-
-    reviews = [
-        {"answer_evidence_ids": ["ev_b", "ev_a"]},
-        {"answer_evidence_ids": ["ev_a", "ev_hidden"]},
-    ]
-    ids = candidate_evidence_ids(reviews, fallback_ids=["ev_a"], visible_ids={"ev_a", "ev_b"})
-    assert ids == ["ev_b", "ev_a"]  # 只去重排序，ev_hidden 不在允许引用视图，被剔除
 
 
 def test_apply_delivery_appends_pages_for_non_keyword_question_conservative_append(monkeypatch):
@@ -68,55 +61,6 @@ def test_apply_delivery_appends_pages_for_non_keyword_question_conservative_appe
     assert trace["status"] == "applied" and trace["gate"]["trigger"] is True
     assert len(merged) == 1 and merged[0]["audit"]["page_number"] == 30
     assert prompt is not None
-
-
-def test_merge_prioritizes_delivery_pages_and_keeps_caps():
-    current = [image("old", page=1), image("crop", kind="crop", page=2)]
-    delivery = [image("p20"), image("p21", page=21), image("p22", page=22), image("p20")]
-    merged, info = merge_delivery_images(delivery, current, max_crops=4, max_pages=2)
-    assert [x["audit"]["sha256"] for x in merged] == ["p20", "p21", "crop"]
-    assert info["merged_page_image_count"] == 2 and info["merged_image_count"] == 3
-
-
-def test_apply_delivery_filters_candidates_to_visible_view(monkeypatch):
-    seen = {}
-
-    def fake_build(_contexts, ids, **_kwargs):
-        seen["ids"] = list(ids)
-        return [image("p20")], {"image_count": 1, "page_count": 1, "images": [image("p20")["audit"]], "rejected": []}
-
-    monkeypatch.setattr(vision_module, "build_final_open_images", fake_build)
-    reviews = [{"status": "need_more", "answer_evidence_ids": ["ev_hidden", "ev_a"]}]
-    evidence_view = {"evidence": [{"evidence_id": "ev_a"}]}
-    merged, trace, prompt = apply_answer_context_delivery(
-        mode="conservative", question="What is in the chart?", contexts=[{"evidence": []}],
-        evidence_view=evidence_view, reviews=reviews, current_images=[], service=object(),
-        asset_root="managed", page_root=None, max_crops=4, max_pages=2,
-    )
-    assert seen["ids"] == ["ev_a"] and len(merged) == 1
-    assert trace["status"] == "applied" and trace["image_set_changed"] is True
-    assert prompt["attached_delivery_evidence_ids"] == ["ev_a"]
-
-
-def test_apply_delivery_is_strict_noop_when_image_set_unchanged(monkeypatch):
-    current = [image("p20", page=20, eid="ev_a")]
-
-    def fake_build(_contexts, ids, **_kwargs):
-        return [image("p20", page=20, eid=ids[0])], {
-            "image_count": 1, "page_count": 1, "images": [], "rejected": [],
-        }
-
-    monkeypatch.setattr(vision_module, "build_final_open_images", fake_build)
-    reviews = [{"status": "need_more", "answer_evidence_ids": ["ev_a"]}]
-    evidence_view = {"evidence": [{"evidence_id": "ev_a"}]}
-    merged, trace, prompt = apply_answer_context_delivery(
-        mode="conservative", question="What is in the chart?", contexts=[{"evidence": []}],
-        evidence_view=evidence_view, reviews=reviews, current_images=current,
-        service=object(), asset_root="managed", page_root=None, max_crops=4, max_pages=2,
-    )
-    assert merged == current and prompt is None
-    assert trace["status"] == "no_op" and trace["reason"] == "image_set_unchanged"
-    assert trace["image_set_changed"] is False
 
 
 def test_answerer_receives_delivery_prompt_without_loosening_citations():
@@ -158,8 +102,10 @@ class Service:
             "query_plan": plan, "coverage": {}, "conflicts": [], "gaps": [],
             "evidence_groups": [{"group_id": "g1", "group_ids": []}],
             "evidence": [
-                {"evidence_id": "ev_a", "unit_id": "u1", "body_text": "chart text", "page_numbers": [20]},
-                {"evidence_id": "ev_b", "unit_id": "u2", "body_text": "other", "page_numbers": [21]},
+                {"evidence_id": "ev_a", "unit_id": "u1", "body_text": "chart text", "page_numbers": [20],
+                 "source_refs": [{"page_number": 20, "page_image_ref": "pages/0020.png"}]},
+                {"evidence_id": "ev_b", "unit_id": "u2", "body_text": "other", "page_numbers": [21],
+                 "source_refs": [{"page_number": 21, "page_image_ref": "pages/0021.png"}]},
             ],
         }
 
@@ -213,7 +159,7 @@ def test_engine_integration_is_opt_in_and_promotes_partial_when_pages_attached(m
     engine = AdaptiveChatEngine(
         service=Service(), principals={"group:dev"}, planner=Planner(), reviewer=NonReadyReviewer(),
         answerer=answerer, guardrails=PlanGuardrails(), max_replan_rounds=0,
-        vision_asset_root="managed-assets", answer_context_page_delivery="conservative",
+        vision_asset_root="managed-assets", answer_context_page_delivery="conservative_append",
     )
     result = engine.run_turn("What is in the chart?", {})
     assert result["status"] == "answered" and result["answer_promoted_from_partial"] is True
@@ -270,7 +216,7 @@ def test_retry_keeps_images_and_delivery_prompt_consistent_with_pruned_view(monk
         service=TwoEvidenceService(), principals={"group:dev"}, planner=Planner(),
         reviewer=OpenReviewer(), answerer=answerer, guardrails=PlanGuardrails(),
         max_replan_rounds=0, evidence_view_chars=20000,
-        vision_asset_root="managed-assets", answer_context_page_delivery="conservative",
+        vision_asset_root="managed-assets", answer_context_page_delivery="conservative_append",
     )
     result = engine.run_turn("What is in the chart?", {})
     assert result.get("answer_retry_count") == 1 and len(answerer.seen) == 2
@@ -405,8 +351,6 @@ def test_cli_config_flag_is_explicit_and_default_off():
     ]
     default_config = ns["_config"](ns["build_parser"]().parse_args(required))
     assert default_config["answer_context_page_delivery"] == "off"
-    custom = ns["_config"](ns["build_parser"]().parse_args(required + ["--answer-context-page-delivery", "conservative"]))
-    assert custom["answer_context_page_delivery"] == "conservative"
     append_cfg = ns["_config"](ns["build_parser"]().parse_args(required + ["--answer-context-page-delivery", "conservative_append"]))
     assert append_cfg["answer_context_page_delivery"] == "conservative_append"
     AdaptiveChatEngine(

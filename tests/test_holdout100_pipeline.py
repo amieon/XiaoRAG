@@ -122,48 +122,50 @@ def test_link_source_pdfs_and_verify_consistency(tmp_path):
 def test_build_holdout_run_args_arm_isolation_and_sign_test():
     base = hrun.build_holdout_run_args(
         tasks=Path("t.jsonl"), task_manifest=Path("m.json"), index_dir=Path("idx"),
-        run_dir=Path("runA"), vision_page_root=Path("vp"),
-        delivery_mode="conservative_append", constraint_gate="off",
-        condition_fidelity_prompt=False, resume=False,
+        run_dir=Path("runA"), vision_page_root=Path("vp"), arm="baseline", resume=False,
     )
     improved = hrun.build_holdout_run_args(
         tasks=Path("t.jsonl"), task_manifest=Path("m.json"), index_dir=Path("idx"),
-        run_dir=Path("runB"), vision_page_root=Path("vp"),
-        delivery_mode="conservative_append_all", constraint_gate="year_consistency",
-        condition_fidelity_prompt=True, resume=True,
+        run_dir=Path("runB"), vision_page_root=Path("vp"), arm="improved", resume=True,
     )
-    assert "--condition-fidelity-prompt" not in base
-    assert base[base.index("--constraint-gate") + 1] == "off"
-    assert base[base.index("--answer-context-page-delivery") + 1] == "conservative_append"
-    assert "--resume" not in base
+    assert base[base.index("--evidence-pool-mode") + 1] == "baseline"
+    assert base[base.index("--page-hint-mode") + 1] == "hard"
+    assert base[base.index("--delivery-page-mode") + 1] == "baseline"
+    assert base[base.index("--promotion-gate") + 1] == "baseline"
+    assert base[base.index("--review-handoff") + 1] == "off"
+    assert "--eval-contract-v2" not in base and "--resume" not in base
 
-    assert "--condition-fidelity-prompt" in improved
-    assert improved[improved.index("--constraint-gate") + 1] == "year_consistency"
-    assert improved[improved.index("--answer-context-page-delivery") + 1] == "conservative_append_all"
-    assert improved[-1] == "--resume"
+    assert improved[improved.index("--evidence-pool-mode") + 1] == "content_first"
+    assert improved[improved.index("--page-hint-mode") + 1] == "soft_union"
+    assert improved[improved.index("--delivery-page-mode") + 1] == "candidate_pages"
+    assert improved[improved.index("--promotion-gate") + 1] == "strict_image_citation"
+    assert improved[improved.index("--review-handoff") + 1] == "on"
+    assert "--eval-contract-v2" in improved and improved[-1] == "--resume"
 
-    # 两臂共享完全相同的检索/预算/视觉参数（去掉模式开关差异与输出目录后逐参对比）
-    diff_flags = {"--output-dir", "--answer-context-page-delivery", "--constraint-gate"}
-    base_pairs = {}
-    i = 0
-    while i < len(base):
-        if base[i] in diff_flags:
-            i += 2
-            continue
-        if base[i] == "--resume":
-            i += 1
-            continue
-        base_pairs[base[i]] = base[i + 1] if i + 1 < len(base) and not base[i + 1].startswith("--") else None
-        i += 2 if base_pairs[base[i]] is not None else 1
-    imp_pairs = {}
-    i = 0
-    while i < len(improved):
-        if improved[i] in diff_flags or improved[i] in ("--condition-fidelity-prompt", "--resume"):
-            i += 1 if improved[i] in ("--condition-fidelity-prompt", "--resume") else 2
-            continue
-        imp_pairs[improved[i]] = improved[i + 1] if i + 1 < len(improved) and not improved[i + 1].startswith("--") else None
-        i += 2 if imp_pairs[improved[i]] is not None else 1
-    assert base_pairs == imp_pairs
+    # 除实验开关、输出目录、resume 外，两臂共享完全相同的检索/预算/视觉参数
+    diff_flags = {
+        "--output-dir", "--evidence-pool-mode", "--citation-repair",
+        "--promotion-gate", "--page-hint-mode", "--page-direct-max-units",
+        "--delivery-page-mode", "--review-handoff",
+    }
+
+    def pairs_of(argv):
+        out = {}
+        i = 0
+        while i < len(argv):
+            tok = argv[i]
+            if tok in diff_flags:
+                i += 2
+                continue
+            if tok in ("--eval-contract-v2", "--resume"):
+                i += 1
+                continue
+            nxt = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("--") else None
+            out[tok] = nxt
+            i += 2 if nxt is not None else 1
+        return out
+
+    assert pairs_of(base) == pairs_of(improved)
 
     assert hrun.sign_test_p_value(0, 0) == 1.0
     assert hrun.sign_test_p_value(10, 0) < 0.01

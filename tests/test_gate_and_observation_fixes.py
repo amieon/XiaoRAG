@@ -493,52 +493,6 @@ def test_max_pages_zero_disables_page_delivery(monkeypatch):
     assert trace["reason"] == "vision_max_pages_disabled"
 
 
-def test_delivery_images_cannot_bypass_block_unverified_text_answer(monkeypatch):
-    from test_online_chat import (
-        FakeSession, StubAnswerer, StubPlanner, StubReviewer, make_engine, make_plan,
-        review, text_unit,
-    )
-    import online.evidence_synthesis as synthesis_module
-
-    def fake_build(_contexts, ids, **_kwargs):
-        return [], {"image_count": 0, "page_count": 0, "images": [], "rejected": []}
-
-    monkeypatch.setattr(vision_module, "build_final_open_images", fake_build)
-    monkeypatch.setattr(
-        synthesis_module, "evidence_synthesis_intent",
-        lambda question, view: {
-            "trigger": True, "reason": "test_trigger", "operation": "difference",
-        },
-    )
-
-    engine = make_engine(
-        FakeSession([text_unit("u1", "正文")]),
-        StubPlanner(make_plan()),
-        StubReviewer(review(
-            "need_more", query="inspect image",
-            groups=[{"group_id": "g1", "query": "inspect image", "required": True}],
-        )),
-        StubAnswerer(),
-        max_replan_rounds=0, evidence_synthesis_mode="auto",
-        answer_context_page_delivery="conservative_append",
-        vision_asset_root="managed-assets",
-    )
-    monkeypatch.setattr(
-        engine, "_run_synthesis_with_visual_check",
-        lambda **kwargs: (
-            None,
-            {"mode": "auto", "status": "fallback",
-             "block_unverified_text_answer": True},
-            [],
-        ),
-    )
-    result = engine.run_turn("图里是什么", {})
-    trace = result.get("answer_context_page_delivery") or {}
-    assert trace.get("status") == "not_applicable"
-    assert trace.get("reason") == "blocked_unverified_text_answer"
-    assert result.get("answer_promoted_from_partial") is not True
-
-
 def test_proxy_endpoint_deepseek_model_still_receives_official_thinking_field():
     sent = []
 

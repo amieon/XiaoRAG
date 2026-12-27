@@ -87,7 +87,7 @@ def main():
             asset_root=args.asset_root, page_root=args.page_root, max_crops=4, max_pages=2,
         )
         on_images, delivery_trace, delivery_prompt = apply_answer_context_delivery(
-            mode="conservative", question=task["question"], contexts=contexts,
+            mode="conservative_append", question=task["question"], contexts=contexts,
             evidence_view=evidence_view, reviews=reviews, current_images=current_images,
             service=service, asset_root=str(args.asset_root), page_root=str(args.page_root),
             max_crops=4, max_pages=2,

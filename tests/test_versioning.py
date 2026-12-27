@@ -346,8 +346,8 @@ def test_publish_cli_needs_only_input_and_store(tmp_path):
     assert result["embedding_model"] == "upstream-precomputed-model"
 
 
-def test_publish_rejects_existing_legacy_version_chain(tmp_path):
-    source = tmp_path / "legacy-chain.txt"
+def test_publish_rejects_existing_baseline_version_chain(tmp_path):
+    source = tmp_path / "baseline-chain.txt"
     source.write_text("版本零", encoding="utf-8")
     store = tmp_path / "store"
     first = write_export(tmp_path, "first", [(["章节"], ["正文零"])], source)
@@ -367,9 +367,9 @@ def test_publish_rejects_existing_legacy_version_chain(tmp_path):
 
 
 def test_publish_rejects_export_without_explicit_path_identity(tmp_path):
-    source = tmp_path / "legacy.txt"
+    source = tmp_path / "baseline.txt"
     source.write_text("旧产物", encoding="utf-8")
-    export = write_export(tmp_path, "legacy-export", [(["章节"], ["正文"])], source)
+    export = write_export(tmp_path, "baseline-export", [(["章节"], ["正文"])], source)
     manifest_path = export / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest.pop("identity_scheme")

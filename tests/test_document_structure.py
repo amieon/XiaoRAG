@@ -235,7 +235,7 @@ class DocumentStructureTests(unittest.TestCase):
         self.assertIn('"status":"success"', by_id["doc_json_p0001_b0000"].text)
         self.assertTrue(by_id["doc_json_p0001_b0000"].source_page_result.endswith("#native_only"))
 
-    def test_legacy_prediction_without_document_id_still_rejects_unknown_blocks(self):
+    def test_baseline_prediction_without_document_id_still_rejects_unknown_blocks(self):
         blocks = [{"block_id": "a0", "kind": "paragraph", "text": "正文", "metadata": {}}]
         with self.assertRaisesRegex(ValueError, "predictions_reference_unknown_blocks"):
             build_chapter_tree(

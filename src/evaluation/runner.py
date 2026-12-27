@@ -250,23 +250,20 @@ def run_from_chat_result(
 
 
 def _answer_output_instruction(
-    task: Mapping[str, Any], *, condition_fidelity: bool = False, eval_contract_v2: bool = False,
+    task: Mapping[str, Any], *, eval_contract_v2: bool = False,
 ) -> str:
     # 仅评测 --concise-answers 开启时注入；严禁读取 task["answer_spec"]（防金标类型/数值泄漏）。
     # 通用拒答与 Final Open 规则已在基础 prompt 说明，这里只补评测格式契约与防猜极值约束。
-    from online.answering import (
-        CONDITION_FIDELITY_EVAL_EXTRA, EVAL_ANSWER_CONTRACT_PROMPT, EVAL_ANSWER_CONTRACT_V2_EXTRA,
-    )
+    from online.answering import EVAL_ANSWER_CONTRACT_PROMPT, EVAL_ANSWER_CONTRACT_V2_EXTRA
 
     _ = task
-    base = (
+    out = (
         "本次为基准评测，answer_mode=answered（含 Final Open 图片补足后改为 status=answered）时，"
         "答案主体取最短充分的原文短语或数值，不写背景与计算过程，仍须追加真实 [evidence_id] 引用。"
         + EVAL_ANSWER_CONTRACT_PROMPT
         + "若问题要求最大、最高、排名或完整比较，而证据未覆盖全部必要比较对象，"
         "不得给出确定答案、名次或唯一候选，也不得把当前唯一可见候选当成第一名。"
     )
-    out = base + (CONDITION_FIDELITY_EVAL_EXTRA if condition_fidelity else "")
     if eval_contract_v2:
         out += EVAL_ANSWER_CONTRACT_V2_EXTRA
     return out
@@ -316,22 +313,11 @@ def _engine_for_task(
             response_format=response_format,
         )
     )
-    condition_fidelity = bool(config.get("condition_fidelity_prompt", False))
     eval_v2 = bool(config.get("eval_contract_v2", False))
     reviewer_extra = ""
-    answerer_extra = ""
-    if condition_fidelity:
-        from online.planner import (
-            CONDITION_FIDELITY_REVIEWER_EXTRA, CONDITION_FIDELITY_REVIEWER_EXTRA_V2,
-        )
-        from online.answering import (
-            CONDITION_FIDELITY_ANSWERER_EXTRA, CONDITION_FIDELITY_ANSWERER_EXTRA_V2,
-        )
-        reviewer_extra = CONDITION_FIDELITY_REVIEWER_EXTRA_V2 if eval_v2 else CONDITION_FIDELITY_REVIEWER_EXTRA
-        answerer_extra = CONDITION_FIDELITY_ANSWERER_EXTRA_V2 if eval_v2 else CONDITION_FIDELITY_ANSWERER_EXTRA
     if eval_v2:
         from online.planner import REVIEWER_REFILL_QUERY_V2_EXTRA
-        reviewer_extra = (reviewer_extra + "\n" + REVIEWER_REFILL_QUERY_V2_EXTRA).strip()
+        reviewer_extra = REVIEWER_REFILL_QUERY_V2_EXTRA
     return AdaptiveChatEngine(
         service=service, principals=set(config["principals"]),
         planner=planner,
@@ -342,12 +328,9 @@ def _engine_for_task(
         answerer=EvidenceAnswerer(
             client, max_tokens=config["answer_max_tokens"], response_format=response_format,
             output_instruction=(
-                _answer_output_instruction(
-                    task, condition_fidelity=condition_fidelity, eval_contract_v2=eval_v2,
-                )
+                _answer_output_instruction(task, eval_contract_v2=eval_v2)
                 if config.get("concise_answers") else ""
             ),
-            system_prompt_extra=answerer_extra,
             citation_repair=config.get("citation_repair", "off"),
         ),
         guardrails=guardrails, max_replan_rounds=chat["max_replan_rounds"],
@@ -363,22 +346,17 @@ def _engine_for_task(
         vision_cascade_mode=config.get("vision_cascade_mode", "off"),
         vision_cascade_max_images=config.get("vision_cascade_max_images", 8),
         vision_cascade_max_calls=config.get("vision_cascade_max_calls", 10),
-        vision_cascade_max_verifier_calls=config.get("vision_cascade_max_verifier_calls", 2),
         vision_cascade_max_tokens=config.get("vision_cascade_max_tokens", 1600),
         vision_cascade_unresolved=config.get("vision_cascade_unresolved", "partial"),
-        evidence_synthesis_mode=config.get("evidence_synthesis", "off"),
-        evidence_synthesis_max_tokens=config.get("evidence_synthesis_max_tokens", 1600),
         answer_context_page_delivery=config.get("answer_context_page_delivery", "off"),
         answer_view_filter_mode=config.get("answer_view_filter_mode", "strict"),
         answer_view_filter_max_extra=config.get("answer_view_filter_max_extra", 8),
-        constraint_gate=config.get("constraint_gate", "off"),
-        evidence_pool_mode=config.get("evidence_pool_mode", "legacy"),
+        evidence_pool_mode=config.get("evidence_pool_mode", "baseline"),
         asset_card_max_items=config.get("asset_card_max_items", 20),
         asset_card_char_ratio=config.get("asset_card_char_ratio", 0.25),
-        promotion_gate=config.get("promotion_gate", "legacy"),
-        delivery_page_mode=config.get("delivery_page_mode", "legacy"),
+        promotion_gate=config.get("promotion_gate", "baseline"),
+        delivery_page_mode=config.get("delivery_page_mode", "baseline"),
         review_handoff=config.get("review_handoff", "off"),
-        promotion_verify=config.get("promotion_verify", "off"),
     )
 
 
@@ -445,25 +423,13 @@ def run_xiaorag_evaluation(
     missing = sorted(required_docs - index_docs)
     if missing:
         raise ValueError(f"eval_index_missing_task_documents:{','.join(missing)}")
-    reranker = None
-    reranker_model = settings.get("reranker_model")
-    if reranker_model:
-        from hybrid_retrieval.reranking import CrossEncoderReranker
-        reranker = CrossEncoderReranker(
-            reranker_model, device=settings.get("reranker_device", "cpu"),
-            batch_size=settings.get("reranker_batch_size", 8),
-            max_length=settings.get("reranker_max_length", 512),
-            allow_download=False,
-        )
     service = EvidenceTaskService(
-        session, index_id=index_id, reranker=reranker,
-        rerank_k=settings.get("rerank_k", 50),
-        boilerplate_demotion=settings.get("boilerplate_demotion", False),
+        session, index_id=index_id,
         accepted_quality_statuses=tuple(config["accepted_quality_statuses"]),
         evidence_source="knowledge_units",
         routing={
             "neighbor_expansion": config.get("neighbor_expansion", "off"),
-            "context_pool_mode": config.get("evidence_pool_mode", "legacy"),
+            "context_pool_mode": config.get("evidence_pool_mode", "baseline"),
             "page_hint_mode": config.get("page_hint_mode", "hard"),
             "page_direct_max_units": config.get("page_direct_max_units", 24),
         },

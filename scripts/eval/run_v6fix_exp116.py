@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """v6fix 完整验证包（批次 1 + 选项 A）在 exp-116 开发集上的一键验证脚本。
 
-完整 v6fix 默认开启的机制（全部有独立开关，基线/legacy 默认全部保持原行为）：
+完整 v6fix 默认开启的机制（全部有独立开关，基线/baseline 默认全部保持原行为）：
 - 批次 1：视图正文优先分池（--evidence-pool-mode content_first）、引用 ID 对齐（--citation-repair id_sync）、
   严格视觉上浮门控（--promotion-gate strict_image_citation）；
 - 选项 A 页码与封面：页码线索软并集 + 前置页/目标页正文直取（--page-hint-mode soft_union --page-direct-max-units N）；
@@ -37,22 +37,27 @@ from run_v4_full116 import (  # noqa: E402
     build_run_args, is_main_run_completed, preflight, _run_step,
 )
 
-# 本包新增的 frozen 配置键（旧 manifest 没有这些键时，默认值等价于 legacy/off/hard/False）
+# 本包新增的 frozen 配置键（旧 manifest 没有这些键时，默认值等价于 baseline/off/hard/False）
 NEW_FROZEN_DEFAULTS = {
-    "evidence_pool_mode": "legacy",
+    "evidence_pool_mode": "baseline",
     "asset_card_max_items": 20,
     "asset_card_char_ratio": 0.25,
     "citation_repair": "off",
-    "promotion_gate": "legacy",
+    "promotion_gate": "baseline",
     "page_hint_mode": "hard",
     "page_direct_max_units": 24,
-    "delivery_page_mode": "legacy",
+    "delivery_page_mode": "baseline",
     "eval_contract_v2": False,
-    # 老 v4 manifest 尚未记录这两个键时的语义默认值（False/off 与现默认完全一致）
-    "condition_fidelity_prompt": False,
-    "constraint_gate": "off",
+    # 老 v4 manifest 尚未记录审稿交接键时的语义默认值（off 与现默认完全一致）
     "review_handoff": "off",
-    "promotion_verify": "off",
+}
+
+
+REMOVED_FROZEN_KEYS = {
+    "reranker_model", "reranker_device", "reranker_batch_size", "reranker_max_length",
+    "rerank_k", "boilerplate_demotion", "evidence_synthesis", "evidence_synthesis_max_tokens",
+    "constraint_gate", "condition_fidelity_prompt", "promotion_verify",
+    "vision_cascade_max_verifier_calls",
 }
 
 
@@ -60,8 +65,8 @@ def build_v6fix_run_args(
     base_args: list[str], *, evidence_pool_mode: str, citation_repair: str,
     promotion_gate: str, asset_card_max_items: int, asset_card_char_ratio: float,
     page_hint_mode: str = "hard", page_direct_max_units: int = 24,
-    delivery_page_mode: str = "legacy", eval_contract_v2: bool = False,
-    review_handoff: str = "off", promotion_verify: str = "off",
+    delivery_page_mode: str = "baseline", eval_contract_v2: bool = False,
+    review_handoff: str = "off",
 ) -> list[str]:
     extra = [
         "--evidence-pool-mode", evidence_pool_mode,
@@ -73,7 +78,6 @@ def build_v6fix_run_args(
         "--page-direct-max-units", str(page_direct_max_units),
         "--delivery-page-mode", delivery_page_mode,
         "--review-handoff", review_handoff,
-        "--promotion-verify", promotion_verify,
     ]
     if eval_contract_v2:
         extra.append("--eval-contract-v2")
@@ -139,9 +143,13 @@ def _frozen_diff(run_dir_a: Path | None, run_dir_b: Path | None) -> dict[str, An
         return {"available": False}
     fa = _load_json(fa_path).get("frozen") or {}
     fb = _load_json(fb_path).get("frozen") or {}
-    for k in sorted(set(fa) | set(fb)):
-        va = fa.get(k, NEW_FROZEN_DEFAULTS.get(k, "<MISSING>"))
-        vb = fb.get(k, NEW_FROZEN_DEFAULTS.get(k, "<MISSING>"))
+    def norm(val: Any) -> Any:
+        # 历史 manifest 若把基线模式存为旧字面量，统一按 baseline 口径比对，避免误报差异。
+        return "baseline" if val == "legacy" else val
+
+    for k in sorted((set(fa) | set(fb)) - REMOVED_FROZEN_KEYS):
+        va = norm(fa.get(k, NEW_FROZEN_DEFAULTS.get(k, "<MISSING>")))
+        vb = norm(fb.get(k, NEW_FROZEN_DEFAULTS.get(k, "<MISSING>")))
         if va != vb:
             out[k] = {"baseline": va, "new": vb}
     return {"available": True, "diff": out}
@@ -206,7 +214,7 @@ def _write_comparison(
         f"# {tag} 验证对比（exp-116 开发集）",
         "",
         f"- 口径：官方规则 + `{new_summary.get('protocol_meta', {}).get('extractor_model')}` 抽取器（非官方 GPT-4o 口径）。",
-        f"- frozen 差异审计（忽略新增键的 legacy 默认值）：`{json.dumps(frozen_diff, ensure_ascii=False)}`",
+        f"- frozen 差异审计（忽略新增键的 baseline 默认值）：`{json.dumps(frozen_diff, ensure_ascii=False)}`",
     ]
     if base_summary:
         lines += [
@@ -252,20 +260,18 @@ def main() -> int:
                     default=Path("outputs/eval/mmlong-v4-full116-hfix-v1-official-flash"))
     ap.add_argument("--baseline-run-dir", type=Path,
                     default=Path("outputs/eval/mmlong-v4-full116-hfix-v1-run"))
-    ap.add_argument("--evidence-pool-mode", choices=("legacy", "content_first"), default="content_first")
+    ap.add_argument("--evidence-pool-mode", choices=("baseline", "content_first"), default="content_first")
     ap.add_argument("--citation-repair", choices=("off", "id_sync"), default="id_sync")
-    ap.add_argument("--promotion-gate", choices=("legacy", "strict_image_citation"), default="strict_image_citation")
+    ap.add_argument("--promotion-gate", choices=("baseline", "strict_image_citation"), default="strict_image_citation")
     ap.add_argument("--asset-card-max-items", type=int, default=20)
     ap.add_argument("--asset-card-char-ratio", type=float, default=0.25)
     ap.add_argument("--page-hint-mode", choices=("hard", "soft_union"), default="soft_union")
     ap.add_argument("--page-direct-max-units", type=int, default=24)
-    ap.add_argument("--delivery-page-mode", choices=("legacy", "candidate_pages"), default="candidate_pages")
+    ap.add_argument("--delivery-page-mode", choices=("baseline", "candidate_pages"), default="candidate_pages")
     ap.add_argument("--eval-contract-v2", action=argparse.BooleanOptionalAction, default=True,
                     help="默认开启评测契约 v2；传 --no-eval-contract-v2 可单独关掉做消融")
     ap.add_argument("--review-handoff", choices=("off", "on"), default="on",
                     help="默认开启审稿交接备注给回答器（0 额外模型调用）；传 --review-handoff off 关闭")
-    ap.add_argument("--promotion-verify", choices=("off", "on"), default="off",
-                    help="默认关闭定向视觉核验以控制预算；传 --promotion-verify on 可对上浮候选各加 1 次短核验")
     ap.add_argument("--model", default="deepseek-flash")
     ap.add_argument("--base-url", default="https://api.deepseek.com/v1")
     ap.add_argument("--extractor-model", default="deepseek-flash")
@@ -313,7 +319,6 @@ def main() -> int:
                 delivery_page_mode=args.delivery_page_mode,
                 eval_contract_v2=args.eval_contract_v2,
                 review_handoff=args.review_handoff,
-                promotion_verify=args.promotion_verify,
             )
 
         if completed:

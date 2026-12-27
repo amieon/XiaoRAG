@@ -32,7 +32,6 @@ def test_build_run_args_uses_hfix_index_and_filter_mode_and_frozen_v3_budgets():
     assert val("--answer-view-filter-max-extra") == "8"
     assert val("--max-model-calls") == "24"
     assert val("--evidence-view-chars") == "20000"
-    assert val("--evidence-synthesis") == "off"
     assert "--direct-plan" in args and "--concise-answers" in args and "--resume" in args
 
 

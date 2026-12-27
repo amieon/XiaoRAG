@@ -73,7 +73,7 @@ def main() -> None:
             },
         )
 
-    svc_hard = make_service("hard", "legacy")
+    svc_hard = make_service("hard", "baseline")
     svc_soft = make_service("soft_union", "content_first")
 
     # 纯本地目录字符串扫描，确认目标文本在索引中的真实物理页分布（避免凭印象猜页码）
@@ -100,7 +100,7 @@ def main() -> None:
         ("000240", None),  # 用 gold pages 与 1,862/1862 双口径看
     ]
     retrieval_results: dict[str, object] = {
-        "note": "首轮 DirectQueryPlanner 等价参数（top_k=10, candidate_k=50, max_refill_rounds=0），0 LLM API；hard 臂对应 legacy 池，soft 臂对应 content_first 池。",
+        "note": "首轮 DirectQueryPlanner 等价参数（top_k=10, candidate_k=50, max_refill_rounds=0），0 LLM API；hard 臂对应 baseline 池，soft 臂对应 content_first 池。",
         "catalog_marker_pages": catalog_scan,
         "cases": {},
     }
@@ -116,7 +116,7 @@ def main() -> None:
         case_out: dict[str, object] = {
             "question": q, "gold_pages": gold_pages(task), "answer_value": task["answer_spec"]["value"],
         }
-        for label, svc, pool_mode in (("hard_legacy", svc_hard, "legacy"), ("soft_union_content_first", svc_soft, "content_first")):
+        for label, svc, pool_mode in (("hard_baseline", svc_hard, "baseline"), ("soft_union_content_first", svc_soft, "content_first")):
             ctx = svc.build_task_context(plan, principals={"group:engineering"}, question=q)
             ev = ctx.get("evidence") or []
             view = evidence_prompt_view([ctx], max_chars=20000, pool_mode=pool_mode)
@@ -166,7 +166,7 @@ def main() -> None:
     # 保留下层 session 供下面按真实 index_id 重建预算外溢已接受行（0 LLM API）
 
     # ------------------------------------------------------------------
-    # Part 2: 页图交付 candidate_pages vs legacy 选页回放（0 API，不编码图片）
+    # Part 2: 页图交付 candidate_pages vs baseline 选页回放（0 API，不编码图片）
     # ------------------------------------------------------------------
     page_root = ROOT / "var/mmlong-holdout100/parsed/documents"
     from online.vision import _page_roots
@@ -232,10 +232,10 @@ def main() -> None:
             "b_actual_full_cover_tasks": 0, "cand_desk_full_cover_tasks": 0,
             "cand_desk_added_gold_page_tasks_vs_b_actual": 0,
             "cand_desk_lost_gold_page_tasks_vs_b_actual": 0,
-            "legacy_plan_gold_hits": 0, "cand_plan_gold_hits": 0,
-            "legacy_buildable_gold_hits": 0, "cand_buildable_gold_hits": 0,
-            "legacy_plan_full_cover_tasks": 0, "cand_plan_full_cover_tasks": 0,
-            "legacy_buildable_full_cover_tasks": 0, "cand_buildable_full_cover_tasks": 0,
+            "baseline_plan_gold_hits": 0, "cand_plan_gold_hits": 0,
+            "baseline_buildable_gold_hits": 0, "cand_buildable_gold_hits": 0,
+            "baseline_plan_full_cover_tasks": 0, "cand_plan_full_cover_tasks": 0,
+            "baseline_buildable_full_cover_tasks": 0, "cand_buildable_full_cover_tasks": 0,
         }
 
     agg_nf = empty_agg()
@@ -271,17 +271,17 @@ def main() -> None:
         page_cap = max(int(vf.get("max_pages") or 2), 4)
         needed = max(0, page_cap - current_page_count)
 
-        # legacy 选页（纯函数 missing_page_candidates）
-        legacy_keys, _ = missing_page_candidates(tcs, {"evidence": view_ev}, reviews, current_images)
-        legacy_sel = legacy_keys[:needed]
-        legacy_pages = sorted({p for _, p in legacy_sel})
-        legacy_buildable = []
-        for k in legacy_keys:
-            if len(legacy_buildable) >= needed:
+        # baseline 选页（纯函数 missing_page_candidates）
+        baseline_keys, _ = missing_page_candidates(tcs, {"evidence": view_ev}, reviews, current_images)
+        baseline_sel = baseline_keys[:needed]
+        baseline_pages = sorted({p for _, p in baseline_sel})
+        baseline_buildable = []
+        for k in baseline_keys:
+            if len(baseline_buildable) >= needed:
                 break
             if page_png_exists(k[0], k[1]):
-                legacy_buildable.append(k[1])
-        legacy_buildable = sorted(set(legacy_buildable))
+                baseline_buildable.append(k[1])
+        baseline_buildable = sorted(set(baseline_buildable))
 
         # candidate_pages：先按生产逻辑并入“已接受但预算外溢”行，再跑纯函数选页
         doc_ids_t = {r["document_id"] for c in tcs for r in (c.get("evidence") or [])}
@@ -309,7 +309,7 @@ def main() -> None:
         cand_buildable = sorted(set(cand_buildable))
 
         # 最终桌上整页集合对比（只加不减）：
-        # B 实际 = Final Open 整页 + legacy 交付补页；candidate_pages 下 = Final Open 整页 + 新选页（补满到同一 page_cap）
+        # B 实际 = Final Open 整页 + baseline 交付补页；candidate_pages 下 = Final Open 整页 + 新选页（补满到同一 page_cap）
         final_open_pages = {
             im["audit"]["page_number"] for im in current_images
             if im["audit"].get("source_type") == "page" and type(im["audit"].get("page_number")) is int
@@ -330,13 +330,13 @@ def main() -> None:
             agg["cand_desk_lost_gold_page_tasks_vs_b_actual"] += int(
                 bool((set(gp) & set(b_actual_pages)) - (set(gp) & set(cand_desk_pages)))
             )
-            agg["legacy_plan_gold_hits"] += len(set(legacy_pages) & set(gp))
+            agg["baseline_plan_gold_hits"] += len(set(baseline_pages) & set(gp))
             agg["cand_plan_gold_hits"] += len(set(cand_pages) & set(gp))
-            agg["legacy_buildable_gold_hits"] += len(set(legacy_buildable) & set(gp))
+            agg["baseline_buildable_gold_hits"] += len(set(baseline_buildable) & set(gp))
             agg["cand_buildable_gold_hits"] += len(set(cand_buildable) & set(gp))
-            agg["legacy_plan_full_cover_tasks"] += int(set(gp) <= set(legacy_pages))
+            agg["baseline_plan_full_cover_tasks"] += int(set(gp) <= set(baseline_pages))
             agg["cand_plan_full_cover_tasks"] += int(set(gp) <= set(cand_pages))
-            agg["legacy_buildable_full_cover_tasks"] += int(set(gp) <= set(legacy_buildable))
+            agg["baseline_buildable_full_cover_tasks"] += int(set(gp) <= set(baseline_buildable))
             agg["cand_buildable_full_cover_tasks"] += int(set(gp) <= set(cand_buildable))
 
         accumulate(agg_all)
@@ -344,8 +344,8 @@ def main() -> None:
             "score": s, "gold_pages": gp,
             "b_actual_full_pages": b_actual_pages, "cand_desk_full_pages": cand_desk_pages,
             "needed_new_slots": needed,
-            "legacy_plan_pages": legacy_pages, "cand_plan_pages": cand_pages,
-            "legacy_buildable_pages": legacy_buildable, "cand_buildable_pages": cand_buildable,
+            "baseline_plan_pages": baseline_pages, "cand_plan_pages": cand_pages,
+            "baseline_buildable_pages": baseline_buildable, "cand_buildable_pages": cand_buildable,
             "cand_top_plan_detail": plan_items[:max(needed, 4)],
         }
         if s < 1.0 - 1e-9:
@@ -362,13 +362,13 @@ def main() -> None:
         out["cand_desk_page_recall"] = round(agg["cand_desk_gold_hits"] / g, 4)
         out["b_actual_full_cover_rate"] = round(agg["b_actual_full_cover_tasks"] / t, 4)
         out["cand_desk_full_cover_rate"] = round(agg["cand_desk_full_cover_tasks"] / t, 4)
-        out["legacy_plan_page_recall"] = round(agg["legacy_plan_gold_hits"] / g, 4)
+        out["baseline_plan_page_recall"] = round(agg["baseline_plan_gold_hits"] / g, 4)
         out["cand_plan_page_recall"] = round(agg["cand_plan_gold_hits"] / g, 4)
-        out["legacy_buildable_page_recall"] = round(agg["legacy_buildable_gold_hits"] / g, 4)
+        out["baseline_buildable_page_recall"] = round(agg["baseline_buildable_gold_hits"] / g, 4)
         out["cand_buildable_page_recall"] = round(agg["cand_buildable_gold_hits"] / g, 4)
-        out["legacy_plan_full_cover_rate"] = round(agg["legacy_plan_full_cover_tasks"] / t, 4)
+        out["baseline_plan_full_cover_rate"] = round(agg["baseline_plan_full_cover_tasks"] / t, 4)
         out["cand_plan_full_cover_rate"] = round(agg["cand_plan_full_cover_tasks"] / t, 4)
-        out["legacy_buildable_full_cover_rate"] = round(agg["legacy_buildable_full_cover_tasks"] / t, 4)
+        out["baseline_buildable_full_cover_rate"] = round(agg["baseline_buildable_full_cover_tasks"] / t, 4)
         out["cand_buildable_full_cover_rate"] = round(agg["cand_buildable_full_cover_tasks"] / t, 4)
         return out
 
@@ -457,7 +457,7 @@ def main() -> None:
         "delivery_non_full_ans": delivery_summary["non_full_ans"],
         "delivery_all_ans": delivery_summary["all_ans_with_gold"],
         "spot_brief": {
-            k: {kk: v[kk] for kk in ("gold_pages", "b_actual_full_pages", "cand_desk_full_pages", "legacy_plan_pages", "cand_plan_pages")}
+            k: {kk: v[kk] for kk in ("gold_pages", "b_actual_full_pages", "cand_desk_full_pages", "baseline_plan_pages", "cand_plan_pages")}
             for k, v in spot_details.items()
         },
         "static_score_checks": static_score_checks,

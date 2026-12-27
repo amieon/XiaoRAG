@@ -17,7 +17,7 @@ from hybrid_retrieval.hybrid import LocalBm25Session
 from hybrid_retrieval.search_corpus import visual_asset_entries
 from online.model_client import ModelCallBudget, OpenAICompatibleChatClient
 from online.service import EvidenceTaskService
-from online.visual_count import run_mode_a, run_mode_b
+from online.visual_count import run_mode_b
 from online.visual_observations import (
     build_visual_candidate_pool,
     evaluate_independent_sum_gate,
@@ -33,8 +33,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--document-id", required=True)
     parser.add_argument("--page-number", type=int, required=True)
     parser.add_argument("--question", required=True)
-    parser.add_argument("--page-root", type=Path, help="解析批次 documents 根目录；A 模式必填")
-    parser.add_argument("--mode", choices=("a", "b"), default="b")
+    parser.add_argument("--page-root", type=Path, help="解析批次 documents 根目录")
+    parser.add_argument("--mode", choices=("b",), default="b")
     parser.add_argument("--limit", type=int, help="最多选择多少张 B 图片；截断后不会输出完整总数")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--output", type=Path, help="结果目录；若指定则必须不存在")
@@ -129,10 +129,7 @@ def _plan_report(args: argparse.Namespace, pool: Any, prep_trace: dict[str, Any]
     gate = evaluate_independent_sum_gate(pool, {})
     expected_count = len(pool.expected_crop_keys)
     selected_count = len(pool.selected_crop_keys)
-    planned_requests = (
-        (1 if any(item.unavailable_reason is None for item in pool.page_candidates) else 0)
-        if args.mode == "a" else selected_count
-    )
+    planned_requests = selected_count
     return {
         "schema_version": "vision-cascade-probe.v1",
         "dry_run": args.dry_run, "mode": args.mode,
@@ -217,8 +214,6 @@ def main(argv: Sequence[str] | None = None, *, service: Any = None, client: Any 
         parser.error("--max-tokens must be at least 128")
     if args.max_local_calls < 1:
         parser.error("--max-local-calls must be positive")
-    if args.mode == "a" and args.page_root is None:
-        parser.error("--mode a requires --page-root")
     if not args.dry_run and args.output is None:
         parser.error("non-dry run requires --output")
     if args.output is not None and args.output.exists():
@@ -260,24 +255,11 @@ def main(argv: Sequence[str] | None = None, *, service: Any = None, client: Any 
     allowed_ids = set(report["authorized_evidence_ids"])
     response_format = not args.without_response_format
     try:
-        if args.mode == "a":
-            page_candidates = [
-                item for item in pool.page_candidates if item.unavailable_reason is None
-            ]
-            if not page_candidates:
-                raise ValueError("probe_whole_page_image_unavailable")
-            strategy = run_mode_a(
-                recording_client, question=args.question, page_candidate=page_candidates[0],
-                budget=budget, allowed_evidence_ids=allowed_ids,
-                max_local_calls=args.max_local_calls, max_tokens=args.max_tokens,
-                response_format=response_format,
-            )
-        else:
-            strategy = run_mode_b(
-                recording_client, question=args.question, pool=pool, budget=budget,
-                allowed_evidence_ids=allowed_ids, max_local_calls=args.max_local_calls,
-                max_tokens=args.max_tokens, response_format=response_format,
-            )
+        strategy = run_mode_b(
+            recording_client, question=args.question, pool=pool, budget=budget,
+            allowed_evidence_ids=allowed_ids, max_local_calls=args.max_local_calls,
+            max_tokens=args.max_tokens, response_format=response_format,
+        )
         report["status"] = "completed"
         report["strategy"] = strategy
         report["summary"] = _strategy_summary(strategy)

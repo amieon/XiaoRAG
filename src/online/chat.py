@@ -5,13 +5,13 @@ from copy import deepcopy
 from typing import Any, Mapping, Sequence
 
 from .answering import EvidenceAnswerer
-from .answer_context_delivery import DELIVERY_PAGE_SELECTION_MODES
+from .answer_context_delivery import ANSWER_CONTEXT_DELIVERY_MODES, DELIVERY_PAGE_SELECTION_MODES
 from .context_views import (
     ANSWER_VIEW_FILTER_MODES, EVIDENCE_POOL_MODES,
     build_reviewer_answer_view, evidence_prompt_view,
 )
 from .conversation import ConversationSession, principal_scope_hash
-from .model_client import ModelBudgetExceeded, ModelCallBudget, complete_json
+from .model_client import ModelCallBudget
 from .page_hints import parse_page_hints_extended
 from .query_cleaning import (
     QUERY_CLEANING_SCHEMA,
@@ -33,7 +33,7 @@ from .service import EvidenceTaskService
 CHAT_TURN_RESULT_SCHEMA = "chat-turn-result.v1"
 
 
-PROMOTION_GATE_MODES = ("legacy", "strict_image_citation")
+PROMOTION_GATE_MODES = ("baseline", "strict_image_citation")
 
 
 def _view_evidence_ids(evidence_view: Mapping[str, Any]) -> list[str]:
@@ -51,7 +51,7 @@ def _evaluate_vision_promotion(
 ) -> tuple[bool, str]:
     """返回 (是否允许 partial→answered 上浮, 原因码)。
 
-    legacy：只要 sent_images 非空即放行（历史行为，默认）。
+    baseline：只要 sent_images 非空即放行（历史行为，默认）。
     strict_image_citation：
     - 审稿已判 impossible 或补检无新增进展而停止时，不允许借图上浮；
     - 必须实际发出了图片，且回答正文的 evidence_ids 中确实引用了至少一张本次发出图片的
@@ -60,8 +60,8 @@ def _evaluate_vision_promotion(
     """
     if not (answer_mode == "partial" and isinstance(answer, Mapping) and answer.get("status") == "answered"):
         return False, "not_partial_to_answered"
-    if mode == "legacy":
-        return (True, "legacy_non_empty_sent_images") if sent_images else (False, "legacy_no_sent_images")
+    if mode == "baseline":
+        return (True, "baseline_non_empty_sent_images") if sent_images else (False, "baseline_no_sent_images")
     if mode != "strict_image_citation":
         raise ValueError("promotion_gate_invalid")
     latest_status = latest_review.get("status") if isinstance(latest_review, Mapping) else None
@@ -92,16 +92,14 @@ class AdaptiveChatEngine:
         vision_asset_root: str | None = None, vision_page_root: str | None = None,
         vision_max_crops: int = 4, vision_max_pages: int = 2,
         vision_cascade_mode: str = "off", vision_cascade_max_images: int = 8,
-        vision_cascade_max_calls: int = 10, vision_cascade_max_verifier_calls: int = 2,
+        vision_cascade_max_calls: int = 10,
         vision_cascade_max_tokens: int = 1600, vision_cascade_unresolved: str = "partial",
-        evidence_synthesis_mode: str = "off", evidence_synthesis_max_tokens: int = 1600,
         answer_context_page_delivery: str = "off",
         answer_view_filter_mode: str = "strict", answer_view_filter_max_extra: int = 8,
-        constraint_gate: str = "off",
-        evidence_pool_mode: str = "legacy", asset_card_max_items: int = 20,
-        asset_card_char_ratio: float = 0.25, promotion_gate: str = "legacy",
-        delivery_page_mode: str = "legacy",
-        review_handoff: str = "off", promotion_verify: str = "off",
+        evidence_pool_mode: str = "baseline", asset_card_max_items: int = 20,
+        asset_card_char_ratio: float = 0.25, promotion_gate: str = "baseline",
+        delivery_page_mode: str = "baseline",
+        review_handoff: str = "off",
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -141,12 +139,11 @@ class AdaptiveChatEngine:
         self.vision_page_root = vision_page_root
         self.vision_max_crops = vision_max_crops
         self.vision_max_pages = vision_max_pages
-        if vision_cascade_mode not in {"off", "a", "b", "d"}:
+        if vision_cascade_mode not in {"off", "b"}:
             raise ValueError("vision_cascade_mode_invalid")
         for value, name, minimum in (
             (vision_cascade_max_images, "max_images", 0),
             (vision_cascade_max_calls, "max_calls", 1),
-            (vision_cascade_max_verifier_calls, "max_verifier_calls", 0),
             (vision_cascade_max_tokens, "max_tokens", 128),
         ):
             if type(value) is not int or value < minimum:
@@ -155,29 +152,14 @@ class AdaptiveChatEngine:
             raise ValueError("vision_cascade_unresolved_invalid")
         if vision_cascade_mode != "off" and vision_asset_root is None:
             raise ValueError("vision_cascade_requires_vision_asset_root")
-        if vision_cascade_mode in {"a", "d"} and vision_page_root is None:
-            raise ValueError("vision_cascade_mode_requires_vision_page_root")
         self.vision_cascade_mode = vision_cascade_mode
         self.vision_cascade_max_images = vision_cascade_max_images
         self.vision_cascade_max_calls = vision_cascade_max_calls
-        self.vision_cascade_max_verifier_calls = vision_cascade_max_verifier_calls
         self.vision_cascade_max_tokens = vision_cascade_max_tokens
         self.vision_cascade_unresolved = vision_cascade_unresolved
-        if evidence_synthesis_mode not in {"off", "auto"}:
-            raise ValueError("evidence_synthesis_mode_invalid")
-        if type(evidence_synthesis_max_tokens) is not int or evidence_synthesis_max_tokens < 128:
-            raise ValueError("evidence_synthesis_max_tokens_invalid")
-        self.evidence_synthesis_mode = evidence_synthesis_mode
-        self.evidence_synthesis_max_tokens = evidence_synthesis_max_tokens
-        if answer_context_page_delivery not in {
-            "off", "conservative", "conservative_append", "conservative_append_all",
-        }:
+        if answer_context_page_delivery not in ANSWER_CONTEXT_DELIVERY_MODES:
             raise ValueError("answer_context_page_delivery_invalid")
         self.answer_context_page_delivery = answer_context_page_delivery
-        from .constraint_check import CONSTRAINT_GATE_MODES
-        if constraint_gate not in CONSTRAINT_GATE_MODES:
-            raise ValueError("constraint_gate_invalid")
-        self.constraint_gate = constraint_gate
         if answer_view_filter_mode not in ANSWER_VIEW_FILTER_MODES:
             raise ValueError("answer_view_filter_mode_invalid")
         if type(answer_view_filter_max_extra) is not int or not 0 <= answer_view_filter_max_extra <= 50:
@@ -200,10 +182,7 @@ class AdaptiveChatEngine:
             raise ValueError("delivery_page_mode_invalid")
         if review_handoff not in ("off", "on"):
             raise ValueError("review_handoff_mode_invalid")
-        if promotion_verify not in ("off", "on"):
-            raise ValueError("promotion_verify_mode_invalid")
         self.review_handoff = review_handoff
-        self.promotion_verify = promotion_verify
         self.evidence_pool_mode = evidence_pool_mode
         self.asset_card_max_items = asset_card_max_items
         self.asset_card_char_ratio = float(asset_card_char_ratio)
@@ -291,68 +270,6 @@ class AdaptiveChatEngine:
                         return out
         return out or None
 
-    def _run_promotion_verification(
-        self, *, question: str, answer: Mapping[str, Any],
-        latest_review: Mapping[str, Any] | None,
-        sent_images: Sequence[Mapping[str, Any]], budget: ModelCallBudget,
-    ) -> tuple[bool | None, dict[str, Any]]:
-        """仅对准备上浮的 partial→answered 候选做一次短视觉核验（最多 1 次 API 调用，max_corrections=0）。"""
-        client = getattr(self.answerer, "client", None) or getattr(self.planner, "client", None)
-        if client is None:
-            return None, {"status": "skipped_no_client"}
-        # 优先整页图，最多带 4 张已发过的图，控制单次复核 token 开销
-        imgs_sorted = sorted(
-            sent_images,
-            key=lambda im: (
-                0 if (im.get("audit") or {}).get("source_type") == "page" else 1,
-                (im.get("audit") or {}).get("page_number") or 0,
-            ),
-        )[:4]
-
-        def _validate_verify(value: Any) -> dict[str, Any]:
-            if not isinstance(value, Mapping) or type(value.get("supported")) is not bool:
-                raise ValueError("promotion_verify_schema_invalid")
-            return {
-                "supported": bool(value["supported"]),
-                "reason": str(value.get("reason") or "")[:300],
-            }
-
-        review_note = ""
-        if isinstance(latest_review, Mapping):
-            review_note = str(latest_review.get("reason") or "")[:1000]
-        system_prompt = (
-            "你是严格的事实核验员。输入给出用户问题、候选答案、审稿阶段指出的缺口说明，以及随消息附带的原始页面图片。"
-            "请只依据附图中明确可见的内容判断候选答案是否成立："
-            "1）条件一致：年份/期间、年龄或人群、机构/平台/主体、指标口径必须与问题一致。"
-            "若候选答案是用相邻年份（如用2013年数据代替2022年）、其他人群、其他指标（如把Twitter推文数当blogs数）"
-            "或表中未列出实体直接推断出的0得出的，判 supported=false。"
-            "2）图中有据：候选答案的数值或事实必须能在附图上找到明确依据（允许对图中确属所问条件的数值做简单加减），"
-            "找不到依据或只是复述文字中的替代数字判 supported=false。"
-            "3）若候选答案确实由附图明确支持且所有条件一致，判 supported=true。"
-            "只输出 JSON 对象：{\"supported\": true 或 false, \"reason\": \"50字以内简短理由\"}，不要输出其他文字。"
-        )
-        payload = {
-            "question": question,
-            "candidate_answer": answer.get("answer"),
-            "review_missing_note": review_note,
-            "instruction": "只根据附图与输入判断 supported 布尔值并给出简短 reason。",
-        }
-        try:
-            res = complete_json(
-                client, system_prompt=system_prompt, payload=payload,
-                validator=_validate_verify, budget=budget, max_tokens=512,
-                response_format=getattr(self.answerer, "response_format", True),
-                max_corrections=0, images=imgs_sorted, use_reserved=True,
-                disable_thinking=True,
-            )
-        except (ValueError, RuntimeError, ModelBudgetExceeded) as exc:
-            # 复核调用本身失败时不擅自改变原门控结论，只记审计
-            return None, {"status": "verify_error", "error": str(exc)[:200]}
-        return bool(res["supported"]), {
-            "status": "completed", "supported": bool(res["supported"]),
-            "reason": res["reason"], "image_count": len(imgs_sorted),
-        }
-
     def _budget(self) -> ModelCallBudget:
         return ModelCallBudget(max_calls=self.max_model_calls, max_tokens=self.max_model_tokens)
 
@@ -384,93 +301,15 @@ class AdaptiveChatEngine:
             mode=self.vision_cascade_mode,
             max_images=self.vision_cascade_max_images,
             max_local_calls=self.vision_cascade_max_calls,
-            max_verifier_calls=self.vision_cascade_max_verifier_calls,
             max_tokens=self.vision_cascade_max_tokens,
             unresolved=self.vision_cascade_unresolved,
         )
         if isinstance(out, dict):
-            out["answer_view_evidence_ids"] = _view_evidence_ids(evidence_view)
+            extra_ids = [e for e in (out.get("evidence_ids") or []) if isinstance(e, str)]
+            out["answer_view_evidence_ids"] = sorted(
+                set(_view_evidence_ids(evidence_view)) | set(extra_ids)
+            )
         return out
-
-    def _run_synthesis_with_visual_check(
-        self, *, question: str, contexts: list[Mapping[str, Any]],
-        evidence_view: Mapping[str, Any], intent: Mapping[str, Any], budget: ModelCallBudget,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any], list[dict[str, Any]]]:
-        """SLIDERS 只定目标作用域和选整页；图像直接交最终回答器，不再多调一次视觉 JSON 模型。"""
-        from .evidence_synthesis import EVIDENCE_SYNTHESIS_SCHEMA, run_evidence_synthesis
-        client = getattr(self.answerer, "client", None) or getattr(self.planner, "client", None)
-        synthesis_prompt, text_trace = run_evidence_synthesis(
-            question=question, evidence_view=evidence_view, intent=intent,
-            client=client, budget=budget,
-            max_tokens=self.evidence_synthesis_max_tokens,
-            response_format=getattr(self.answerer, "response_format", True),
-        )
-        request = text_trace.get("visual_check_request") or {}
-        if not request.get("needed"):
-            return synthesis_prompt, text_trace, []
-
-        text_summary = {
-            key: text_trace.get(key)
-            for key in (
-                "status", "reason", "raw_row_count", "grounded_row_count",
-                "reconciled_row_count", "calculation", "scope",
-            )
-        }
-        operation = intent.get("operation")
-        record_kind = intent.get("record_kind")
-
-        def unresolved(reason: str, image_trace: Mapping[str, Any] | None = None):
-            trace = {
-                "mode": "auto", "stage": "scope_image_answer", "status": "fallback",
-                "reason": reason, "operation": operation, "record_kind": record_kind,
-                "scope": text_trace.get("scope") or {},
-                "check_reason": request.get("reason"),
-                "text_extraction": text_summary,
-                "block_unverified_text_answer": True,
-            }
-            if image_trace is not None:
-                trace["image_trace"] = dict(image_trace)
-            return None, trace, []
-
-        if self.vision_asset_root is None:
-            return unresolved("scoped_visual_check_vision_assets_not_configured")
-        evidence_ids = [item for item in (request.get("evidence_ids") or []) if isinstance(item, str)]
-        if not evidence_ids:
-            return unresolved("scoped_visual_check_no_target_page_evidence")
-        from .vision import build_final_open_images
-        if self.vision_max_pages < 1:
-            return unresolved("scoped_visual_check_page_budget_zero")
-        try:
-            images, image_trace = build_final_open_images(
-                contexts, evidence_ids, service=self.service,
-                asset_root=self.vision_asset_root, page_root=self.vision_page_root,
-                max_crops=0, max_pages=1,
-            )
-        except (OSError, ValueError) as exc:
-            return unresolved(f"scoped_visual_check_image_build_failed:{type(exc).__name__}")
-        if not images:
-            return unresolved("scoped_visual_check_no_verified_full_pages", image_trace)
-
-        scope = text_trace.get("scope") or {}
-        scope_prompt = {
-            "schema_version": EVIDENCE_SYNTHESIS_SCHEMA, "operation": operation,
-            "source_mode": "verified_page_images", "target_scope": scope,
-            "records": [], "conflicts": [], "calculation_results": [],
-            "usage_rules": [
-                "target_scope 已由文本证据和链接条件核验，随回答消息附上的是目标平台的一张已核验整页图。",
-                "直接读取整页图中明确印出的目标指标数值与标签；records 为空是正常的，不要为了迎合文本而输出旧计算。",
-                "若文本 OCR 与整页图冲突或整页图含有文本漏掉的图表项，以整页图直接读数为准；答案引用对应 evidence_id。",
-            ],
-        }
-        trace = {
-            "mode": "auto", "stage": "scope_image_answer", "status": "applied", "reason": None,
-            "operation": operation, "record_kind": record_kind, "scope": scope,
-            "check_reason": request.get("reason"), "text_extraction": text_summary,
-            "image_trace": image_trace, "answerer_image_evidence_ids": [
-                image["audit"]["evidence_id"] for image in images
-            ],
-        }
-        return scope_prompt, trace, images
 
     @staticmethod
     def _accept_cascade_output(output: dict[str, Any], trace: Mapping[str, Any]) -> bool:
@@ -699,8 +538,8 @@ class AdaptiveChatEngine:
 
             # 视觉计数级联快速通道：文本审稿器看不到未打开的图片，先审三轮只会烧掉大量
             # 预算并把 stop_reason 推向 reviewer_impossible。首轮检索已拿到候选资产时
-            # 直接尝试 A/B；成功即交卷，失败则回退正常审稿流程且不重复跑第二次级联。
-            if outer_round == 0 and self.vision_cascade_mode in {"a", "b"}:
+            # 直接尝试级联 B；成功即交卷，失败则回退正常审稿流程且不重复跑第二次级联。
+            if outer_round == 0 and self.vision_cascade_mode == "b":
                 early_view = evidence_prompt_view(
                     contexts, max_chars=view_chars,
                     priority_ids=self._hint_asset_priority_ids(contexts, question),
@@ -767,16 +606,6 @@ class AdaptiveChatEngine:
                     degraded_from = stop_reason
                     result["error"] = str(retry_exc)
                     break
-            if self.constraint_gate != "off":
-                from .constraint_check import apply_constraint_gate
-                review, gate_trace = apply_constraint_gate(
-                    mode=self.constraint_gate, question=question, review=review,
-                    contexts=contexts,
-                )
-                if gate_trace.get("triggered"):
-                    result.setdefault("constraint_gate_events", []).append({
-                        "round": outer_round, **gate_trace,
-                    })
             reviews.append(review)
             latest_review = review
 
@@ -869,9 +698,9 @@ class AdaptiveChatEngine:
             )
             result["vision_final_open"] = vision_trace
         cascade_trace: dict[str, Any] | None = None
-        # 首轮快速通道未实际尝试过的 A/B 才在这里补跑一次（例如首轮 open_ids 为空被跳过）。
+        # 首轮快速通道未实际尝试过的级联 B 才在这里补跑一次（例如首轮 open_ids 为空被跳过）。
         # 回答器走 use_reserved=True，不依赖预留额度；进入级联前释放预留避免挤压非预留额度。
-        if self.vision_cascade_mode in {"a", "b"} and not cascade_attempted:
+        if self.vision_cascade_mode == "b" and not cascade_attempted:
             if budget.reserved_tokens:
                 budget.release_tokens(budget.reserved_tokens)
             pre_result = dict(result)
@@ -892,73 +721,11 @@ class AdaptiveChatEngine:
                 )
                 pre_output["model_usage"] = budget.snapshot()
                 return pre_output
-        synthesis_prompt: dict[str, Any] | None = None
-        scope_images: list[dict[str, Any]] = []
-        block_unverified_text_answer = False
-        if self.evidence_synthesis_mode == "auto":
-            from .evidence_synthesis import evidence_synthesis_intent
-            intent = evidence_synthesis_intent(question, evidence_view)
-            if not intent["trigger"]:
-                result["evidence_synthesis"] = {
-                    "mode": "auto", "status": "not_applicable",
-                    "reason": intent["reason"], "operation": None,
-                }
-            elif vision_images:
-                result["evidence_synthesis"] = {
-                    "mode": "auto", "status": "fallback",
-                    "reason": "vision_payload_present_text_extractor_skipped",
-                    "operation": intent["operation"],
-                }
-            else:
-                # 保留最终回答器预算；目标整页直接随最终回答一起给 VLM，不再额外抽取一次 JSON。
-                synthesis_prompt, synthesis_trace, scope_images = self._run_synthesis_with_visual_check(
-                    question=question, contexts=contexts, evidence_view=evidence_view,
-                    intent=intent, budget=budget,
-                )
-                result["evidence_synthesis"] = synthesis_trace
-                block_unverified_text_answer = bool(
-                    synthesis_trace.get("block_unverified_text_answer")
-                )
-                if scope_images:
-                    seen_sha = {
-                        (image.get("audit") or {}).get("sha256") for image in vision_images
-                    }
-                    for image in scope_images:
-                        digest = (image.get("audit") or {}).get("sha256")
-                        if digest not in seen_sha:
-                            vision_images.append(image)
-                            seen_sha.add(digest)
-                    synthesis_prompt = dict(synthesis_prompt or {})
-                    synthesis_prompt["attached_image_evidence_ids"] = sorted({
-                        (image.get("audit") or {}).get("evidence_id") for image in scope_images
-                    })
-                if synthesis_prompt is not None:
-                    evidence_view = {
-                        **evidence_view, "evidence_synthesis": synthesis_prompt,
-                    }
-
         answer_gaps = list(contexts[-1].get("gaps") or [])
-        if block_unverified_text_answer and not scope_images:
-            answer_mode = "partial"
-            answer_gaps.insert(0, {
-                "group_id": "scope_image_verification", "required": True,
-                "reason": "目标平台的整页数值复核未能完成，不能采用可能错配的 OCR 数值直接作答。",
-            })
 
         delivery_prompt: dict[str, Any] | None = None
         delivery_contexts: list[dict[str, Any]] | None = None
-        if block_unverified_text_answer and not scope_images:
-            # 整页数值复核没做成却再附候选整页图，等于把「必须拒答」的门禁又开一次：
-            # 交付页图会让模型直接读图作答，promoted_by_vision 随即放行。
-            from .answer_context_delivery import DELIVERY_SCHEMA
-            result["answer_context_page_delivery"] = {
-                "schema_version": DELIVERY_SCHEMA, "status": "not_applicable",
-                "reason": "blocked_unverified_text_answer",
-                "gate": {"mode": self.answer_context_page_delivery, "trigger": False,
-                         "reason": "blocked_unverified_text_answer"},
-                "current_image_count": len(vision_images), "image_set_changed": False,
-            }
-        elif self.answer_context_page_delivery != "off":
+        if self.answer_context_page_delivery != "off":
             latest_review_status = (
                 latest_review.get("status") if isinstance(latest_review, Mapping) else None
             )
@@ -1005,7 +772,7 @@ class AdaptiveChatEngine:
             if any(e not in view_ids_now for e in attached_ids):
                 extra_fields = {
                     k: evidence_view[k]
-                    for k in ("evidence_synthesis", "answer_context_page_delivery")
+                    for k in ("answer_context_page_delivery",)
                     if k in evidence_view
                 }
                 next_only_ids = (
@@ -1109,10 +876,6 @@ class AdaptiveChatEngine:
                     contexts, max_chars=retry_view_chars, only_ids=retry_only_ids,
                     priority_ids=retry_priority_ids, **self._pool_kwargs(),
                 )
-                if synthesis_prompt is not None:
-                    evidence_view = {
-                        **evidence_view, "evidence_synthesis": synthesis_prompt,
-                    }
                 retry_visible_ids = {
                     row["evidence_id"] for row in evidence_view["evidence"]
                 }
@@ -1164,61 +927,32 @@ class AdaptiveChatEngine:
                     answer_mode=answer_mode, answer=answer, sent_images=sent_images,
                     stop_reason=stop_reason, latest_review=latest_review, mode=self.promotion_gate,
                 )
-                verify_blocked = False
-                if promoted_by_vision and self.promotion_verify == "on":
-                    supported, verify_trace = self._run_promotion_verification(
-                        question=question, answer=answer, latest_review=latest_review,
-                        sent_images=sent_images, budget=budget,
-                    )
-                    verify_trace["gate_reason_before_verify"] = promotion_reason
-                    result["promotion_verify_trace"] = verify_trace
-                    if supported is False:
-                        verify_blocked = True
-                        promoted_by_vision = False
-                        promotion_reason = "promotion_verify_rejected"
                 result["promotion_gate_trace"] = {
                     "mode": self.promotion_gate, "answer_mode": answer_mode,
                     "model_status": answer.get("status"),
                     "promoted_by_vision": promoted_by_vision, "reason": promotion_reason,
                 }
-                if verify_blocked:
-                    # 复核拦截不能落 error：否则 runner 把 run 映射为 status=error，官方评分不调抽取器直接记 0，
-                    # 即使真缺条件（UNA）也丢掉本应拿到的拒答分。这里落成不含数字的自然语言 partial 说明，
-                    # 让抽取器正常判 Not answerable（UNA 得分），同时保留被拦原答供离线审计。
+                # 门控只拦截无图片支撑的上浮（partial 运行时返回 answered）；模型诚实降级为 partial 拒答允许通过。
+                unverified_promotion = (
+                    answer_mode == "partial" and answer["status"] == "answered"
+                    and not promoted_by_vision
+                )
+                if unverified_promotion:
+                    # 纯审计字段：保留被门控拦下的模型原答，不发给模型也不进入引用列表。
                     result["rejected_promotion_candidate"] = deepcopy(answer)
-                    result["answer_promotion_verify_abstained"] = True
-                    result.update({
-                        "status": "partial",
-                        "answer": (
-                            "经核对随附原始页面，文档目前只提供了相近条件或部分口径的信息，"
-                            "未明确给出题目所要求条件下的对应数据，因此不能给出可靠确定答案。"
-                        ),
-                        "evidence_ids": [],
-                    })
-                    if degraded_from is not None:
-                        result["degraded_from"] = degraded_from
-                else:
-                    # 门控只拦截无图片支撑的上浮（partial 运行时返回 answered）；模型诚实降级为 partial 拒答允许通过。
-                    unverified_promotion = (
-                        answer_mode == "partial" and answer["status"] == "answered"
-                        and not promoted_by_vision
-                    )
-                    if unverified_promotion:
-                        # 纯审计字段：保留被门控拦下的模型原答，不发给模型也不进入引用列表。
-                        result["rejected_promotion_candidate"] = deepcopy(answer)
-                        raise ValueError("chat_answer_status_does_not_match_runtime_mode")
-                    result.update({
-                        "status": answer["status"], "answer": answer["answer"],
-                        "evidence_ids": answer["evidence_ids"],
-                    })
-                    if answer_mode == "answered" and answer["status"] == "partial":
-                        result["answer_downgraded_from_ready"] = True
-                    if promoted_by_vision:
-                        # reviewer 未见过 Final Open 图片；允许回答器根据新证据解除文本阶段的 partial。
-                        result["answer_promoted_from_partial"] = True
-                    if degraded_from is not None:
-                        # 循环降级（重规划契约/裁判失败）但仍产出答案：调用方可据此按答案评分。
-                        result["degraded_from"] = degraded_from
+                    raise ValueError("chat_answer_status_does_not_match_runtime_mode")
+                result.update({
+                    "status": answer["status"], "answer": answer["answer"],
+                    "evidence_ids": answer["evidence_ids"],
+                })
+                if answer_mode == "answered" and answer["status"] == "partial":
+                    result["answer_downgraded_from_ready"] = True
+                if promoted_by_vision:
+                    # reviewer 未见过 Final Open 图片；允许回答器根据新证据解除文本阶段的 partial。
+                    result["answer_promoted_from_partial"] = True
+                if degraded_from is not None:
+                    # 循环降级（重规划契约/裁判失败）但仍产出答案：调用方可据此按答案评分。
+                    result["degraded_from"] = degraded_from
             except (ValueError, RuntimeError) as exc:
                 answer_error = exc
         if answer_error is not None:
@@ -1233,20 +967,10 @@ class AdaptiveChatEngine:
             raw_candidate = getattr(self.answerer, "last_raw_candidate", None)
             if raw_candidate is not None:
                 result["answer_candidate_raw"] = raw_candidate
-        if self.vision_cascade_mode == "d":
-            # 原回答已经生成，原预留额度不应继续挤压级联的非预留调用空间。
-            if budget.reserved_tokens:
-                budget.release_tokens(budget.reserved_tokens)
-            result = self._run_cascade(
-                result=result, question=question, contexts=contexts,
-                evidence_view=evidence_view, final_open_ids=final_open_ids,
-                answer_mode=answer_mode, budget=budget,
-            )
-        else:
-            fallback_trace = cascade_trace if cascade_trace is not None else early_cascade_trace
-            if fallback_trace is not None:
-                fallback_trace["final_answer_source"] = "original_answerer"
-                result["vision_cascade"] = fallback_trace
+        fallback_trace = cascade_trace if cascade_trace is not None else early_cascade_trace
+        if fallback_trace is not None:
+            fallback_trace["final_answer_source"] = "original_answerer"
+            result["vision_cascade"] = fallback_trace
         result["model_usage"] = budget.snapshot()
         return result
 

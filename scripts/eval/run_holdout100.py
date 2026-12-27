@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-"""Holdout-100（未见 12 篇新文档、100 题）配对 A/B 一键跑批与对比（纯 Python，无 ps1 依赖）。
+"""Holdout-100（未见 12 篇新文档、100 题）v4 基线 vs v6.2 最优配置配对验证（纯 Python，无 ps1 依赖）。
 
-两臂设计（所有开关默认关闭/基线值，frozen config 自动记录，支持 --resume 前缀续跑）：
-- Arm A（--arm baseline）：当前已提交基线行为（conservative_append 仅 non-ready 补图、constraint_gate=off、
-  condition_fidelity_prompt=off），在从未见过的 12 篇文档上给出无题级过拟合的真实基线。
-- Arm B（--arm improved）：开启三项通用机制改进：
-  1) conservative_append_all：审稿 ready 也按只加不减原则补整页图至 4 页上限（Deep Reader 机制）；
-  2) constraint_gate=year_consistency：显式年份硬门禁（代码确定性规则，0 LLM）；
-  3) condition_fidelity_prompt：硬条件不擅改（审稿/回答通用原则）+ 人数按对应基数换算 +
-     评测单值不套 JSON 数组/数值不带 %/拒答句式对齐 Not answerable（仅 concise_answers 评测契约）。
+两臂设计（frozen config 自动记录，支持 --resume 前缀续跑）：
+- baseline（--arm baseline）：精确复现 exp-116 上的 v4 基线（evidence_pool_mode=baseline、hard 页码、
+  baseline 交付选页、promotion_gate=baseline、无审稿交接与契约 v2），在未见文档上给出公平基线。
+- improved（--arm improved）：exp-116 达 63.17% 的 v6.2 最优配置（content_first 证据池、id_sync 引用对齐、
+  strict_image_citation 上浮门控、soft_union 页码软并集、candidate_pages 选页交付、review_handoff、契约 v2）。
 
 费用保护：
 - 主跑已完成 expected_tasks 时直接跳过；部分完成自动 --resume；
@@ -32,14 +29,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def build_holdout_run_args(
     *, tasks: Path, task_manifest: Path, index_dir: Path, run_dir: Path,
-    vision_page_root: Path, delivery_mode: str, constraint_gate: str,
-    condition_fidelity_prompt: bool, model: str = "deepseek-flash",
+    vision_page_root: Path, arm: str = "improved", model: str = "deepseek-flash",
     base_url: str = "https://api.deepseek.com/v1", resume: bool = False,
 ) -> list[str]:
-    if delivery_mode not in {"conservative_append", "conservative_append_all"}:
-        raise ValueError(f"delivery_mode_invalid:{delivery_mode}")
-    if constraint_gate not in {"off", "year_consistency"}:
-        raise ValueError(f"constraint_gate_invalid:{constraint_gate}")
+    if arm not in {"baseline", "improved"}:
+        raise ValueError(f"holdout_arm_invalid:{arm}")
     args = [
         str(ROOT / "scripts" / "eval" / "run_xiaorag.py"),
         "--tasks", str(tasks),
@@ -73,19 +67,33 @@ def build_holdout_run_args(
         "--vision-cascade-mode", "b",
         "--vision-cascade-max-images", "10",
         "--vision-cascade-max-calls", "24",
-        "--vision-cascade-max-verifier-calls", "2",
         "--vision-cascade-max-tokens", "1600",
         "--vision-cascade-unresolved", "keep_original",
         "--neighbor-expansion", "auto",
-        "--evidence-synthesis", "off",
-        "--evidence-synthesis-max-tokens", "1600",
-        "--answer-context-page-delivery", delivery_mode,
+        "--answer-context-page-delivery", "conservative_append",
         "--answer-view-filter-mode", "conservative_append",
         "--answer-view-filter-max-extra", "8",
-        "--constraint-gate", constraint_gate,
     ]
-    if condition_fidelity_prompt:
-        args.append("--condition-fidelity-prompt")
+    if arm == "baseline":
+        args.extend([
+            "--evidence-pool-mode", "baseline",
+            "--citation-repair", "off",
+            "--promotion-gate", "baseline",
+            "--page-hint-mode", "hard",
+            "--delivery-page-mode", "baseline",
+            "--review-handoff", "off",
+        ])
+    else:
+        args.extend([
+            "--evidence-pool-mode", "content_first",
+            "--citation-repair", "id_sync",
+            "--promotion-gate", "strict_image_citation",
+            "--page-hint-mode", "soft_union",
+            "--page-direct-max-units", "24",
+            "--delivery-page-mode", "candidate_pages",
+            "--review-handoff", "on",
+            "--eval-contract-v2",
+        ])
     if resume:
         args.append("--resume")
     return args
@@ -167,7 +175,6 @@ def _run_stats(run_dir: Path) -> dict[str, Any]:
     used_tokens = 0
     used_calls = 0
     turns_files = 0
-    gate_trigger_tasks = 0
     delivery_applied_tasks = 0
     delivery_added_images = 0
     promoted_by_vision = 0
@@ -182,8 +189,6 @@ def _run_stats(run_dir: Path) -> dict[str, Any]:
             mu = r.get("model_usage") or {}
             used_tokens += int(mu.get("used_tokens") or 0)
             used_calls += int(mu.get("used_calls") or 0)
-            if r.get("constraint_gate_events"):
-                gate_trigger_tasks += 1
             d = r.get("answer_context_page_delivery") or {}
             if d.get("status") == "applied":
                 delivery_applied_tasks += 1
@@ -194,7 +199,6 @@ def _run_stats(run_dir: Path) -> dict[str, Any]:
         "turns": turns_files,
         "used_tokens": used_tokens,
         "used_calls": used_calls,
-        "constraint_gate_trigger_tasks": gate_trigger_tasks,
         "delivery_applied_tasks": delivery_applied_tasks,
         "delivery_added_images": delivery_added_images,
         "answer_promoted_from_partial": promoted_by_vision,
@@ -280,7 +284,6 @@ def write_standalone_or_ab_report(
     lines.append("")
     lines.append(f"- 模型侧用量：used_tokens={new_u['used_tokens']:,}，used_calls={new_u['used_calls']}；"
                  f"整页交付触发 {new_u['delivery_applied_tasks']} 题、追加页图 {new_u['delivery_added_images']} 张；"
-                 f"constraint gate 触发 {new_u['constraint_gate_trigger_tasks']} 题；"
                  f"由 partial 经图复核改为 answered 共 {new_u['answer_promoted_from_partial']} 题。")
 
     if base_b is not None:
@@ -348,20 +351,18 @@ def write_standalone_or_ab_report(
 
 
 def _run_single_arm(arm: str, *, args: argparse.Namespace, task_info: Mapping[str, Any]) -> int:
-    tag = args.tag or ("holdout100-armA-baseline" if arm == "baseline" else "holdout100-armB-improved")
+    tag = args.tag or ("holdout-v4-baseline" if arm == "baseline" else "holdout-v62-best")
     run_dir = Path(f"outputs/eval/mmlong-{tag}-run")
     score_dir = Path(f"outputs/eval/mmlong-{tag}-score")
     official_dir = Path(f"outputs/eval/mmlong-{tag}-official-flash")
     cmp_dir = Path(f"outputs/eval/mmlong-{tag}-comparison")
 
     if arm == "baseline":
-        delivery_mode, constraint_gate, cf_prompt = "conservative_append", "off", False
         cmp_base_official = None
         cmp_base_run = None
     else:
-        delivery_mode, constraint_gate, cf_prompt = "conservative_append_all", "year_consistency", True
-        cmp_base_official = Path("outputs/eval/mmlong-holdout100-armA-baseline-official-flash")
-        cmp_base_run = Path("outputs/eval/mmlong-holdout100-armA-baseline-run")
+        cmp_base_official = Path("outputs/eval/mmlong-holdout-v4-baseline-official-flash")
+        cmp_base_run = Path("outputs/eval/mmlong-holdout-v4-baseline-run")
 
     expected = int(task_info.get("task_count") or 100)
     python = Path(sys.executable).resolve()
@@ -370,8 +371,7 @@ def _run_single_arm(arm: str, *, args: argparse.Namespace, task_info: Mapping[st
 
     run_args = build_holdout_run_args(
         tasks=args.tasks, task_manifest=args.task_manifest, index_dir=args.index, run_dir=run_dir,
-        vision_page_root=args.vision_page_root, delivery_mode=delivery_mode,
-        constraint_gate=constraint_gate, condition_fidelity_prompt=cf_prompt,
+        vision_page_root=args.vision_page_root, arm=arm,
         model=args.model, base_url=args.base_url, resume=use_resume,
     )
     if completed:
@@ -416,7 +416,7 @@ def _run_single_arm(arm: str, *, args: argparse.Namespace, task_info: Mapping[st
                 output_dir=cmp_dir,
             )
             if arm == "improved" and not (cmp_base_official / "official_summary.json").is_file():
-                print("\n提示：尚未找到 Arm A 基线官方分，暂只输出 Arm B 单臂汇总；"
+                print("\n提示：尚未找到 v4 基线官方分，暂只输出改进臂单臂汇总；"
                       "补跑 `--arm baseline` 后即可看到完整配对检验表。")
     return 0
 
@@ -425,9 +425,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--arm", choices=("baseline", "improved", "both"), required=True,
-        help="baseline=只跑基线臂；improved=只跑改进臂；both=依次跑基线臂+改进臂并自动输出配对检验报告",
+        help="baseline=跑 v4 基线臂；improved=跑 v6.2 最优配置臂；both=依次跑两臂并自动输出配对检验报告",
     )
-    parser.add_argument("--tag", help="自定义实验标识（默认按 arm 命名，输出到 outputs/eval/mmlong-holdout100-<tag>-*；不可与 --arm both 同用）")
+    parser.add_argument("--tag", help="自定义实验标识（默认 holdout-v4-baseline / holdout-v62-best，输出到 outputs/eval/mmlong-<tag>-*；不可与 --arm both 同用）")
     parser.add_argument("--tasks", type=Path, default=Path("outputs/eval/mmlong-holdout100/tasks.jsonl"))
     parser.add_argument("--task-manifest", type=Path, default=Path("outputs/eval/mmlong-holdout100/manifest.json"))
     parser.add_argument("--index", type=Path, default=Path("var/mmlong-holdout100/unit-index"))

@@ -16,8 +16,6 @@ sys.path.insert(0, str(ROOT / "scripts" / "eval"))
 from online import build_query_plan
 from online.answering import (
     ANSWER_SYSTEM_PROMPT,
-    CONDITION_FIDELITY_ANSWERER_EXTRA,
-    CONDITION_FIDELITY_ANSWERER_EXTRA_V2,
     EVAL_ANSWER_CONTRACT_V2_EXTRA,
 )
 from online.answer_context_delivery import plan_candidate_delivery_pages
@@ -130,7 +128,7 @@ def _make_service(mode: str) -> EvidenceTaskService:
 def test_soft_union_recovers_front_pages_and_cross_page_evidence():
     q_second = "What date is mentioned on the second page? Format the date as YYYY-MM"
 
-    # 序数 "second page" 在 legacy hard 模式下根本不解析页码（parse_page_hints 只认数字）
+    # 序数 "second page" 在 baseline hard 模式下根本不解析页码（parse_page_hints 只认数字）
     hard_ctx = _make_service("hard").build_task_context(
         _plan(q_second), principals={"group:engineering"}, question=q_second,
     )
@@ -165,7 +163,7 @@ def test_soft_union_recovers_front_pages_and_cross_page_evidence():
     )
     assert not any("1,862" in (r.get("body_text") or "") for r in hard_map["evidence"])
     assert any("1,862" in (r.get("body_text") or "") for r in soft_map["evidence"])
-    # 默认 legacy/hard 下 context 不带多余 mode 键，保证旧配置逐字节复现
+    # 默认 baseline/hard 下 context 不带多余 mode 键，保证旧配置逐字节复现
     assert "mode" not in hard_map["evidence_groups"][0]["page_filter"]
 
 
@@ -235,7 +233,7 @@ def test_plan_candidate_delivery_pages_covers_target_entity_page_and_cover():
     r13b["evidence_id"] = "ev_r13b"
     rows = cards + [r22, r13b]
     # 模拟 answer_view 被卡片塞满、只剩页 12/13/14 卡片与页 13 一行正文
-    view = evidence_prompt_view([_ctx_rows(cards + [r13b])], max_chars=20000, pool_mode="legacy")
+    view = evidence_prompt_view([_ctx_rows(cards + [r13b])], max_chars=20000, pool_mode="baseline")
     reviews = [{"status": "need_more", "open_evidence_ids": [], "answer_evidence_ids": []}]
 
     plan = plan_candidate_delivery_pages(
@@ -370,9 +368,9 @@ def test_printed_page_numbers_only_present_with_nonzero_offset():
     row = _text_unit("u12", "Hamilton population table row", 12)
     row["evidence_id"] = "ev_12"
 
-    v_legacy = evidence_prompt_view([_ctx_rows([row])], max_chars=20000)
-    assert "printed_page_numbers" not in v_legacy["evidence"][0]
-    assert "printed_page_numbers" not in model_evidence_view(v_legacy)["evidence"][0]
+    v_baseline = evidence_prompt_view([_ctx_rows([row])], max_chars=20000)
+    assert "printed_page_numbers" not in v_baseline["evidence"][0]
+    assert "printed_page_numbers" not in model_evidence_view(v_baseline)["evidence"][0]
 
     v_off = evidence_prompt_view([_ctx_rows([row])], max_chars=20000, page_offsets={"doc1": -8})
     assert v_off["evidence"][0]["printed_page_numbers"] == [4]
@@ -384,21 +382,17 @@ def test_printed_page_numbers_only_present_with_nonzero_offset():
 # ---------------------------------------------------------------------------
 
 def test_eval_contract_v2_and_prompt_red_lines():
-    default_inst = _answer_output_instruction({}, condition_fidelity=False, eval_contract_v2=False)
+    default_inst = _answer_output_instruction({}, eval_contract_v2=False)
     assert _answer_output_instruction({}) == default_inst
     assert EVAL_ANSWER_CONTRACT_V2_EXTRA not in default_inst
 
-    v2_inst = _answer_output_instruction({}, condition_fidelity=True, eval_contract_v2=True)
+    v2_inst = _answer_output_instruction({}, eval_contract_v2=True)
     assert EVAL_ANSWER_CONTRACT_V2_EXTRA in v2_inst
     assert "percentage points" in v2_inst
     assert "JSON 字符串数组" in v2_inst
     assert "样本基数" in EVAL_ANSWER_CONTRACT_V2_EXTRA
     assert "不要自行寻找样本基数换算成人数" in EVAL_ANSWER_CONTRACT_V2_EXTRA
 
-    # 旧的 V1 强制人数换算误伤规则仍保留原样（供旧开关复现），V2 必须去掉并明确禁止自行换算
-    assert "四舍五入" in CONDITION_FIDELITY_ANSWERER_EXTRA
-    assert "四舍五入" not in CONDITION_FIDELITY_ANSWERER_EXTRA_V2
-    assert "不要自行寻找样本基数换算成人数" in CONDITION_FIDELITY_ANSWERER_EXTRA_V2
     assert "页码" in REVIEWER_REFILL_QUERY_V2_EXTRA
 
     # 日常对话系统提示词红线
@@ -419,7 +413,7 @@ def test_optionA_cli_and_runner_plumbing(tmp_path):
         "--principal", "group:engineering",
         "--page-hint-mode", "soft_union", "--page-direct-max-units", "16",
         "--delivery-page-mode", "candidate_pages", "--eval-contract-v2",
-        "--evidence-pool-mode", "content_first", "--condition-fidelity-prompt",
+        "--evidence-pool-mode", "content_first",
         "--concise-answers",
     ]
     parser = rx.build_parser() if hasattr(rx, "build_parser") else None
@@ -435,12 +429,12 @@ def test_optionA_cli_and_runner_plumbing(tmp_path):
     assert cfg["delivery_page_mode"] == "candidate_pages"
     assert cfg["eval_contract_v2"] is True
 
-    # 默认解析必须保持 legacy/hard/off
+    # 默认解析必须保持 baseline/hard/off
     ns_def = parser.parse_args(argv[:10])
     cfg_def = rx._config(ns_def)
     assert cfg_def["page_hint_mode"] == "hard"
     assert cfg_def["page_direct_max_units"] == 24
-    assert cfg_def["delivery_page_mode"] == "legacy"
+    assert cfg_def["delivery_page_mode"] == "baseline"
     assert cfg_def["eval_contract_v2"] is False
 
     service = type("S", (), {"session": type("Se", (), {"index_dir": tmp_path})()})()
@@ -448,7 +442,6 @@ def test_optionA_cli_and_runner_plumbing(tmp_path):
     from evaluation.runner import _engine_for_task
     engine = _engine_for_task(service=service, client=object(), task=task, config=cfg)
     assert engine.delivery_page_mode == "candidate_pages"
-    assert CONDITION_FIDELITY_ANSWERER_EXTRA_V2 in engine.answerer.system_prompt_extra
     assert REVIEWER_REFILL_QUERY_V2_EXTRA in engine.reviewer.extra_system_rules
     assert EVAL_ANSWER_CONTRACT_V2_EXTRA in engine.answerer.output_instruction
 

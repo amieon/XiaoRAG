@@ -140,8 +140,8 @@ def test_hint_asset_cards_become_visible_in_reviewer_view():
     view_ids = {r["evidence_id"] for r in view["evidence"]}
     assert set(prio_ids) <= view_ids  # 全部目标页卡片进入审稿可见视图（不受普通卡片配额去重裁掉）
 
-    engine_legacy = _make_engine([], delivery_page_mode="legacy")
-    assert engine_legacy._hint_asset_priority_ids([_ctx(cards)], "Pages 25-28") is None
+    engine_baseline = _make_engine([], delivery_page_mode="baseline")
+    assert engine_baseline._hint_asset_priority_ids([_ctx(cards)], "Pages 25-28") is None
 
 
 # ---------------------------------------------------------------------------
@@ -228,101 +228,6 @@ def test_chat_review_handoff_injection_default_off_and_on():
 
 
 # ---------------------------------------------------------------------------
-# 4. promotion_verify：开启后只在准备上浮时调用 1 次，拦截走无数字 partial 非 error 路径
-# ---------------------------------------------------------------------------
-
-def _setup_promotion_engine(monkeypatch, verify_return=None, verify_exc=None, promotion_verify="on"):
-    fake_img = {
-        "mime_type": "image/png", "data_base64": "AAAA",
-        "audit": {
-            "evidence_id": "ev_img_anchor", "document_id": "doc1",
-            "page_number": 7, "source_type": "page", "sha256": "ab" * 32,
-        },
-    }
-
-    def fake_delivery(**kw):
-        return [fake_img], {
-            "status": "applied", "schema_version": "answer-context-page-delivery.v1",
-            "attached_delivery_evidence_ids": ["ev_img_anchor"], "attached_delivery_pages": [7],
-        }, {"attached_delivery_evidence_ids": ["ev_img_anchor"]}
-
-    monkeypatch.setattr("online.answer_context_delivery.apply_answer_context_delivery", fake_delivery)
-
-    verify_calls = []
-
-    def fake_verify_complete(client, **kw):
-        verify_calls.append(kw)
-        if verify_exc is not None:
-            raise verify_exc
-        return verify_return
-
-    if promotion_verify == "on":
-        monkeypatch.setattr("online.chat.complete_json", fake_verify_complete)
-
-    cand = {
-        "schema_version": "chat-answer.v1", "status": "answered",
-        "answer": "23 [ev_img_anchor]", "evidence_ids": ["ev_img_anchor"],
-    }
-    rows = [_row("ev_img_anchor", "37 percent in 2013 text", 7)]
-    engine = AdaptiveChatEngine(
-        service=_SS(rows), principals={"group:engineering"},
-        planner=_SP(), reviewer=_SR(_review(status="need_more", reason="没有任何 2022 年份数据，37% 是 2013 年值")),
-        answerer=_Ans(cand, client=object()), guardrails=PlanGuardrails(max_groups=4),
-        max_replan_rounds=0, vision_asset_root="unused_assets",
-        answer_context_page_delivery="conservative_append",
-        promotion_gate="strict_image_citation", promotion_verify=promotion_verify,
-    )
-    return engine, verify_calls, cand
-
-
-def test_promotion_verify_off_by_default_allows_gate_promotion(monkeypatch):
-    eng, calls, cand = _setup_promotion_engine(monkeypatch, promotion_verify="off")
-    res = eng.run_turn("What is the gap for 2022?", {})
-    assert res["status"] == "answered" and res["answer"] == cand["answer"]
-    assert "promotion_verify_trace" not in res
-    assert len(calls) == 0
-
-
-def test_promotion_verify_reject_produces_scorable_partial_without_error(monkeypatch):
-    eng, calls, cand = _setup_promotion_engine(
-        monkeypatch, verify_return={"supported": False, "reason": "图里只有2013数据"}, promotion_verify="on",
-    )
-    res = eng.run_turn("What is the gap for 2022?", {})
-    assert len(calls) == 1  # 恰好 1 次复核调用，不做纠错循环重试
-    assert calls[0]["max_corrections"] == 0
-    assert calls[0].get("images")  # 带了已发送的原图给核验器
-
-    assert res["status"] == "partial"
-    assert not res.get("error")  # 关键：不带 error，评测层不会标成 run_error
-    assert not re.search(r"\d", res["answer"])  # 不含任何数字，避免抽取器误抓替代数值
-    assert res["promotion_verify_trace"]["supported"] is False
-    assert res["promotion_gate_trace"]["promoted_by_vision"] is False
-    assert res["promotion_gate_trace"]["reason"] == "promotion_verify_rejected"
-    assert res["rejected_promotion_candidate"] == cand
-
-    # 模拟 runner.py 映射规则：status=partial 且无 error -> 不会 mapped='error'
-    from evaluation.runner import run_from_chat_result
-    # run_from_chat_result 需要 task_id 等字段，这里直接验证其判断条件对应的输入属性
-    assert res["status"] in {"answered", "partial"} and not res.get("error")
-
-
-def test_promotion_verify_support_keeps_promotion_and_error_fails_open(monkeypatch):
-    eng_ok, _, cand = _setup_promotion_engine(
-        monkeypatch, verify_return={"supported": True, "reason": "附图中明确印有该值"}, promotion_verify="on",
-    )
-    res_ok = eng_ok.run_turn("What is the value?", {})
-    assert res_ok["status"] == "answered" and res_ok["answer"] == cand["answer"]
-    assert res_ok["promotion_verify_trace"]["supported"] is True
-
-    eng_err, _, cand2 = _setup_promotion_engine(
-        monkeypatch, verify_exc=RuntimeError("upstream timeout"), promotion_verify="on",
-    )
-    res_err = eng_err.run_turn("What is the value?", {})
-    assert res_err["status"] == "answered" and res_err["answer"] == cand2["answer"]
-    assert res_err["promotion_verify_trace"]["status"] == "verify_error"
-
-
-# ---------------------------------------------------------------------------
 # 5. CLI / runner / 契约文案断言与冻结默认值
 # ---------------------------------------------------------------------------
 
@@ -332,7 +237,7 @@ def test_v61_cli_and_runner_plumbing(tmp_path):
     argv = [
         "--tasks", str(tmp_path / "t.jsonl"), "--task-manifest", str(tmp_path / "m.json"),
         "--index", str(tmp_path / "idx"), "--output-dir", str(tmp_path / "out"),
-        "--principal", "group:engineering", "--review-handoff", "on", "--promotion-verify", "on",
+        "--principal", "group:engineering", "--review-handoff", "on", "--promotion-gate", "strict_image_citation",
     ]
     parser = rx.build_parser() if hasattr(rx, "build_parser") else None
     if parser is None:
@@ -341,13 +246,13 @@ def test_v61_cli_and_runner_plumbing(tmp_path):
                 parser = getattr(rx, fname)()
                 break
     cfg_on = rx._config(parser.parse_args(argv))
-    assert cfg_on["review_handoff"] == "on" and cfg_on["promotion_verify"] == "on"
+    assert cfg_on["review_handoff"] == "on" and cfg_on["promotion_gate"] == "strict_image_citation"
     cfg_def = rx._config(parser.parse_args(argv[:10]))
-    assert cfg_def["review_handoff"] == "off" and cfg_def["promotion_verify"] == "off"
+    assert cfg_def["review_handoff"] == "off" and cfg_def["promotion_gate"] == "baseline"
 
     service = type("S", (), {"session": type("Se", (), {"index_dir": tmp_path})()})()
     eng = _engine_for_task(service=service, client=object(), task={"documents": [{"document_id": "doc1"}]}, config=cfg_on)
-    assert eng.review_handoff == "on" and eng.promotion_verify == "on"
+    assert eng.review_handoff == "on" and eng.promotion_gate == "strict_image_citation"
 
     # 契约 v2 与审稿补丁关键文案检查
     from online.answering import EVAL_ANSWER_CONTRACT_V2_EXTRA
@@ -357,4 +262,3 @@ def test_v61_cli_and_runner_plumbing(tmp_path):
 
     from run_v6fix_exp116 import NEW_FROZEN_DEFAULTS
     assert NEW_FROZEN_DEFAULTS["review_handoff"] == "off"
-    assert NEW_FROZEN_DEFAULTS["promotion_verify"] == "off"

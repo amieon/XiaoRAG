@@ -317,47 +317,6 @@ def test_engine_constructor_rejects_incomplete_cascade_config(tmp_path):
             reviewer=_Reviewer(), answerer=_Answerer(None), guardrails=PlanGuardrails(),
             vision_cascade_mode="b",
         )
-    with pytest.raises(ValueError, match="vision_page_root"):
-        from online.chat import AdaptiveChatEngine
-        AdaptiveChatEngine(
-            service=fixture.service, principals={"group:dev"}, planner=_Planner(),
-            reviewer=_Reviewer(), answerer=_Answerer(None), guardrails=PlanGuardrails(),
-            vision_asset_root=str(fixture.asset_root), vision_page_root=None,
-            vision_cascade_mode="a",
-        )
-
-
-def test_engine_mode_d_releases_answer_reservation_before_cascade(monkeypatch, tmp_path):
-    fixture = _make_service_and_assets(tmp_path)
-    from online import visual_cascade as module
-    seen_reserved = []
-    original_apply = module.apply_visual_cascade
-
-    def fake_run_mode_d(*args, **kwargs):
-        evidence_id = sorted(kwargs["allowed_evidence_ids"])[0]
-        return {
-            "schema_version": "visual-count-strategy.v1", "mode": "d",
-            "decision": "answered", "count": 42,
-            "answer": {
-                "schema_version": "chat-answer.v1", "status": "answered",
-                "answer": f"42 [{evidence_id}]", "evidence_ids": [evidence_id],
-            },
-            "evidence_ids": [evidence_id], "fallback_answer": None,
-            "trace": {"answer_source": "fake_d", "observations": []},
-        }
-
-    def recording_apply(**kwargs):
-        seen_reserved.append(kwargs["budget"].reserved_tokens)
-        return original_apply(**kwargs)
-
-    monkeypatch.setattr(module, "run_mode_d", fake_run_mode_d)
-    monkeypatch.setattr(module, "apply_visual_cascade", recording_apply)
-    engine = _make_engine(fixture, _client(_Transport()), mode="d", text="99")
-    budget = ModelCallBudget(max_calls=20, max_tokens=30000)
-    result = engine.run_turn("How many people are there in the images?", {}, budget=budget)
-    assert seen_reserved == [0]
-    assert result["answer"].startswith("42") and len(engine.answerer.calls) == 1
-    assert budget.reserved_tokens == 0
 
 
 def _direct_apply_case(monkeypatch, tmp_path, *, original_status, answer_mode, strategy_decision, strategy_answer=None):
@@ -391,7 +350,7 @@ def _direct_apply_case(monkeypatch, tmp_path, *, original_status, answer_mode, s
         budget=ModelCallBudget(), service=object(), principals={"group:dev"},
         vision_asset_root=str(tmp_path), vision_page_root=None, client=object(),
         response_format=True, mode="b", max_images=8, max_local_calls=10,
-        max_verifier_calls=2, max_tokens=1600, unresolved="partial",
+        max_tokens=1600, unresolved="partial",
     )
 
 
@@ -453,7 +412,7 @@ def test_cli_defaults_config_and_dependency_validation():
     assert config["vision_cascade_mode"] == "off"
     for key, value in (
         ("vision_cascade_max_images", 8), ("vision_cascade_max_calls", 10),
-        ("vision_cascade_max_verifier_calls", 2), ("vision_cascade_max_tokens", 1600),
+        ("vision_cascade_max_tokens", 1600),
     ):
         assert config[key] == value
     run_script.validate_vision_cascade_args(args, parser)
@@ -499,7 +458,7 @@ def test_runner_forwards_config_and_resume_freezes_cascade_settings(tmp_path):
                      "max_model_calls": 10, "max_model_tokens": 10000},
             "vision_final_open": True, "vision_page_root": "pages",
             "vision_cascade_mode": "b", "vision_cascade_max_images": 3,
-            "vision_cascade_max_calls": 4, "vision_cascade_max_verifier_calls": 1,
+            "vision_cascade_max_calls": 4,
             "vision_cascade_max_tokens": 900, "vision_cascade_unresolved": "keep_original",
         }
         service = SimpleNamespace(session=SimpleNamespace(index_dir="index"))
@@ -510,7 +469,6 @@ def test_runner_forwards_config_and_resume_freezes_cascade_settings(tmp_path):
         monkeypatch.undo()
     assert captured["vision_cascade_mode"] == "b"
     assert captured["vision_cascade_max_images"] == 3
-    assert captured["vision_cascade_max_verifier_calls"] == 1
     assert captured["vision_cascade_unresolved"] == "keep_original"
     assert captured["vision_asset_root"] == "index"
 
@@ -608,7 +566,7 @@ def test_cascade_declines_unanchored_multipage_vote_without_vlm_calls(tmp_path):
         principals={"group:dev"}, vision_asset_root=str(fixture.asset_root),
         vision_page_root=str(fixture.page_root), client=_client(transport),
         response_format=True, mode="b", max_images=10, max_local_calls=10,
-        max_verifier_calls=2, max_tokens=1600, unresolved="partial",
+        max_tokens=1600, unresolved="partial",
     )
     assert out["vision_cascade"]["decision"] == "not_applicable"
     assert out["vision_cascade"]["reason"] == "target_page_not_explicitly_scoped"

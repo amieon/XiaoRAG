@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""离线回放证据视图构造（0 API）：对比 legacy 与 content_first 两种池模式。
+"""离线回放证据视图构造（0 API）：对比 baseline 与 content_first 两种池模式。
 
 只读取已落盘的 turns/*.json、official_scores.jsonl 与 tasks.jsonl，不调用任何模型。
 注意：离线回放使用的是旧运行落盘的 task_contexts（上游 service 截留已按旧规则执行过），
@@ -146,12 +146,12 @@ def run_replay(run_dir: Path, tasks_path: Path, scores_path: Path, *, view_chars
     turns = load_turns(run_dir)
     scores = load_scores(scores_path)
 
-    per_mode: dict[str, dict[str, dict[str, Any]]] = {"legacy": {}, "content_first": {}}
-    legacy_exact_match = 0
-    legacy_comparable = 0
+    per_mode: dict[str, dict[str, dict[str, Any]]] = {"baseline": {}, "content_first": {}}
+    baseline_exact_match = 0
+    baseline_comparable = 0
 
     for sid, result in sorted(turns.items()):
-        for mode in ("legacy", "content_first"):
+        for mode in ("baseline", "content_first"):
             view, _ = reconstruct_final_view(
                 result, pool_mode=mode, view_chars=view_chars, filter_mode=filter_mode,
                 max_extra=max_extra, asset_max_items=asset_max_items, asset_char_ratio=asset_char_ratio,
@@ -180,11 +180,11 @@ def run_replay(run_dir: Path, tasks_path: Path, scores_path: Path, *, view_chars
                 "gold_item_hits": hits, "gold_item_total": total_items,
                 "view_ids": [r["evidence_id"] for r in rows],
             }
-        # 校验 legacy 重放是否复现原运行的 answer_view_evidence_ids（排除发生 answer retry 改写过视图的样本）
+        # 校验 baseline 重放是否复现原运行的 answer_view_evidence_ids（排除发生 answer retry 改写过视图的样本）
         if not result.get("answer_retry_count") and result.get("answer_view_evidence_ids") is not None:
-            legacy_comparable += 1
-            if per_mode["legacy"][sid]["view_ids"] == list(result["answer_view_evidence_ids"]):
-                legacy_exact_match += 1
+            baseline_comparable += 1
+            if per_mode["baseline"][sid]["view_ids"] == list(result["answer_view_evidence_ids"]):
+                baseline_exact_match += 1
 
     nonfull_b = [s for s, r in scores.items() if r["score"] < 1.0] if scores else []
     all_ids = sorted(turns)
@@ -196,21 +196,21 @@ def run_replay(run_dir: Path, tasks_path: Path, scores_path: Path, *, view_chars
             "view_chars": view_chars, "filter_mode": filter_mode, "max_extra": max_extra,
             "asset_card_max_items": asset_max_items, "asset_card_char_ratio": asset_char_ratio,
         },
-        "legacy_replay_fidelity": {
-            "comparable_non_retry_tasks": legacy_comparable,
-            "exact_id_list_match": legacy_exact_match,
-            "match_rate": round(legacy_exact_match / legacy_comparable, 4) if legacy_comparable else None,
+        "baseline_replay_fidelity": {
+            "comparable_non_retry_tasks": baseline_comparable,
+            "exact_id_list_match": baseline_exact_match,
+            "match_rate": round(baseline_exact_match / baseline_comparable, 4) if baseline_comparable else None,
         },
         "all_tasks": {
-            "legacy": summarize_subset(all_ids, per_mode["legacy"], {}, scores),
+            "baseline": summarize_subset(all_ids, per_mode["baseline"], {}, scores),
             "content_first": summarize_subset(all_ids, per_mode["content_first"], {}, scores),
         },
         "ans_tasks": {
-            "legacy": summarize_subset(ans_ids, per_mode["legacy"], {}, scores),
+            "baseline": summarize_subset(ans_ids, per_mode["baseline"], {}, scores),
             "content_first": summarize_subset(ans_ids, per_mode["content_first"], {}, scores),
         },
-        "nonfull_legacy_run_tasks": {
-            "legacy": summarize_subset(nonfull_b, per_mode["legacy"], {}, scores),
+        "nonfull_baseline_run_tasks": {
+            "baseline": summarize_subset(nonfull_b, per_mode["baseline"], {}, scores),
             "content_first": summarize_subset(nonfull_b, per_mode["content_first"], {}, scores),
         },
         "notable_tasks": {},
@@ -222,10 +222,10 @@ def run_replay(run_dir: Path, tasks_path: Path, scores_path: Path, *, view_chars
         "000119", "000241", "000238", "000240", "000769", "000828", "000857",
     ]
     for sid in watch:
-        if sid not in per_mode["legacy"]:
+        if sid not in per_mode["baseline"]:
             continue
         entry = {}
-        for mode in ("legacy", "content_first"):
+        for mode in ("baseline", "content_first"):
             st = per_mode[mode][sid]
             entry[mode] = {
                 "text_n": st["text_n"], "card_n": st["card_n"],
@@ -238,7 +238,7 @@ def run_replay(run_dir: Path, tasks_path: Path, scores_path: Path, *, view_chars
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="0 API 离线回放证据视图：legacy vs content_first")
+    ap = argparse.ArgumentParser(description="0 API 离线回放证据视图：baseline vs content_first")
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--tasks", type=Path, required=True)
     ap.add_argument("--scores", type=Path, required=True)

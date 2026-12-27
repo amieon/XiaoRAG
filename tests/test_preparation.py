@@ -153,7 +153,7 @@ class PreparationTests(unittest.TestCase):
     def test_gb18030_text_is_decoded_strictly_and_audited(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            source = root / "legacy.txt"
+            source = root / "baseline.txt"
             source.write_bytes("第一段：增量更新。\n第二段：版本管理。".encode("gb18030"))
             native = _extract_native(source, "text")
             self.assertEqual(native["encoding"], "gb18030")
@@ -180,11 +180,11 @@ class PreparationTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "转换失败"):
                     _render_office(source, staging, "soffice")
 
-    def test_legacy_pps_uses_office_pdf_renderer(self):
+    def test_baseline_pps_uses_office_pdf_renderer(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "slides.pps"
-            source.write_bytes(b"\xd0\xcf\x11\xe0legacy-powerpoint")
+            source.write_bytes(b"\xd0\xcf\x11\xe0baseline-powerpoint")
             output = root / "out"
             self.assertEqual(detect_format(source), "pps")
 
