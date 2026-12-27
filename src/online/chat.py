@@ -11,6 +11,16 @@ from .context_views import (
     build_reviewer_answer_view, evidence_prompt_view,
 )
 from .conversation import ConversationSession, principal_scope_hash
+from .ledger import (
+    LEDGER_MODES,
+    LedgerStore,
+    assess_answer_completeness,
+    build_answer_ledger_instruction,
+    build_reconcile_instruction,
+    is_clean_answer_form,
+    is_refusal_text,
+    ledger_question_intent,
+)
 from .model_client import ModelCallBudget
 from .page_hints import parse_page_hints_extended
 from .query_cleaning import (
@@ -101,6 +111,7 @@ class AdaptiveChatEngine:
         delivery_page_mode: str = "baseline",
         review_handoff: str = "off", review_self_consistency_gate: str = "off",
         ready_list_count_delivery: str = "off", protect_full_scan_inventory: bool = False,
+        candidate_ledger: str = "off", reviewer_disable_thinking: bool = False,
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -193,6 +204,12 @@ class AdaptiveChatEngine:
         if not isinstance(protect_full_scan_inventory, bool):
             raise ValueError("protect_full_scan_inventory_must_be_bool")
         self.protect_full_scan_inventory = protect_full_scan_inventory
+        if candidate_ledger not in LEDGER_MODES:
+            raise ValueError("candidate_ledger_mode_invalid")
+        self.candidate_ledger = candidate_ledger
+        if not isinstance(reviewer_disable_thinking, bool):
+            raise ValueError("reviewer_disable_thinking_must_be_bool")
+        self.reviewer_disable_thinking = reviewer_disable_thinking
         self.evidence_pool_mode = evidence_pool_mode
         self.asset_card_max_items = asset_card_max_items
         self.asset_card_char_ratio = float(asset_card_char_ratio)
@@ -373,6 +390,153 @@ class AdaptiveChatEngine:
         return out
 
     @staticmethod
+    def _call_with_supported_extras(
+        func: Any, kwargs: dict[str, Any], extras: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """只把被调函数签名支持（或声明 **kwargs）的可选新增参数合并进 kwargs。
+
+        空字符串 / 空字典 / None 视为不注入；兼容未声明新参数的测试替身与外部实现。
+        """
+        clean_extras = {
+            k: v for k, v in extras.items() if v is not None and v != "" and v != {}
+        }
+        if not clean_extras:
+            return dict(kwargs)
+        import inspect
+        try:
+            params = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            return dict(kwargs)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        out = dict(kwargs)
+        for key, value in clean_extras.items():
+            if has_var_kw or key in params:
+                out[key] = value
+        return out
+
+    def _review_call_kwargs(self, extra: dict[str, Any], *, is_retry: bool = False) -> dict[str, Any]:
+        """审稿调用参数：重试始终按既有策略关思考；首次审稿仅在 reviewer_disable_thinking 开启时关思考。"""
+        if not is_retry and not self.reviewer_disable_thinking:
+            return dict(extra)
+        return self._disable_thinking_call_kwargs(self.reviewer.review, dict(extra))
+
+    def _maybe_reconcile_ledger_answer(
+        self, *, question: str, intent: str, store: LedgerStore,
+        answer: Mapping[str, Any], result: dict[str, Any],
+        evidence_view: Mapping[str, Any], answer_mode: str,
+        gaps: Sequence[Mapping[str, Any]], images: Sequence[Mapping[str, Any]],
+        budget: ModelCallBudget, stop_reason: str,
+        latest_review: Mapping[str, Any] | None,
+    ) -> None:
+        """交卷完备性核对：只在高置信不一致时最多追加 1 次回答器自我核对；失败或退化一律保留原答案。"""
+        audit = result.get("candidate_ledger")
+        if not isinstance(audit, dict):
+            audit = {"intent": intent}
+            result["candidate_ledger"] = audit
+        snapshot = store.items_snapshot()
+        audit.update({
+            "counts": store.counts(),
+            "rounds": list(store.round_updates),
+            "items": snapshot,
+        })
+        assessment = assess_answer_completeness(intent, answer.get("answer"), snapshot)
+        audit["final_check"] = assessment
+
+        if stop_reason == "reviewer_impossible" or (
+            isinstance(latest_review, Mapping) and latest_review.get("status") == "impossible"
+        ):
+            if assessment["trigger"]:
+                audit["reconcile"] = {
+                    "attempted": False, "code": assessment["code"],
+                    "skip_reason": "respect_reviewer_impossible",
+                }
+            return
+        if not assessment["trigger"]:
+            return
+        if budget.calls >= budget.max_calls:
+            audit["reconcile"] = {
+                "attempted": False, "code": assessment["code"],
+                "skip_reason": "model_call_budget_exhausted",
+            }
+            return
+
+        reconcile_kwargs: dict[str, Any] = {
+            "answer_mode": answer_mode, "gaps": list(gaps), "budget": budget,
+        }
+        if self.vision_asset_root is not None:
+            reconcile_kwargs["images"] = list(images)
+        reconcile_instruction = build_reconcile_instruction(intent, store, assessment)
+        try:
+            call_kwargs = self._call_with_supported_extras(
+                self.answerer.answer, reconcile_kwargs,
+                {"extra_instruction": reconcile_instruction},
+            )
+            ans2 = self.answerer.answer(question, evidence_view, **call_kwargs)
+        except Exception as exc:
+            # 笔记本核对属于可选增强：预算不足、网络异常或契约重试失败都不能毁掉已经拿到的原答案。
+            audit["reconcile"] = {
+                "attempted": True, "accepted": False, "code": assessment["code"],
+                "error": str(exc)[:200],
+            }
+            return
+
+        after_assessment = (
+            assess_answer_completeness(intent, ans2.get("answer"), snapshot)
+            if isinstance(ans2, Mapping) else {}
+        )
+        accepted = False
+        reject_reason: str | None = None
+        if (
+            not isinstance(ans2, Mapping)
+            or not isinstance(ans2.get("answer"), str) or not ans2["answer"].strip()
+            or not isinstance(ans2.get("evidence_ids"), list) or not ans2["evidence_ids"]
+        ):
+            reject_reason = "invalid_reconcile_shape"
+        else:
+            before_refusal = is_refusal_text(answer.get("answer"))
+            after_refusal = is_refusal_text(ans2.get("answer"))
+            if not before_refusal and after_refusal:
+                reject_reason = "non_refusal_became_refusal"
+            elif assessment["code"] in {"refusal_with_include_items", "wrapped_conclusion_needs_cleaning"} and after_refusal:
+                reject_reason = "refusal_not_resolved_or_cleaned_to_refusal"
+            elif assessment["code"] == "wrapped_conclusion_needs_cleaning":
+                # 本体提纯核对只接受干净的答案本体格式（纯整数/双整数数组，或纯数组字面量，无解释头尾）。
+                if not is_clean_answer_form(intent, ans2["answer"]):
+                    reject_reason = "reconcile_not_clean_answer_form"
+            elif intent == "list" and assessment.get("parsed_list_length") is not None:
+                before_penalty = (
+                    len(assessment["missing_include_values"])
+                    + len(assessment["included_exclude_values"])
+                )
+                after_penalty = (
+                    len(after_assessment.get("missing_include_values") or [])
+                    + len(after_assessment.get("included_exclude_values") or [])
+                )
+                if after_assessment.get("parsed_list_length") is None or after_penalty > before_penalty:
+                    reject_reason = "list_consistency_worsened"
+            if reject_reason is None:
+                accepted = True
+
+        audit["reconcile"] = {
+            "attempted": True,
+            "accepted": accepted,
+            "code": assessment["code"],
+            "reject_reason": reject_reason,
+            "before_answer": answer.get("answer"),
+            "after_answer": ans2.get("answer") if isinstance(ans2, Mapping) else None,
+            "after_check": {
+                k: after_assessment.get(k)
+                for k in (
+                    "is_refusal", "parsed_list_length", "count_value",
+                    "missing_include_values", "included_exclude_values",
+                )
+            },
+        }
+        if accepted:
+            result["answer"] = ans2["answer"]
+            result["evidence_ids"] = list(ans2["evidence_ids"])
+
+    @staticmethod
     def _gap_text(contexts: list[Mapping[str, Any]]) -> str:
         if not contexts:
             return "尚未形成可执行证据计划。"
@@ -443,6 +607,16 @@ class AdaptiveChatEngine:
         question = cleaning["normalized"]
         result["question"] = question
         result["query_cleaning"] = cleaning
+        ledger_intent = ledger_question_intent(question) if self.candidate_ledger == "on" else None
+        ledger_store = (
+            LedgerStore(question=question, intent=ledger_intent) if ledger_intent else None
+        )
+        if self.candidate_ledger == "on":
+            result["candidate_ledger"] = (
+                {"active": True, "intent": ledger_intent}
+                if ledger_store is not None
+                else {"active": False, "skip_reason": "non_list_count_intent"}
+            )
         try:
             next_plan = self.planner.plan(question, history, budget=budget)
         except (ValueError, RuntimeError) as exc:
@@ -586,9 +760,24 @@ class AdaptiveChatEngine:
                 priority_ids=self._hint_asset_priority_ids(contexts, question),
                 **self._pool_kwargs(),
             )
+            def _ledger_review_extras() -> dict[str, Any]:
+                if ledger_store is None:
+                    return {}
+                return {
+                    "ledger_active": True,
+                    "ledger_context": (
+                        ledger_store.prompt_view() if ledger_store.has_items() else None
+                    ),
+                }
+
             try:
+                review_kwargs = self._review_call_kwargs(
+                    self._call_with_supported_extras(
+                        self.reviewer.review, {"budget": budget}, _ledger_review_extras(),
+                    )
+                )
                 review = self.reviewer.review(
-                    question, contexts, evidence_view, reviews, budget=budget,
+                    question, contexts, evidence_view, reviews, **review_kwargs,
                 )
             except (ValueError, RuntimeError) as exc:
                 if not self._retryable_model_response_error(exc):
@@ -607,9 +796,13 @@ class AdaptiveChatEngine:
                     "disable_thinking_keep_view" if is_length else "disable_thinking_shrink_view"
                 )
                 try:
+                    retry_review_kwargs = self._call_with_supported_extras(
+                        self.reviewer.review,
+                        self._review_call_kwargs({"budget": budget}, is_retry=True),
+                        _ledger_review_extras(),
+                    )
                     review = self.reviewer.review(
-                        question, contexts, retry_view, reviews,
-                        **self._disable_thinking_call_kwargs(self.reviewer.review, {"budget": budget}),
+                        question, contexts, retry_view, reviews, **retry_review_kwargs,
                     )
                     evidence_view = retry_view
                 except (ValueError, RuntimeError) as retry_exc:
@@ -626,6 +819,10 @@ class AdaptiveChatEngine:
                     result.setdefault("review_self_consistency_events", []).append({
                         "round": outer_round, **guard_trace,
                     })
+            if ledger_store is not None and isinstance(review, Mapping):
+                ledger_store.update_from_review(
+                    review.get("ledger_notes"), contexts=contexts, round_idx=outer_round,
+                )
             reviews.append(review)
             latest_review = review
 
@@ -670,14 +867,44 @@ class AdaptiveChatEngine:
         # 复核器选了给回答器看的 evidence 子集时按 filter_mode 处理（strict 默认只保留点名；
         # conservative_append 保留点名优先并少量补入未点名证据）；图片资产优先进紧凑视图。
         hint_priority_ids = self._hint_asset_priority_ids(contexts, question)
+        # 笔记本候选落地的真实证据并入视图优先保留集合：即便审稿最后一轮 ready 漏点了前几轮证据 ID，
+        # 也保证最终回答器能看到并引用这些支撑条目原文（不改原 latest_review 字典本身）。
+        view_latest_review = latest_review
+        ledger_view_priority: list[str] = []
+        if ledger_store is not None and ledger_store.has_items():
+            known_eids_now = self._known_evidence_ids(contexts)
+            ledger_view_priority = [
+                e for e in ledger_store.evidence_ids_for_view(max_ids=32) if e in known_eids_now
+            ]
+            if (
+                isinstance(latest_review, Mapping)
+                and latest_review.get("status") == "ready"
+                and ledger_view_priority
+            ):
+                view_latest_review = {
+                    **latest_review,
+                    "answer_evidence_ids": list(dict.fromkeys([
+                        *(latest_review.get("answer_evidence_ids") or []),
+                        *ledger_view_priority,
+                    ])),
+                }
+        merged_priority_ids = (
+            list(dict.fromkeys([*(hint_priority_ids or []), *ledger_view_priority]))
+            if (hint_priority_ids or ledger_view_priority) else None
+        )
         evidence_view, answer_only_ids, view_chars, vision_trace, filter_trace = build_reviewer_answer_view(
-            contexts, view_chars=view_chars, latest_review=latest_review,
+            contexts, view_chars=view_chars, latest_review=view_latest_review,
             final_open_ids=final_open_ids, has_vision_assets=self.vision_asset_root is not None,
             filter_mode=self.answer_view_filter_mode,
             max_extra_items=self.answer_view_filter_max_extra,
-            extra_priority_ids=hint_priority_ids,
+            extra_priority_ids=merged_priority_ids,
             **self._pool_kwargs(),
         )
+        if ledger_store is not None:
+            final_view_ids_now = {row["evidence_id"] for row in evidence_view["evidence"]}
+            filter_trace["candidate_ledger_retained_ids"] = [
+                e for e in ledger_view_priority if e in final_view_ids_now
+            ]
         result["answer_view_filter"] = filter_trace
         if vision_trace is not None:
             result["answer_view"] = vision_trace
@@ -860,11 +1087,20 @@ class AdaptiveChatEngine:
         sent_images: list[Mapping[str, Any]] = (
             list(vision_images) if self.vision_asset_root is not None else []
         )
+        ledger_answer_instruction = (
+            build_answer_ledger_instruction(ledger_intent, ledger_store)
+            if (ledger_store is not None and ledger_intent and ledger_store.has_items()) else ""
+        )
+        last_answer_images: list[Mapping[str, Any]] = list(answer_options.get("images") or [])
         try:
-            answer = self.answerer.answer(
-                question, evidence_view, answer_mode=answer_mode,
-                gaps=answer_gaps, budget=budget, **answer_options,
+            first_answer_kwargs = {
+                "answer_mode": answer_mode, "gaps": answer_gaps, "budget": budget, **answer_options,
+            }
+            first_answer_kwargs = self._call_with_supported_extras(
+                self.answerer.answer, first_answer_kwargs,
+                {"extra_instruction": ledger_answer_instruction or None},
             )
+            answer = self.answerer.answer(question, evidence_view, **first_answer_kwargs)
         except (ValueError, RuntimeError) as exc:
             is_transient = self._retryable_model_response_error(exc)
             is_contract = isinstance(exc, ValueError) and "chat_model_contract_validation_failed" in str(exc)
@@ -889,9 +1125,9 @@ class AdaptiveChatEngine:
                     retry_only_ids = list(dict.fromkeys([*answer_only_ids, *delivery_ids]))
                 retry_priority_ids = (
                     list(dict.fromkeys([
-                        *final_open_ids, *delivery_ids, *(hint_priority_ids or []),
+                        *final_open_ids, *delivery_ids, *ledger_view_priority, *(hint_priority_ids or []),
                     ]))
-                    if (self.vision_asset_root is not None or hint_priority_ids) else None
+                    if (self.vision_asset_root is not None or hint_priority_ids or ledger_view_priority) else None
                 )
                 evidence_view = evidence_prompt_view(
                     contexts, max_chars=retry_view_chars, only_ids=retry_only_ids,
@@ -925,20 +1161,28 @@ class AdaptiveChatEngine:
                 evidence_view = _with_review_handoff(evidence_view)
                 result["answer_retry_count"] = 1
                 result["answer_view_evidence_ids"] = _view_evidence_ids(evidence_view)
-                retry_call_kwargs = {
+                retry_call_kwargs: dict[str, Any] = {
                     "answer_mode": answer_mode, "gaps": answer_gaps, "budget": budget,
                     **retry_options,
                 }
+                extra_instruction_parts: list[str] = []
+                if ledger_answer_instruction:
+                    extra_instruction_parts.append(ledger_answer_instruction)
                 if is_contract_only:
-                    retry_call_kwargs["extra_instruction"] = (
+                    extra_instruction_parts.append(
                         "重要纠错提示：上一次回答未通过引用一致性校验。请确保 answer 正文中写出的每一个 [ev_...] "
                         "引用都真实存在于输入 evidence 中，且 evidence_ids 数组严格等于正文中出现过的全部 ev_ 编号"
                         "（去重后一个不多一个不少，正文没引用的 ID 不要放进数组）。"
                     )
+                retry_call_kwargs = self._call_with_supported_extras(
+                    self.answerer.answer,
+                    self._disable_thinking_call_kwargs(self.answerer.answer, retry_call_kwargs),
+                    {"extra_instruction": "\n".join(extra_instruction_parts) if extra_instruction_parts else None},
+                )
+                last_answer_images = list(retry_options.get("images") or [])
                 try:
                     answer = self.answerer.answer(
-                        question, evidence_view,
-                        **self._disable_thinking_call_kwargs(self.answerer.answer, retry_call_kwargs),
+                        question, evidence_view, **retry_call_kwargs,
                     )
                 except (ValueError, RuntimeError) as retry_exc:
                     answer_error = retry_exc
@@ -977,6 +1221,16 @@ class AdaptiveChatEngine:
                 if degraded_from is not None:
                     # 循环降级（重规划契约/裁判失败）但仍产出答案：调用方可据此按答案评分。
                     result["degraded_from"] = degraded_from
+                if ledger_store is not None and ledger_intent and ledger_store.has_items():
+                    try:
+                        self._maybe_reconcile_ledger_answer(
+                            question=question, intent=ledger_intent, store=ledger_store,
+                            answer=answer, result=result, evidence_view=evidence_view,
+                            answer_mode=answer_mode, gaps=answer_gaps, images=last_answer_images,
+                            budget=budget, stop_reason=stop_reason, latest_review=latest_review,
+                        )
+                    except Exception as ledger_exc:
+                        result.setdefault("candidate_ledger", {})["reconcile_error_guard"] = str(ledger_exc)[:200]
             except (ValueError, RuntimeError) as exc:
                 answer_error = exc
         if answer_error is not None:

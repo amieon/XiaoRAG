@@ -157,6 +157,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="on 时保护 full_scan 全量资产清单不被 content_first 卡片配额/20 条上限截断；默认 off",
     )
     parser.add_argument(
+        "--reviewer-disable-thinking", action="store_true",
+        help="审稿调用显式关闭思考模式（减少审稿长思考链输出 token 开销）；默认关闭（保持端点默认思考设置）",
+    )
+    parser.add_argument(
+        "--candidate-ledger", choices=("off", "on"), default="off",
+        help=(
+            "on 时启用 List/计数跨轮候选登记簿（审稿顺带输出笔记、合并去重与证据溯源、交卷完备性核对，"
+            "最多触发 1 次自我核对调用；仅作用于题面列举/计数意图，不读金标格式）；默认 off"
+        ),
+    )
+    parser.add_argument(
         "--citation-repair", choices=("off", "id_sync"), default="off",
         help="id_sync：在严格校验前用纯代码对齐正文 [ev_...] 与 evidence_ids 数组，避免正确答案被占位句覆盖；默认 off",
     )
@@ -217,6 +228,8 @@ def _config(args: argparse.Namespace) -> dict:
         "eval_contract_v3": bool(args.eval_contract_v3),
         "ready_list_count_delivery": args.ready_list_count_delivery,
         "protect_full_scan_inventory": args.protect_full_scan_inventory == "on",
+        "candidate_ledger": args.candidate_ledger,
+        "reviewer_disable_thinking": bool(args.reviewer_disable_thinking),
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,

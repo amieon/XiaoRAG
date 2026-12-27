@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from .context_views import context_review_view, model_evidence_view
+from .ledger import LEDGER_REVIEWER_EXTRA, sanitize_ledger_notes
 from .model_client import ModelCallBudget, OpenAICompatibleChatClient, complete_json
 from .planning import TASK_TYPES, canonical_plan_json, validate_query_plan
 from .prompt_guards import UNTRUSTED_INPUT_NOTICE
@@ -228,7 +229,7 @@ def validate_evidence_review(value: Any) -> dict[str, Any]:
     allowed = {
         "schema_version", "status", "reason", "clarification", "query", "task_type",
         "document_ids", "new_evidence_groups", "limits",
-        "answer_evidence_ids", "open_evidence_ids",
+        "answer_evidence_ids", "open_evidence_ids", "ledger_notes",
     }
     unknown = sorted(set(value) - allowed)
     if unknown:
@@ -279,6 +280,10 @@ def validate_evidence_review(value: Any) -> dict[str, Any]:
             raise ValueError("evidence_review_terminal_status_cannot_add_groups")
     if status == "clarify" and not result["clarification"]:
         raise ValueError("evidence_review_clarify_requires_clarification")
+    # 可选字段：仅当审稿模型显式输出时保留并宽松清洗；未输出时不新增键，保证旧契约与旧测试完全一致。
+    # 宽松清洗绝不抛 ValueError，避免笔记本笔记格式小瑕疵触发 complete_json 额外纠错调用。
+    if "ledger_notes" in value:
+        result["ledger_notes"] = sanitize_ledger_notes(value.get("ledger_notes"))
     return result
 
 
@@ -398,15 +403,28 @@ class EvidenceReviewer:
         self, question: str, contexts: Sequence[Mapping[str, Any]],
         evidence_view: Mapping[str, Any], previous_reviews: Sequence[Mapping[str, Any]],
         *, budget: ModelCallBudget, disable_thinking: bool | None = None,
+        ledger_active: bool = False, ledger_context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        system_prompt = self.system_prompt
+        prev_reviews = deepcopy(list(previous_reviews))
+        payload: dict[str, Any] = {
+            "question": question,
+            "contexts": context_review_view(contexts),
+            "evidence": model_evidence_view(evidence_view),
+            "previous_reviews": prev_reviews,
+        }
+        if ledger_active:
+            system_prompt = system_prompt + "\n" + LEDGER_REVIEWER_EXTRA
+            payload["candidate_ledger"] = deepcopy(dict(ledger_context)) if isinstance(
+                ledger_context, Mapping
+            ) else {"schema": "candidate-ledger-view.v1", "include_count": 0, "items": []}
+            # 合并后的 candidate_ledger 已包含各轮笔记，previous_reviews 不再重复携带原始 ledger_notes 以省 token。
+            for item in prev_reviews:
+                if isinstance(item, dict):
+                    item.pop("ledger_notes", None)
         review = complete_json(
-            self.client, system_prompt=self.system_prompt,
-            payload={
-                "question": question,
-                "contexts": context_review_view(contexts),
-                "evidence": model_evidence_view(evidence_view),
-                "previous_reviews": deepcopy(list(previous_reviews)),
-            },
+            self.client, system_prompt=system_prompt,
+            payload=payload,
             validator=validate_evidence_review, budget=budget,
             max_tokens=self.max_tokens, response_format=self.response_format,
             disable_thinking=disable_thinking,

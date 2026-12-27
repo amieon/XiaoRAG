@@ -60,6 +60,8 @@ NEW_FROZEN_DEFAULTS = {
     "eval_contract_v3": False,
     "ready_list_count_delivery": "off",
     "protect_full_scan_inventory": False,
+    "candidate_ledger": "off",
+    "reviewer_disable_thinking": False,
 }
 
 
@@ -79,6 +81,7 @@ def build_v6fix_run_args(
     review_handoff: str = "off", review_self_consistency_gate: str = "off",
     eval_contract_v3: bool = False, ready_list_count_delivery: str = "off",
     protect_full_scan_inventory: str = "off",
+    candidate_ledger: str = "on",
 ) -> list[str]:
     extra = [
         "--evidence-pool-mode", evidence_pool_mode,
@@ -93,6 +96,7 @@ def build_v6fix_run_args(
         "--review-self-consistency-gate", review_self_consistency_gate,
         "--ready-list-count-delivery", ready_list_count_delivery,
         "--protect-full-scan-inventory", protect_full_scan_inventory,
+        "--candidate-ledger", candidate_ledger,
     ]
     if eval_contract_v2:
         extra.append("--eval-contract-v2")
@@ -293,6 +297,8 @@ def main() -> int:
                     help="默认开启零附图清单计数窄补图；传 --ready-list-count-delivery off 关闭做消融")
     ap.add_argument("--protect-full-scan-inventory", choices=("off", "on"), default="on",
                     help="默认保护 full_scan 全量资产清单不被卡片配额截断；传 --protect-full-scan-inventory off 关闭做消融")
+    ap.add_argument("--candidate-ledger", choices=("off", "on"), default="on",
+                    help="默认开启 List/计数跨轮候选登记簿与交卷完备性核对；传 --candidate-ledger off 关闭做消融")
     ap.add_argument("--review-self-consistency-gate", choices=("off", "on"), default="on",
                     help="默认开启审稿自证冲突护栏（v6.3）；传 --review-self-consistency-gate off 复现纯 v6.2 对照/消融")
     ap.add_argument("--review-handoff", choices=("off", "on"), default="on",
@@ -348,6 +354,7 @@ def main() -> int:
                 eval_contract_v3=args.eval_contract_v3,
                 ready_list_count_delivery=args.ready_list_count_delivery,
                 protect_full_scan_inventory=args.protect_full_scan_inventory,
+                candidate_ledger=args.candidate_ledger,
             )
 
         if completed:
