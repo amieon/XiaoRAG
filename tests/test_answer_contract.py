@@ -139,3 +139,77 @@ def test_citation_mismatch_contract_slip_recovers_via_one_outer_retry():
     assert len(transport.payloads) == 3
     assert "重要纠错提示" in transport.payloads[-1]["messages"][0]["content"]
     assert "千分位逗号" in EVAL_ANSWER_CONTRACT_PROMPT
+
+
+# ---------------------------------------------------------------------------
+# 兼容 List 题 answer 输出为 JSON 数组（v6.6 跑批线上故障修复，0 API）
+# ---------------------------------------------------------------------------
+
+def _answer_with_payload(payload_dict, *, citation_repair="id_sync", view_ids=("ev_a", "ev_b")):
+    import pytest
+    from online.answering import EvidenceAnswerer
+    transport = QueueTransport(model_response(payload_dict))
+    answerer = EvidenceAnswerer(fake_client(transport), citation_repair=citation_repair)
+    view = {"evidence": [{"evidence_id": eid, "text": f"evidence {eid}"} for eid in view_ids]}
+    return answerer, view
+
+
+def test_list_answer_array_is_normalized_with_ids_sync_and_raw_audit_kept():
+    raw = {
+        "schema_version": "chat-answer.v1", "status": "answered",
+        "answer": ["Taste", "Smell", "Hearing", "Touch", "Sight"],
+        "evidence_ids": ["ev_a", "ev_b"],
+    }
+    answerer, view = _answer_with_payload(raw, citation_repair="id_sync")
+    out = answerer.answer(
+        "What are the five senses?", view, answer_mode="answered", gaps=[],
+        budget=ModelCallBudget(),
+    )
+    # 正文包含全部 5 项且带合法 [ev_] 引用（与 evidence_ids 一致），可过严格契约与后续抽取器
+    assert "Taste" in out["answer"] and "Sight" in out["answer"] and "\n" in out["answer"]
+    assert "[ev_a]" in out["answer"] and "[ev_b]" in out["answer"]
+    assert set(out["evidence_ids"]) == {"ev_a", "ev_b"}
+    # 审计字段 last_raw_candidate 保留模型未修改的原始数组
+    assert isinstance(answerer.last_raw_candidate["answer"], list)
+    assert answerer.last_raw_candidate["answer"][0] == "Taste"
+
+
+def test_list_answer_array_with_inline_citations_passes_without_duplication():
+    raw = {
+        "schema_version": "chat-answer.v1", "status": "answered",
+        "answer": ["Alpha [ev_a]", "Beta [ev_b]"],
+        "evidence_ids": ["ev_a", "ev_b"],
+    }
+    answerer, view = _answer_with_payload(raw, citation_repair="id_sync")
+    out = answerer.answer(
+        "List items", view, answer_mode="answered", gaps=[], budget=ModelCallBudget(),
+    )
+    assert "Alpha [ev_a]" in out["answer"] and "Beta [ev_b]" in out["answer"]
+    assert out["evidence_ids"] == ["ev_a", "ev_b"]
+
+
+def test_list_answer_array_numeric_items_supported():
+    raw = {
+        "schema_version": "chat-answer.v1", "status": "answered",
+        "answer": [3, 5], "evidence_ids": ["ev_a"],
+    }
+    answerer, view = _answer_with_payload(raw, citation_repair="id_sync")
+    out = answerer.answer(
+        "List numbers", view, answer_mode="answered", gaps=[], budget=ModelCallBudget(),
+    )
+    assert "3" in out["answer"] and "5" in out["answer"]
+
+
+def test_empty_or_invalid_array_answer_still_rejected():
+    import pytest
+    # 空数组属于真·无答案，即使重试也拒绝（QueueTransport 给两次响应供 complete_json 内部重试）
+    from online.answering import EvidenceAnswerer
+    raw = {
+        "schema_version": "chat-answer.v1", "status": "answered",
+        "answer": [], "evidence_ids": ["ev_a"],
+    }
+    transport = QueueTransport(model_response(raw), model_response(raw))
+    answerer = EvidenceAnswerer(fake_client(transport), citation_repair="id_sync")
+    view = {"evidence": [{"evidence_id": "ev_a", "text": "x"}]}
+    with pytest.raises(Exception):
+        answerer.answer("Q", view, answer_mode="answered", gaps=[], budget=ModelCallBudget())

@@ -174,6 +174,28 @@ EVAL_ANSWER_CONTRACT_V3_EXTRA = (
 )
 
 
+def _coerce_list_answer_to_text(value: Any) -> Any:
+    """兼容模型对 List 题把 answer 输出为 JSON 数组的情况：非空标量数组转为换行分隔文本。
+
+    转换后交由 citation_repair / validate_chat_answer 走原有引用对齐与校验，不放宽严格校验；
+    空数组、嵌套非标量元素保持原样交回标准报错路径。
+    """
+    if not isinstance(value, Mapping):
+        return value
+    answer = value.get("answer")
+    if not isinstance(answer, list) or not answer:
+        return value
+    lines: list[str] = []
+    for item in answer:
+        if isinstance(item, bool) or not isinstance(item, (str, int, float)):
+            return value
+        text = str(item).strip()
+        if not text:
+            return value
+        lines.append(text)
+    return {**value, "answer": "\n".join(lines)}
+
+
 def validate_chat_answer(value: Any, *, allowed_evidence_ids: set[str]) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError("chat_answer_requires_object")
@@ -303,9 +325,10 @@ class EvidenceAnswerer:
         # 因此不再注入“无图 partial 必须保持 partial/只写缺失项”的提示，避免诱导回答器把可答数值改写成拒答句。
         def _validate_candidate(value: Any) -> dict[str, Any]:
             self.last_raw_candidate = deepcopy(value) if isinstance(value, Mapping) else value
+            prepared = _coerce_list_answer_to_text(value)
             candidate = (
-                normalize_chat_answer_citations(value, allowed_evidence_ids=allowed_ids)
-                if self.citation_repair == "id_sync" else value
+                normalize_chat_answer_citations(prepared, allowed_evidence_ids=allowed_ids)
+                if self.citation_repair == "id_sync" else prepared
             )
             return validate_chat_answer(candidate, allowed_evidence_ids=allowed_ids)
 
