@@ -512,6 +512,188 @@ LEDGER_REVIEWER_EXTRA = (
 )
 
 
+# v6.8 审稿候选登记纪律补充（独立开关控制追加；不改写 LEDGER_REVIEWER_EXTRA 原文）。
+LEDGER_REVIEWER_V68_EXTRA = (
+    "补充候选登记纪律（v6.8）："
+    "1）禁止用外部常识覆盖原文归类：判断候选是否属于题目所问类别时，只依据文档原文、图表标签与列表语境。"
+    "若某名称在原文中与其他同类项并列出现在同一表格、列表或分类条目中，不得凭外部印象（如认为它属于另一种地名或产品类型）"
+    "将其排除；拿不准时标 unsure 并在 note 摘录其所在的并列原文语境，交由最终回答器回原文裁决。"
+    "2）区分主体条目与脚注/来源附带提及：枚举图表、调查或正文中的对象时，区分作为图表坐标轴类别、主体数据项、"
+    "列表条目或正文论述对象出现的名称，与仅在脚注（footnote/Note）、来源声明（Source:...）、版权或参考文献中顺带提及的名称。"
+    "仅在脚注或 Source 来源声明中附带的名称不要直接标 include，标 unsure 并在 note 中注明 footnote/source mention 供核对。"
+    "3）页码双口径备注：页码值按题面示例格式写；若 note 涉及页码位置，建议同时注明 PDF 物理页与页内印刷页码（若有），"
+    "并留意文档前置目录常用罗马数字页码（i、ii…）、正文重新从 1 起算。"
+)
+
+
+def _is_dense_numeric_line(s: str) -> bool:
+    nums = re.findall(r"\d[\d.,]*", s)
+    words = re.findall(r"[A-Za-z]{2,}", s)
+    if s.count("|") >= 3 or "<fcel>" in s or len(nums) >= 8:
+        return True
+    return len(nums) >= 4 and len(words) <= 2
+
+
+def _snippet_around_value(text: str, value: str, *, max_chars: int = 260) -> str:
+    """在原文 text 中定位候选 value 并截取带上下文的原文片段。
+
+    - 纯数字候选优先匹配「整行即该序号」的页码/编号行（页脚页码、slide index）；
+    - 其次匹配行内独立数字（排除小数点/千分位邻接），并跳过纯数字表格行，避免截出一串股价误导模型；
+    - 非数字文本候选支持跨行折行压缩匹配兜底；长行截断始终以 value 实际匹配位置为锚点。
+    """
+    raw = text or ""
+    if not raw.strip() or not value:
+        return ""
+    is_num = value.isdigit()
+    if is_num:
+        strict_line_re = re.compile(rf"^\s*{re.escape(value)}[.)]?\s*$")
+        pat = re.compile(rf"(?<![\d.,]){re.escape(value)}(?![\d.,])")
+    else:
+        strict_line_re = None
+        pat = re.compile(re.escape(value), re.IGNORECASE)
+
+    lines = raw.splitlines()
+
+    def render_window(idx: int) -> str:
+        lo = max(0, idx - 2)
+        hi = min(len(lines), idx + 3)
+        chunk = re.sub(r"\s+", " ", " ".join(l.strip() for l in lines[lo:hi] if l.strip())).strip()
+        if len(chunk) <= max_chars:
+            return chunk
+        m = pat.search(chunk)
+        pos = m.start() if m else max_chars // 3
+        start = max(0, pos - max_chars // 4)
+        end = min(len(chunk), start + max_chars)
+        return ("…" if start > 0 else "") + chunk[start:end] + ("…" if end < len(chunk) else "")
+
+    if strict_line_re is not None:
+        for idx, line in enumerate(lines):
+            if strict_line_re.match(line):
+                return render_window(idx)
+    for idx, line in enumerate(lines):
+        if pat.search(line) and not _is_dense_numeric_line(line):
+            return render_window(idx)
+
+    if not is_num:
+        clean = re.sub(r"\s+", " ", raw).strip()
+        m = pat.search(clean)
+        if m:
+            start = max(0, m.start() - 80)
+            end = min(len(clean), m.end() + 120)
+            return ("…" if start > 0 else "") + clean[start:end] + ("…" if end < len(clean) else "")
+    return ""
+
+
+def build_v68_pending_candidates_instruction(
+    intent: str, store: LedgerStore, contexts: Sequence[Mapping[str, Any]],
+) -> str:
+    """为回答器构造 unsure 候选的原文线索卡（纯代码截取 snippet，不增加任何 LLM/检索调用）。"""
+    items = store.items_snapshot()
+    unsure_items = [it for it in items if it.get("status") == "unsure"][:14]
+    include_count = sum(1 for it in items if it.get("status") == "include")
+
+    ev_by_id: dict[str, Mapping[str, Any]] = {}
+    all_text_rows: list[Mapping[str, Any]] = []
+    pack_rows_by_page: dict[int, list[Mapping[str, Any]]] = {}
+    for ctx in contexts or []:
+        if not isinstance(ctx, Mapping):
+            continue
+        for row in (ctx.get("evidence") or []):
+            if not isinstance(row, Mapping):
+                continue
+            eid = row.get("evidence_id")
+            if isinstance(eid, str) and eid:
+                ev_by_id.setdefault(eid, row)
+            body = row.get("body_text") or ""
+            if not body:
+                continue
+            all_text_rows.append(row)
+            if row.get("derivation") == "enum_page_pack":
+                for pn in (row.get("page_numbers") or []):
+                    if type(pn) is int:
+                        pack_rows_by_page.setdefault(pn, []).append(row)
+
+    cards: list[str] = []
+    for it in unsure_items:
+        val = str(it.get("value") or "").strip()
+        if not val:
+            continue
+        snippet = ""
+        label_prefix = "原文片段"
+        pages_int = [p for p in (it.get("pages") or []) if type(p) is int and p > 0]
+        # 若候选值本身是页码/序号（如 "18"、"p4"），它指代的是那一页本身而非页面里某处数字：
+        # 优先直接截取该候选登记页的整页开头（页标题与首段正文），避免硬搜数字误中日期/表格数字。
+        num_label_m = re.fullmatch(r"[Pp]\.?\s*(\d+)", val)
+        if num_label_m or val.isdigit():
+            target_pns = ([int(num_label_m.group(1))] if num_label_m else []) + pages_int
+            for pn in dict.fromkeys(target_pns):
+                for row in pack_rows_by_page.get(pn, []):
+                    body = re.sub(r"\s+", " ", str(row.get("body_text") or "")).strip()
+                    if body:
+                        snippet = body[:240] + ("…" if len(body) > 240 else "")
+                        label_prefix = f"该候选登记物理第 {pn} 页的页首内容"
+                        break
+                if snippet:
+                    break
+        # 其次（仅当上方未取到时）从该候选自己登记的 evidence_ids 行里截取原文片段。
+        if not snippet:
+            for eid in (it.get("evidence_ids") or []):
+                row = ev_by_id.get(eid)
+                if row is not None:
+                    cand_snippet = _snippet_around_value(str(row.get("body_text") or ""), val)
+                    if cand_snippet:
+                        snippet = cand_snippet
+                        label_prefix = "原文片段"
+                        break
+        # 其次从笔记记录的物理页整页 pack 行里找。
+        if not snippet:
+            for pn in (it.get("pages") or []):
+                if type(pn) is int:
+                    for row in pack_rows_by_page.get(pn, []):
+                        cand_snippet = _snippet_around_value(str(row.get("body_text") or ""), val)
+                        if cand_snippet:
+                            snippet = cand_snippet
+                            label_prefix = "原文片段"
+                            break
+                if snippet:
+                    break
+        # 最后全视图文本兜底。
+        if not snippet:
+            for row in all_text_rows:
+                cand_snippet = _snippet_around_value(str(row.get("body_text") or ""), val)
+                if cand_snippet:
+                    snippet = cand_snippet
+                    label_prefix = "原文片段"
+                    break
+        pages = [p for p in (it.get("pages") or []) if type(p) is int][:6]
+        note = str(it.get("note") or "").strip()[:140]
+        snippet_part = f"{label_prefix}「{snippet}」" if snippet else "未在已装入文本中自动定位到片段，请按 evidence_id 回视图查找"
+        note_part = f"；笔记理由：{note}" if note else ""
+        cards.append(
+            f"- 候选 {val!r}（页码 {pages}，证据 ID {[e for e in (it.get('evidence_ids') or []) if isinstance(e, str)][:3]}）："
+            f"{snippet_part}{note_part}"
+        )
+
+    parts: list[str] = []
+    if cards and intent in ("list", "count"):
+        body = (
+            "\n【待逐项裁决候选（unsure）原文线索卡】以下候选此前被审稿标记为 unsure，现附上自动定位的原文片段供你直接核对。"
+            "请逐条阅读并回 evidence 原文确认，显式做出纳入或排除决定，严禁因为 unsure 标签就整批忽略："
+            + ("确认符合题面全部限定条件的条目应补入答案数组（或计数候选），确认不符合的才排除。\n"
+               if intent == "list" else
+               "若核实它们同样属于题面要求统计的对象，应在去重后一并计入数量。\n")
+            + "\n".join(cards) + "\n"
+        )
+        parts.append(body)
+    if intent == "list" and include_count <= 2 and items:
+        parts.append(
+            "\n【防主题词锚定漏项】当前笔记本中已确认（include）的候选很少。若题面要求列出文档中所有符合条件的对象，"
+            "请特别检查自己是否只写了全文反复出现的标题词/主题地名，而忽略了表格行、对比列表、图注或其他页中并列出现的同类实体；"
+            "请扫视视图中的各页整页原文与上方线索卡核实是否有遗漏的合格项。\n"
+        )
+    return "".join(parts)
+
+
 def build_answer_ledger_instruction(intent: str, store: LedgerStore) -> str:
     """构造给最终回答器的笔记本与完备性提示（经 extra_instruction 注入，不改全局契约常量）。"""
     if not store.has_items():

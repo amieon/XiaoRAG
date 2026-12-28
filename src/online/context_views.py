@@ -530,6 +530,106 @@ def order_enum_boost_contexts_for_view(
     return out
 
 
+def build_enum_page_view(
+    contexts: Sequence[Mapping[str, Any]],
+    pages: Sequence[Mapping[str, Any]],
+    *,
+    max_chars: int,
+    preserve_ids: Sequence[str] = (),
+    extra_keep_ids: Sequence[str] = (),
+    page_offsets: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """枚举题页级原子装填视图：preserve 视觉资产行后，按页序整页装入，装不下整页则跳过试下一页。
+
+    支持按 evidence_ids（整页合成行）或 unit_ids（块行）指定每页成员；剩余预算再用 extra_keep_ids 兜底基线行。
+    计费方式与 evidence_prompt_view 完全一致（紧凑 JSON 字符数）。
+    """
+    if type(max_chars) is not int or max_chars < 1:
+        raise ValueError("enum_page_view_max_chars_invalid")
+    row_by_unit: dict[str, Mapping[str, Any]] = {}
+    row_by_id: dict[str, Mapping[str, Any]] = {}
+    for context in contexts:
+        for row in (context.get("evidence") or []):
+            if not isinstance(row, Mapping):
+                continue
+            eid = row.get("evidence_id")
+            uid = row.get("unit_id")
+            if isinstance(eid, str) and eid:
+                row_by_id.setdefault(eid, row)
+            if isinstance(uid, str) and uid:
+                row_by_unit.setdefault(uid, row)
+
+    selected: dict[str, dict[str, Any]] = {}
+    used = 0
+    omitted: set[str] = set()
+
+    def cost_of(row: Mapping[str, Any]) -> int:
+        offset = page_offsets.get(row.get("document_id")) if isinstance(page_offsets, Mapping) else None
+        candidate = _candidate_row(row, page_offset=offset)
+        return len(json.dumps(model_evidence_row(candidate), ensure_ascii=False)) + 2
+
+    def store(row: Mapping[str, Any]) -> None:
+        nonlocal used
+        eid = row.get("evidence_id")
+        if not isinstance(eid, str) or eid in selected:
+            return
+        offset = page_offsets.get(row.get("document_id")) if isinstance(page_offsets, Mapping) else None
+        candidate = _candidate_row(row, page_offset=offset)
+        selected[eid] = candidate
+        used += cost_of(row)
+        omitted.discard(eid)
+
+    for pid in preserve_ids:
+        row = row_by_id.get(pid)
+        if row is None or pid in selected:
+            continue
+        c = cost_of(row)
+        if used + c <= max_chars:
+            store(row)
+        else:
+            omitted.add(pid)
+
+    for page in pages:
+        eids = page.get("evidence_ids")
+        if isinstance(eids, list) and eids:
+            page_rows = [row_by_id[e] for e in eids if e in row_by_id]
+        else:
+            page_rows = [row_by_unit[u] for u in (page.get("unit_ids") or []) if u in row_by_unit]
+        new_rows = [r for r in page_rows if r.get("evidence_id") not in selected]
+        if not new_rows:
+            continue
+        new_cost = sum(cost_of(r) for r in new_rows)
+        # 整页原子决策：本页剩余块放不下就整页跳过，绝不只装半页列表。
+        if used + new_cost <= max_chars:
+            for r in new_rows:
+                store(r)
+        else:
+            for r in new_rows:
+                if isinstance(r.get("evidence_id"), str):
+                    omitted.add(r["evidence_id"])
+
+    # 兜底保留基线视图中尚未进入视图的其他行（不挤占已装入整页，只用剩余预算）。
+    for kid in extra_keep_ids:
+        row = row_by_id.get(kid)
+        if row is None or kid in selected:
+            continue
+        c = cost_of(row)
+        if used + c <= max_chars:
+            store(row)
+
+    sources = {c.get("evidence_source", "knowledge_units") for c in contexts}
+    source = next(iter(sources)) if len(sources) == 1 else "knowledge_units"
+    return {
+        "evidence_source": source,
+        "evidence": list(selected.values()),
+        "used_chars": used,
+        "limit_chars": max_chars,
+        "omitted_evidence_ids": sorted(omitted),
+        "conflicts": _visible_conflicts(contexts, set(selected)),
+        "conflict_policy": "retain_all_values_no_silent_selection",
+    }
+
+
 def model_evidence_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """把富视图行转换为真正发给模型的紧凑 JSON 行（内部消费仍用富视图，不丢字段）。
 

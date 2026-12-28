@@ -175,6 +175,41 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--enum-page-boost", choices=("off", "on"), default="off",
+        help=(
+            "v6.7：on 时对 List/计数意图题在最终回答视图阶段做种子 kNN 页序扩展与整页原子装填"
+            "（审稿过程完全不变）；默认 off"
+        ),
+    )
+    parser.add_argument(
+        "--enum-page-view-chars", type=int, default=40000,
+        help="--enum-page-boost on 时枚举意图题最终回答视图的字符预算（默认 40000）",
+    )
+    parser.add_argument(
+        "--enum-page-max-pages", type=int, default=80,
+        help="--enum-page-boost on 时最多准备的候选页数上限（默认 80）",
+    )
+    parser.add_argument(
+        "--v68-scope-page-lock", choices=("off", "on"), default="off",
+        help="v6.8：题面显式限定页码（on pages X...）时整页候选只装指定页，默认 off",
+    )
+    parser.add_argument(
+        "--v68-footer-page-labels", choices=("off", "on"), default="off",
+        help="v6.8：用版面页脚块真实页码修正 printed_page_numbers（替换线性偏移估算），默认 off",
+    )
+    parser.add_argument(
+        "--v68-aligned-page-images", choices=("off", "on"), default="off",
+        help="v6.8：关键整页（锁定页/图注优先页）原图与整页文本同步交付，视觉图注页优先装填，默认 off",
+    )
+    parser.add_argument(
+        "--v68-ledger-discipline", choices=("off", "on"), default="off",
+        help="v6.8：审稿候选登记纪律补充 + 回答器 unsure 候选原文线索卡，默认 off",
+    )
+    parser.add_argument(
+        "--v68-image-max-pages", type=int, default=10,
+        help="--v68-aligned-page-images on 时页原图同步交付的最大页数上限（默认 10）",
+    )
+    parser.add_argument(
         "--citation-repair", choices=("off", "id_sync"), default="off",
         help="id_sync：在严格校验前用纯代码对齐正文 [ev_...] 与 evidence_ids 数组，避免正确答案被占位句覆盖；默认 off",
     )
@@ -237,6 +272,14 @@ def _config(args: argparse.Namespace) -> dict:
         "protect_full_scan_inventory": args.protect_full_scan_inventory == "on",
         "candidate_ledger": args.candidate_ledger,
         "retrieval_enumeration_boost": args.retrieval_enumeration_boost == "on",
+        "enum_page_boost": args.enum_page_boost == "on",
+        "enum_page_view_chars": args.enum_page_view_chars,
+        "enum_page_max_pages": args.enum_page_max_pages,
+        "v68_scope_page_lock": args.v68_scope_page_lock == "on",
+        "v68_footer_page_labels": args.v68_footer_page_labels == "on",
+        "v68_aligned_page_images": args.v68_aligned_page_images == "on",
+        "v68_ledger_discipline": args.v68_ledger_discipline == "on",
+        "v68_image_max_pages": args.v68_image_max_pages,
         "reviewer_disable_thinking": bool(args.reviewer_disable_thinking),
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,

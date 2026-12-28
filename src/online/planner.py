@@ -404,6 +404,7 @@ class EvidenceReviewer:
         evidence_view: Mapping[str, Any], previous_reviews: Sequence[Mapping[str, Any]],
         *, budget: ModelCallBudget, disable_thinking: bool | None = None,
         ledger_active: bool = False, ledger_context: Mapping[str, Any] | None = None,
+        ledger_extra: str = "",
     ) -> dict[str, Any]:
         system_prompt = self.system_prompt
         prev_reviews = deepcopy(list(previous_reviews))
@@ -415,6 +416,8 @@ class EvidenceReviewer:
         }
         if ledger_active:
             system_prompt = system_prompt + "\n" + LEDGER_REVIEWER_EXTRA
+            if ledger_extra:
+                system_prompt = system_prompt + "\n" + str(ledger_extra)
             payload["candidate_ledger"] = deepcopy(dict(ledger_context)) if isinstance(
                 ledger_context, Mapping
             ) else {"schema": "candidate-ledger-view.v1", "include_count": 0, "items": []}

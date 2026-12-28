@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import Counter
 from copy import deepcopy
 import hashlib
+import json
 import re
 from typing import Any, Iterable, Mapping, Sequence
 from uuid import uuid4
@@ -39,6 +40,26 @@ _SOURCE_SCHEMAS = {
         "retrieval-unit.v1", "retrieval-asset-search.v1", "retrieval-table-row.v1",
     },
 }
+_ENUM_PAGE_WHICH_RE = re.compile(
+    r"^\s*which\s+(?:figures?|charts?|tables?|pages?|items?|courses?|companies|countries|titles|sections?)\b",
+    re.IGNORECASE,
+)
+
+
+def enum_page_question_intent(question: str) -> str | None:
+    """v6.7 专用整页扩展意图：仅作用于 List 清单枚举，不作用于 count 计数题。
+
+    52 题子集实测：count 计数题在 v6.6「笔记本+20k 视图」下已达 70.37%，整页 40k 大视图
+    引入大量无关数字反而使计数退化；List 题则在整页连续视图下 +9.80pp。故此处仅放行 list 与清单问句。
+    """
+    base = ledger_question_intent(question)
+    if base is not None:
+        return "list" if base == "list" else None
+    if isinstance(question, str) and _ENUM_PAGE_WHICH_RE.search(question):
+        return "list"
+    return None
+
+
 # task_type → (首选源, 是否允许回退)；None 表示继承前置组。
 _ROUTE_TABLE = {
     "simple_fact": ("facts", True),
@@ -277,6 +298,37 @@ class EvidenceTaskService:
         if not isinstance(enum_boost, bool):
             raise ValueError("routing_retrieval_enumeration_boost_must_be_bool")
         self.retrieval_enumeration_boost = enum_boost
+        # v6.7：kNN 页序扩展 + 最终回答视图整页原子装填（独立开关，默认 off；不影响审稿过程）。
+        enum_page_boost = config.get("enum_page_boost", False)
+        if not isinstance(enum_page_boost, bool):
+            raise ValueError("routing_enum_page_boost_must_be_bool")
+        self.enum_page_boost = enum_page_boost
+        enum_page_view_chars = config.get("enum_page_view_chars", 40000)
+        if type(enum_page_view_chars) is not int or enum_page_view_chars < 1000:
+            raise ValueError("routing_enum_page_view_chars_invalid")
+        self.enum_page_view_chars = enum_page_view_chars
+        enum_page_max_pages = config.get("enum_page_max_pages", 80)
+        if type(enum_page_max_pages) is not int or enum_page_max_pages < 1:
+            raise ValueError("routing_enum_page_max_pages_invalid")
+        self.enum_page_max_pages = enum_page_max_pages
+        # v6.8 四个独立通用模块开关（全部默认 off，不改变 v6.6/v6.7 任何行为）：
+        # 1) 题面显式页码锁定的整页候选（不拉范围外页）；
+        # 2) 基于版面页脚块的真实 printed_page_numbers（替换全局线性偏移估算）；
+        # 3) 关键整页（锁定页 / 视觉图注优先页）原图与整页文本同步交付给视觉回答器；
+        # 4) 审稿候选纪律补充 + 回答器 unsure 候选原文线索卡。
+        for key in (
+            "v68_scope_page_lock", "v68_footer_page_labels",
+            "v68_aligned_page_images", "v68_ledger_discipline",
+        ):
+            val = config.get(key, False)
+            if not isinstance(val, bool):
+                raise ValueError(f"routing_{key}_must_be_bool")
+            setattr(self, key, val)
+        v68_image_max_pages = config.get("v68_image_max_pages", 10)
+        if type(v68_image_max_pages) is not int or v68_image_max_pages < 1:
+            raise ValueError("routing_v68_image_max_pages_invalid")
+        self.v68_image_max_pages = v68_image_max_pages
+        self._enum_vec_norm_cache: dict[str, tuple[dict[str, int], Any, dict[str, list[str]]]] = {}
         self._sibling_cache: dict[str, dict[str, list[str]]] = {}
         self._inventory_cache: dict[str, set[str]] = {}
 
@@ -1482,10 +1534,276 @@ class EvidenceTaskService:
                     base_k * (2 ** round_no), scoped=False,
                 )
         self._inject_opened_evidence(plan, groups, states, decisions, caller, open_evidence)
-        return self._context(
+        ctx = self._context(
             plan, groups, states, decisions, principals=caller,
             original_question=question, enum_boost=enum_boost_active,
         )
+        enum_page_active = bool(
+            self.enum_page_boost
+            and caller
+            and ctx.get("status") != "forbidden"
+            and enum_page_question_intent(
+                question if isinstance(question, str) and question.strip() else str(plan.get("query") or "")
+            ) is not None
+        )
+        if enum_page_active:
+            payload = self._build_enum_page_payload(
+                plan, groups, states, caller,
+                question=question if isinstance(question, str) else str(plan.get("query") or ""),
+            )
+            if payload["pages"]:
+                ctx.setdefault("expansion", {})["enum_page_boost"] = payload
+        return ctx
+
+    def _enum_knn_unit_ids(
+        self, source: str, doc_id: str, seed_unit_ids: Sequence[str], limit: int = 240,
+    ) -> list[str]:
+        """用本地已存 bge-m3 向量矩阵求种子块 max-sim 近邻块；无本地向量矩阵时安全降级为空。"""
+        session = self.sessions.get(source)
+        embeddings = getattr(session, "embeddings", None) if session is not None else None
+        emb_ids = getattr(session, "embedding_unit_ids", None) if session is not None else None
+        if embeddings is None or not isinstance(emb_ids, list) or not emb_ids:
+            return []
+        import numpy as np
+
+        cached = self._enum_vec_norm_cache.get(source)
+        if cached is None:
+            mat = np.asarray(embeddings, dtype=np.float32)
+            norms = np.linalg.norm(mat, axis=1, keepdims=True) + 1e-12
+            mat = mat / norms
+            row_of = {uid: idx for idx, uid in enumerate(emb_ids)}
+            doc_map: dict[str, list[str]] = {}
+            for uid in emb_ids:
+                catalog_unit = session.units_by_id.get(uid)
+                if not isinstance(catalog_unit, Mapping):
+                    continue
+                d = catalog_unit.get("document_id")
+                if isinstance(d, str):
+                    doc_map.setdefault(d, []).append(uid)
+            cached = (row_of, mat, doc_map)
+            self._enum_vec_norm_cache[source] = cached
+        row_of, mat, doc_map = cached
+        doc_uids = doc_map.get(doc_id) or []
+        idxs = [row_of[u] for u in seed_unit_ids if u in row_of and u in set(doc_uids)]
+        if not idxs or not doc_uids:
+            return []
+        seed_set = set(seed_unit_ids)
+        sims = mat[[row_of[u] for u in doc_uids]] @ mat[idxs].T
+        max_sims = sims.max(axis=1)
+        order = np.argsort(-max_sims, kind="stable")
+        out: list[str] = []
+        for pos in order:
+            uid = doc_uids[int(pos)]
+            if uid in seed_set or uid in out:
+                continue
+            out.append(uid)
+            if len(out) >= limit:
+                break
+        return out
+
+    def _build_enum_page_payload(
+        self, plan: Mapping[str, Any], groups: Sequence[Mapping[str, Any]],
+        states: Mapping[str, Mapping[str, Any]], caller: set[str],
+        question: str = "",
+    ) -> dict[str, Any]:
+        """为枚举意图题准备整页装填的页序与候选 evidence 行（全部过权限/质量/文档门禁）。"""
+        source = "knowledge_units"
+        session = self.sessions.get(source)
+        if session is None:
+            return {"active": False, "pages": [], "extra_evidence": []}
+        catalog = session.units_by_id
+
+        group_allowed: dict[str, set[str]] = {}
+        for group in groups:
+            gid = group["group_id"]
+            if plan.get("evidence_groups") is None:
+                continue
+            group_allowed[gid] = self._eligible_ids(plan, group, caller, source, scoped=False)
+        union_allowed = set().union(*group_allowed.values()) if group_allowed else set()
+
+        # 基线种子单元：已接受证据中的主知识单元原文块（不含派生父块/资产代理），按优先级排序。
+        base_uids: list[str] = []
+        existing_rows: list[dict[str, Any]] = []
+        for group in groups:
+            for row in states[group["group_id"]]["evidence"].values():
+                if isinstance(row, dict) and row.get("record_type") == "text" and not row.get("derivation"):
+                    existing_rows.append(row)
+        existing_rows.sort(key=self._priority_key)
+        for row in existing_rows:
+            uid = row.get("unit_id")
+            if not isinstance(uid, str) or uid in base_uids:
+                continue
+            rec = catalog.get(uid)
+            if isinstance(rec, Mapping) and rec.get("schema_version") == "retrieval-unit.v1":
+                base_uids.append(uid)
+
+        if not base_uids and not union_allowed:
+            return {"active": False, "pages": [], "extra_evidence": []}
+
+        doc_ids: list[str] = []
+        for uid in base_uids:
+            d = catalog[uid].get("document_id")
+            if isinstance(d, str) and d not in doc_ids:
+                doc_ids.append(d)
+        for d in (plan.get("document_ids") or []):
+            if isinstance(d, str) and d not in doc_ids:
+                doc_ids.append(d)
+
+        # 文档页序：基线命中页在前，随后是 kNN 语义近邻页首次出现顺序。
+        expanded_uids = list(base_uids)
+        for doc_id in doc_ids:
+            seeds_in_doc = [u for u in base_uids if catalog[u].get("document_id") == doc_id]
+            knn_uids = self._enum_knn_unit_ids(source, doc_id, seeds_in_doc, limit=300)
+            for u in knn_uids:
+                if u not in expanded_uids:
+                    expanded_uids.append(u)
+
+        ordered_pages: list[tuple[str, int]] = []
+        for uid in expanded_uids:
+            rec = catalog.get(uid)
+            if not isinstance(rec, Mapping):
+                continue
+            pages = sorted({int(p) for p in (rec.get("page_numbers") or []) if type(p) is int and p > 0})
+            if not pages:
+                continue
+            d = str(rec.get("document_id"))
+            for p in pages:
+                key = (d, p)
+                if key not in ordered_pages:
+                    ordered_pages.append(key)
+            if len(ordered_pages) >= self.enum_page_max_pages:
+                break
+
+        # 同组文档范围优先选最贴合的组做 _accept（权限/质量/文档范围并集校验 + 标准 evidence_id）。
+        accepted_by_unit: dict[str, dict[str, Any]] = {
+            row["unit_id"]: row for row in existing_rows if isinstance(row.get("unit_id"), str)
+        }
+        # 也把非 text 的 evidence（若有）纳入复用映射，避免同 unit 不同标记重复。
+        for group in groups:
+            for row in states[group["group_id"]]["evidence"].values():
+                if isinstance(row, dict) and isinstance(row.get("unit_id"), str):
+                    accepted_by_unit.setdefault(row["unit_id"], row)
+
+        # 预索引每页主知识单元 unit_id（按 unit_id 字典序，与离线回放页内拼接顺序一致）。
+        page_main_units: dict[tuple[str, int], list[str]] = {}
+        for uid, rec in catalog.items():
+            if rec.get("schema_version") != "retrieval-unit.v1":
+                continue
+            d = rec.get("document_id")
+            # 跨页块必须挂到其覆盖的每一页下，否则组装后一页整页时会漏掉跨页表格/段落。
+            ps = sorted({int(p) for p in (rec.get("page_numbers") or []) if type(p) is int and p > 0})
+            if not ps or not isinstance(d, str):
+                continue
+            for p in ps:
+                page_main_units.setdefault((d, p), []).append(uid)
+        for key in page_main_units:
+            page_main_units[key].sort()
+
+        # v6.8 页码锁定：题面显式限定页码（如 on pages 10 and 11）时，整页候选只取指定页本身，
+        # 强制补齐基线/kNN 可能漏掉的指定页，不拉范围外页面稀释页码约束。
+        scope_locked_pages: list[int] = []
+        if getattr(self, "v68_scope_page_lock", False):
+            from .page_labels import explicit_page_scope
+            scope = explicit_page_scope(question)
+            if scope:
+                locked_pairs: list[tuple[str, int]] = []
+                for p in scope:
+                    for d in doc_ids:
+                        if (d, p) in page_main_units and (d, p) not in locked_pairs:
+                            locked_pairs.append((d, p))
+                            scope_locked_pages.append(p)
+                ordered_pages = locked_pairs[: self.enum_page_max_pages]
+                if len(scope_locked_pages) > len(ordered_pages):
+                    scope_locked_pages = [pn for (_, pn) in ordered_pages]
+
+        pages_out: list[dict[str, Any]] = []
+        all_rows_by_id: dict[str, dict[str, Any]] = {}
+        for page_rank, (doc_id, page_no) in enumerate(ordered_pages, 1):
+            candidates = page_main_units.get((doc_id, page_no), [])
+            allowed_uids = [u for u in candidates if u in union_allowed]
+            if not allowed_uids:
+                continue
+            # 每页合成一条连续整页原文行：避免每块重复 JSON 包装挤占预算，也避免跨块断句被拆碎。
+            # 仅作审稿结束后的最终回答视图载体（不进入 _context 覆盖计数），全部源块均已在 union_allowed 内。
+            parts = []
+            refs: list[dict[str, Any]] = []
+            ref_keys: set[str] = set()
+            for u in allowed_uids:
+                body = catalog[u].get("body_text")
+                if isinstance(body, str) and body.strip():
+                    parts.append(body.strip())
+                for ref in (catalog[u].get("source_refs") or []):
+                    if not isinstance(ref, dict):
+                        continue
+                    k = json.dumps(ref, ensure_ascii=False, sort_keys=True)
+                    if k not in ref_keys:
+                        ref_keys.add(k)
+                        refs.append(deepcopy(ref))
+            page_body = "\n".join(parts).strip()
+            if not page_body or not refs:
+                continue
+            view_unit_id = f"pagepack:{doc_id}:{page_no}"
+            first_rec = catalog[allowed_uids[0]]
+            synth_row = {
+                "evidence_id": _evidence_id(
+                    self.index_ids[source],
+                    {"document_id": doc_id, "unit_id": view_unit_id}, page_body,
+                ),
+                "document_id": doc_id,
+                "unit_id": view_unit_id,
+                "source_unit_id": allowed_uids[0],
+                "parent_id": first_rec.get("parent_id") or f"pagepack_parent:{doc_id}:{page_no}",
+                "evidence_source": source,
+                "record_type": "text",
+                "evidence_origin": "original_document_text",
+                "body_text": page_body,
+                "context_prefix": "",
+                "title_path": [],
+                "clause_path": [],
+                "page_numbers": [page_no],
+                "source_refs": refs,
+                "quality_status": first_rec.get("quality_status", "unknown"),
+                "content_hash": hashlib.sha256(page_body.encode("utf-8")).hexdigest(),
+                "asset_refs": [],
+                "search_text": None,
+                "search_text_origin": None,
+                "search_text_sources": [],
+                "derivation": "enum_page_pack",
+                "table_row": None,
+                "source_evidence_ids": [],
+                "source_evidence": [],
+                "source_unit_ids": [],
+                "extractor_id": None,
+                "profile_id": None,
+                "fact_type": None, "subject": None, "predicate": None, "object_text": None,
+                "value_raw": None, "value_normalized": None, "value_unit": None, "qualifiers": [],
+                "retrieval": {"mode": "enum_page_boost", "rank": page_rank},
+                "security_checked": True,
+                "source_verified": True,
+                "packed_unit_ids": list(allowed_uids),
+            }
+            pages_out.append({
+                "page_key": [doc_id, page_no],
+                "evidence_ids": [synth_row["evidence_id"]],
+                "unit_ids": list(allowed_uids),
+            })
+            all_rows_by_id[synth_row["evidence_id"]] = synth_row
+
+        for row in all_rows_by_id.values():
+            self._last_accepted_evidence[row["evidence_id"]] = row
+
+        out_payload: dict[str, Any] = {
+            "active": True,
+            "pages": pages_out,
+            "extra_evidence": list(all_rows_by_id.values()),
+            "seed_unit_count": len(base_uids),
+        }
+        if scope_locked_pages:
+            # 仅保留真正通过权限/质量门禁并进入 payload 的锁定页，与 pages 字段严格一致。
+            actual_locked = [pg["page_key"][1] for pg in pages_out]
+            if actual_locked:
+                out_payload["scope_locked_pages"] = actual_locked
+        return out_payload
 
     def _merge_parent_boost_rows(
         self, plan: Mapping[str, Any], group: Mapping[str, Any], principals: set[str],

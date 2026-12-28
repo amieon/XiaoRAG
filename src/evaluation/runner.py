@@ -443,6 +443,14 @@ def run_xiaorag_evaluation(
             "page_hint_mode": config.get("page_hint_mode", "hard"),
             "page_direct_max_units": config.get("page_direct_max_units", 24),
             "retrieval_enumeration_boost": bool(config.get("retrieval_enumeration_boost", False)),
+            "enum_page_boost": bool(config.get("enum_page_boost", False)),
+            "enum_page_view_chars": int(config.get("enum_page_view_chars", 40000)),
+            "enum_page_max_pages": int(config.get("enum_page_max_pages", 80)),
+            "v68_scope_page_lock": bool(config.get("v68_scope_page_lock", False)),
+            "v68_footer_page_labels": bool(config.get("v68_footer_page_labels", False)),
+            "v68_aligned_page_images": bool(config.get("v68_aligned_page_images", False)),
+            "v68_ledger_discipline": bool(config.get("v68_ledger_discipline", False)),
+            "v68_image_max_pages": int(config.get("v68_image_max_pages", 10)),
         },
     )
     frozen = {

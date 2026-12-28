@@ -8,15 +8,18 @@ from .answering import EvidenceAnswerer
 from .answer_context_delivery import ANSWER_CONTEXT_DELIVERY_MODES, DELIVERY_PAGE_SELECTION_MODES
 from .context_views import (
     ANSWER_VIEW_FILTER_MODES, EVIDENCE_POOL_MODES,
-    build_reviewer_answer_view, evidence_prompt_view, order_enum_boost_contexts_for_view,
+    build_enum_page_view, build_reviewer_answer_view, evidence_prompt_view,
+    is_asset_card_row, order_enum_boost_contexts_for_view,
 )
 from .conversation import ConversationSession, principal_scope_hash
 from .ledger import (
     LEDGER_MODES,
+    LEDGER_REVIEWER_V68_EXTRA,
     LedgerStore,
     assess_answer_completeness,
     build_answer_ledger_instruction,
     build_reconcile_instruction,
+    build_v68_pending_candidates_instruction,
     has_coverage_uncertainty,
     is_clean_answer_form,
     is_refusal_text,
@@ -24,6 +27,13 @@ from .ledger import (
 )
 from .model_client import ModelCallBudget
 from .page_hints import parse_page_hints_extended
+from .page_labels import (
+    apply_footer_page_labels_to_view,
+    build_footer_page_label_index,
+    figure_caption_lines,
+    figure_caption_priority,
+    visual_figure_question,
+)
 from .query_cleaning import (
     QUERY_CLEANING_SCHEMA,
     QueryRejectedError,
@@ -150,6 +160,7 @@ class AdaptiveChatEngine:
             raise ValueError("vision_max_pages_must_be_nonnegative_integer")
         self.vision_asset_root = vision_asset_root
         self.vision_page_root = vision_page_root
+        self._v68_footer_label_cache: dict[str, dict[int, str]] = {}
         self.vision_max_crops = vision_max_crops
         self.vision_max_pages = vision_max_pages
         if vision_cascade_mode not in {"off", "b"}:
@@ -822,12 +833,15 @@ class AdaptiveChatEngine:
             def _ledger_review_extras() -> dict[str, Any]:
                 if ledger_store is None:
                     return {}
-                return {
+                extras: dict[str, Any] = {
                     "ledger_active": True,
                     "ledger_context": (
                         ledger_store.prompt_view() if ledger_store.has_items() else None
                     ),
                 }
+                if getattr(self.service, "v68_ledger_discipline", False):
+                    extras["ledger_extra"] = LEDGER_REVIEWER_V68_EXTRA
+                return extras
 
             try:
                 review_kwargs = self._review_call_kwargs(
@@ -991,6 +1005,97 @@ class AdaptiveChatEngine:
             extra_priority_ids=merged_priority_ids,
             **self._pool_kwargs(),
         )
+        # v6.7：审稿流程已完成，仅在最终回答视图层对枚举意图题做 kNN 页序 + 整页原子装填。
+        enum_page_payloads = []
+        merged_pages: list[dict[str, Any]] = []
+        scope_locked_pages: list[int] = []
+        if getattr(self.service, "enum_page_boost", False):
+            for c in contexts:
+                exp = c.get("expansion") if isinstance(c, Mapping) else None
+                ep = exp.get("enum_page_boost") if isinstance(exp, Mapping) else None
+                if isinstance(ep, Mapping) and ep.get("active") and ep.get("pages"):
+                    enum_page_payloads.append(ep)
+        if enum_page_payloads:
+            merged_pages: list[dict[str, Any]] = []
+            page_index_by_key: dict[tuple, int] = {}
+            extra_rows_by_id: dict[str, dict[str, Any]] = {}
+            for ep in enum_page_payloads:
+                for row in (ep.get("extra_evidence") or []):
+                    if isinstance(row, dict) and isinstance(row.get("evidence_id"), str):
+                        extra_rows_by_id[row["evidence_id"]] = row
+                for pg in (ep.get("pages") or []):
+                    pkey = tuple(pg.get("page_key") or ())
+                    if not pkey:
+                        continue
+                    if pkey not in page_index_by_key:
+                        page_index_by_key[pkey] = len(merged_pages)
+                        merged_pages.append({
+                            "page_key": list(pkey),
+                            "evidence_ids": list(pg.get("evidence_ids") or []),
+                        })
+                    else:
+                        dst = merged_pages[page_index_by_key[pkey]]["evidence_ids"]
+                        for eid in (pg.get("evidence_ids") or []):
+                            if eid not in dst:
+                                dst.append(eid)
+            for ep in enum_page_payloads:
+                if ep.get("scope_locked_pages"):
+                    scope_locked_pages = [p for p in ep["scope_locked_pages"] if type(p) is int]
+                    break
+            # v6.8 视觉图表外观题：图注相关页优先装填，避免真正含 Figure caption 的页排在 40k 之外被截掉。
+            if (
+                not scope_locked_pages
+                and getattr(self.service, "v68_aligned_page_images", False)
+                and visual_figure_question(question)
+            ):
+                pack_text_by_eid: dict[str, str] = {}
+                for row in extra_rows_by_id.values():
+                    pack_text_by_eid[row["evidence_id"]] = str(row.get("body_text") or "")
+                for c in contexts:
+                    for row in (c.get("evidence") or []):
+                        if isinstance(row, Mapping) and isinstance(row.get("evidence_id"), str):
+                            pack_text_by_eid.setdefault(row["evidence_id"], str(row.get("body_text") or ""))
+
+                def _pg_prio(pg: Mapping[str, Any]) -> tuple[int, int]:
+                    txt = "\n".join(pack_text_by_eid.get(eid, "") for eid in (pg.get("evidence_ids") or []))
+                    return figure_caption_priority(question, txt)
+
+                merged_pages = sorted(merged_pages, key=_pg_prio, reverse=True)
+            known_now = self._known_evidence_ids(contexts)
+            new_rows = [r for eid, r in extra_rows_by_id.items() if eid not in known_now]
+            if new_rows and contexts:
+                # 原地并入末尾 context 副本：让后续 rebuilt_view、图片交付与 _context_observations 都能按 id 找到这些行。
+                extra_ctx = dict(contexts[-1])
+                extra_ctx["evidence"] = new_rows
+                contexts.append(extra_ctx)
+            preserve_ids = [
+                row["evidence_id"] for row in (evidence_view.get("evidence") or [])
+                if isinstance(row, Mapping)
+                and (
+                    is_asset_card_row(row)
+                    or row.get("record_type") not in ("text", None)
+                    or row.get("evidence_id") in final_open_ids
+                )
+                and isinstance(row.get("evidence_id"), str)
+            ]
+            enum_view_chars = max(int(view_chars), int(getattr(self.service, "enum_page_view_chars", 40000)))
+            enum_view = build_enum_page_view(
+                contexts, merged_pages, max_chars=enum_view_chars,
+                preserve_ids=preserve_ids,
+                extra_keep_ids=_view_evidence_ids(evidence_view),
+                page_offsets=self._page_offsets(),
+            )
+            if enum_view["evidence"]:
+                evidence_view = enum_view
+                view_chars = enum_view_chars
+                answer_only_ids = [row["evidence_id"] for row in evidence_view["evidence"]]
+                filter_trace["enum_page_boost"] = {
+                    "applied": True,
+                    "candidate_page_count": len(merged_pages),
+                    "new_context_evidence_rows": len(new_rows),
+                    "view_chars": view_chars,
+                    "final_evidence_count": len(evidence_view["evidence"]),
+                }
         if ledger_store is not None:
             final_view_ids_now = {row["evidence_id"] for row in evidence_view["evidence"]}
             filter_trace["candidate_ledger_retained_ids"] = [
@@ -1179,6 +1284,145 @@ class AdaptiveChatEngine:
             }
 
         evidence_view = _with_review_handoff(evidence_view)
+
+        # v6.8：真实页脚印刷页码回填（修正线性偏移估算在罗马数字/封面页产生的负数页码），默认关闭。
+        v68_page_trace: dict[str, Any] = {}
+        if getattr(self.service, "v68_footer_page_labels", False):
+            doc_ids_needed = {
+                str(row.get("document_id"))
+                for row in (evidence_view.get("evidence") or [])
+                if isinstance(row, Mapping) and isinstance(row.get("document_id"), str) and row.get("document_id")
+            }
+            missing_lbl_docs = sorted(d for d in doc_ids_needed if d not in self._v68_footer_label_cache)
+            if missing_lbl_docs and self.vision_page_root is not None:
+                try:
+                    fetched_labels = build_footer_page_label_index(self.vision_page_root, missing_lbl_docs)
+                except Exception:
+                    fetched_labels = {}
+                for d in missing_lbl_docs:
+                    self._v68_footer_label_cache[d] = fetched_labels.get(d, {})
+            for d in missing_lbl_docs:
+                self._v68_footer_label_cache.setdefault(d, {})
+            evidence_view, lbl_stats = apply_footer_page_labels_to_view(
+                evidence_view, self._v68_footer_label_cache,
+            )
+            if lbl_stats["updated_rows"] or lbl_stats["cleared_estimated_rows"]:
+                result["answer_view_evidence_ids"] = _view_evidence_ids(evidence_view)
+            v68_page_trace["footer_page_labels"] = lbl_stats
+
+        # v6.8：关键整页（页码锁定页 / 已装入视图的图注页）原图与整页文本同步交付给视觉回答器。
+        if (
+            getattr(self.service, "v68_aligned_page_images", False)
+            and merged_pages
+            and self.vision_asset_root is not None
+        ):
+            max_img_pages = int(getattr(self.service, "v68_image_max_pages", 10) or 10)
+            view_pack_by_key: dict[tuple[str, int], Mapping[str, Any]] = {}
+            for row in (evidence_view.get("evidence") or []):
+                if (
+                    isinstance(row, Mapping)
+                    and row.get("derivation") == "enum_page_pack"
+                    and isinstance(row.get("document_id"), str)
+                    and isinstance(row.get("page_numbers"), list) and row["page_numbers"]
+                    and type(row["page_numbers"][0]) is int
+                ):
+                    view_pack_by_key[(row["document_id"], row["page_numbers"][0])] = row
+
+            target_keys: list[tuple[str, int]] = []
+            if scope_locked_pages:
+                for pg in merged_pages:
+                    pk = pg.get("page_key") or []
+                    if len(pk) == 2 and isinstance(pk[0], str) and type(pk[1]) is int:
+                        key = (pk[0], pk[1])
+                        if key not in target_keys:
+                            target_keys.append(key)
+                    if len(target_keys) >= max_img_pages:
+                        break
+            elif visual_figure_question(question):
+                for pg in merged_pages:
+                    pk = pg.get("page_key") or []
+                    if len(pk) != 2:
+                        continue
+                    key = (pk[0], pk[1])
+                    prow = view_pack_by_key.get(key)
+                    if prow is None or not figure_caption_lines(str(prow.get("text") or "")):
+                        continue
+                    if key not in target_keys:
+                        target_keys.append(key)
+                    if len(target_keys) >= max_img_pages:
+                        break
+
+            pack_rows_by_key: dict[tuple[str, int], Mapping[str, Any]] = dict(view_pack_by_key)
+            for c in contexts:
+                for row in (c.get("evidence") or []):
+                    if isinstance(row, Mapping) and row.get("derivation") == "enum_page_pack":
+                        pns = row.get("page_numbers") or []
+                        if pns and type(pns[0]) is int and isinstance(row.get("document_id"), str):
+                            pack_rows_by_key.setdefault((row["document_id"], pns[0]), row)
+
+            from .vision import build_direct_page_image
+            existing_page_images = {
+                ((im.get("audit") or {}).get("document_id"), (im.get("audit") or {}).get("page_number"))
+                for im in vision_images
+                if isinstance(im, Mapping) and (im.get("audit") or {}).get("source_type") == "page"
+            }
+            added_imgs: list[dict[str, Any]] = []
+            added_page_keys: list[list[Any]] = []
+            skipped_reasons: list[str] = []
+            for doc_id, pn in target_keys:
+                if len(existing_page_images) >= max_img_pages:
+                    break
+                if (doc_id, pn) in existing_page_images:
+                    continue
+                prow = pack_rows_by_key.get((doc_id, pn))
+                if prow is None or not isinstance(prow.get("evidence_id"), str):
+                    skipped_reasons.append(f"{doc_id}:{pn}:no_pack_row")
+                    continue
+                anchor_eid = str(prow["evidence_id"])
+                img, err = build_direct_page_image(
+                    contexts, doc_id, pn, anchor_eid,
+                    service=self.service, asset_root=self.vision_asset_root,
+                    page_root=self.vision_page_root,
+                )
+                if img is None:
+                    skipped_reasons.append(f"{doc_id}:{pn}:{err}")
+                    continue
+                added_imgs.append(img)
+                existing_page_images.add((doc_id, pn))
+                added_page_keys.append([doc_id, pn])
+            if added_imgs:
+                cur_view_ids = {
+                    r.get("evidence_id") for r in (evidence_view.get("evidence") or [])
+                    if isinstance(r, Mapping)
+                }
+                add_ctx_rows: list[Mapping[str, Any]] = []
+                for im in added_imgs:
+                    eid = (im.get("audit") or {}).get("evidence_id")
+                    if eid not in cur_view_ids:
+                        for prow in pack_rows_by_key.values():
+                            if prow.get("evidence_id") == eid:
+                                add_ctx_rows.append(prow)
+                                cur_view_ids.add(eid)
+                                break
+                if add_ctx_rows:
+                    extra_img_ctx = dict(contexts[-1])
+                    extra_img_ctx["evidence"] = add_ctx_rows
+                    contexts.append(extra_img_ctx)
+                    view_ctx_for_imgs = contexts
+                vision_images = [*vision_images, *added_imgs]
+                evidence_view = self._ensure_image_evidence_in_view(
+                    evidence_view, vision_images, view_ctx_for_imgs,
+                )
+                result["answer_view_evidence_ids"] = _view_evidence_ids(evidence_view)
+            v68_page_trace["aligned_page_images"] = {
+                "target_pages": [[d, p] for d, p in target_keys],
+                "added_pages": added_page_keys,
+                "skipped": skipped_reasons,
+                "final_image_count": len(vision_images),
+            }
+        if v68_page_trace:
+            filter_trace["v68"] = v68_page_trace
+
         # 最终发给回答器前兜底：所有随消息发出的图片 evidence_id 必须在模型可见 evidence 中（合法引用前提）。
         if self.vision_asset_root is not None and vision_images:
             evidence_view = self._ensure_image_evidence_in_view(
@@ -1197,6 +1441,14 @@ class AdaptiveChatEngine:
             build_answer_ledger_instruction(ledger_intent, ledger_store)
             if (ledger_store is not None and ledger_intent and ledger_store.has_items()) else ""
         )
+        if (
+            getattr(self.service, "v68_ledger_discipline", False)
+            and ledger_store is not None and ledger_intent and ledger_store.has_items()
+        ):
+            ledger_answer_instruction = (
+                ledger_answer_instruction
+                + build_v68_pending_candidates_instruction(ledger_intent, ledger_store, contexts)
+            )
         last_answer_images: list[Mapping[str, Any]] = list(answer_options.get("images") or [])
         try:
             first_answer_kwargs = {

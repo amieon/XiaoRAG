@@ -32,6 +32,8 @@ def build_holdout_run_args(
     *, tasks: Path, task_manifest: Path, index_dir: Path, run_dir: Path,
     vision_page_root: Path, arm: str = "improved", model: str = "deepseek-flash",
     base_url: str = "https://api.deepseek.com/v1", resume: bool = False,
+    enum_page_boost: bool = False, enum_page_view_chars: int = 40000,
+    enum_page_max_pages: int = 80, extra_args: tuple[str, ...] | list[str] = (),
 ) -> list[str]:
     if arm not in {"baseline", "improved"}:
         raise ValueError(f"holdout_arm_invalid:{arm}")
@@ -106,6 +108,13 @@ def build_holdout_run_args(
             "--eval-contract-v3",
             "--eval-contract-v2",
         ])
+    args.extend([
+        "--enum-page-boost", "on" if enum_page_boost else "off",
+        "--enum-page-view-chars", str(enum_page_view_chars),
+        "--enum-page-max-pages", str(enum_page_max_pages),
+    ])
+    if extra_args:
+        args.extend(str(a) for a in extra_args)
     if resume:
         args.append("--resume")
     return args
