@@ -420,6 +420,40 @@ class AdaptiveChatEngine:
             return dict(extra)
         return self._disable_thinking_call_kwargs(self.reviewer.review, dict(extra))
 
+    def _ensure_image_evidence_in_view(
+        self, evidence_view: dict[str, Any], images: Sequence[Mapping[str, Any]],
+        contexts: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """保证每张随消息发出的图片都有对应 evidence_id 行出现在最终视图中。
+
+        修复 candidate_pages 重建时正文锚点吃满预算把 Final Open 资产卡片挤出、
+        随后下游按视图 ID 过滤把已加载图片静默删掉的缺陷：缺失图片行补入视图且不删除已有正文行。
+        """
+        image_eids: list[str] = []
+        for im in images:
+            eid = (im.get("audit") or {}).get("evidence_id") if isinstance(im, Mapping) else None
+            if isinstance(eid, str) and eid and eid not in image_eids:
+                image_eids.append(eid)
+        if not image_eids:
+            return evidence_view
+        present = {
+            r.get("evidence_id") for r in (evidence_view.get("evidence") or [])
+            if isinstance(r, Mapping)
+        }
+        missing = [e for e in image_eids if e not in present]
+        if not missing:
+            return evidence_view
+        extra_view = evidence_prompt_view(
+            contexts, max_chars=10**9, only_ids=missing, priority_ids=missing, **self._pool_kwargs(),
+        )
+        extra_rows = extra_view.get("evidence") or []
+        new_evidence = [*extra_rows, *(evidence_view.get("evidence") or [])]
+        return {
+            **evidence_view,
+            "evidence": new_evidence,
+            "used_chars": int(evidence_view.get("used_chars") or 0) + int(extra_view.get("used_chars") or 0),
+        }
+
     def _maybe_reconcile_ledger_answer(
         self, *, question: str, intent: str, store: LedgerStore,
         answer: Mapping[str, Any], result: dict[str, Any],
@@ -574,7 +608,11 @@ class AdaptiveChatEngine:
         reserve = self._answer_token_reserve(budget)
         budget.reserve_tokens(reserve)
         try:
-            return self._run_turn_with_reservation(question, history, budget=budget)
+            out = self._run_turn_with_reservation(question, history, budget=budget)
+            # 纯审计 token 细分与调用耗时（含缓存命中/思考链统计），只落盘不影响预算与模型输入。
+            if isinstance(out, dict):
+                out["model_usage_detail"] = budget.detail_snapshot()
+            return out
         finally:
             # 会话摘要等后续普通调用不能继续使用回答器的专用额度；级联若已提前释放则不重复释放。
             if budget.reserved_tokens:
@@ -1008,6 +1046,7 @@ class AdaptiveChatEngine:
                         **evidence_view, "answer_context_page_delivery": delivery_prompt,
                     }
 
+        view_ctx_for_imgs = delivery_contexts if delivery_contexts is not None else contexts
         if self.delivery_page_mode == "candidate_pages" and delivery_prompt is not None:
             # candidate_pages 选页可能来自 task_contexts 中未挤进原 answer_view 的锚点证据；
             # 把这些锚点 ID 补进最终视图（同时优先保住 Final Open 图片 ID），并同步裁剪图片与交付说明，
@@ -1032,15 +1071,21 @@ class AdaptiveChatEngine:
                     *_view_evidence_ids(evidence_view),
                 ]))
                 rebuilt_view = evidence_prompt_view(
-                    delivery_contexts if delivery_contexts is not None else contexts,
+                    view_ctx_for_imgs,
                     max_chars=view_chars, only_ids=next_only_ids,
                     priority_ids=next_priority_ids, **self._pool_kwargs(),
                 )
                 rebuilt_view.update(extra_fields)
+                rebuilt_view = self._ensure_image_evidence_in_view(
+                    rebuilt_view, vision_images, view_ctx_for_imgs,
+                )
                 rebuilt_ids = {r["evidence_id"] for r in rebuilt_view["evidence"]}
+                # 只剔除在任务上下文中已不存在的无效图片（正常不会发生），绝不因卡片配额挤掉而删 Final Open 图。
+                known_ctx_ids = self._known_evidence_ids(view_ctx_for_imgs)
                 vision_images = [
                     im for im in vision_images
                     if (im.get("audit") or {}).get("evidence_id") in rebuilt_ids
+                    and (im.get("audit") or {}).get("evidence_id") in known_ctx_ids
                 ]
                 kept_delivery_ids = sorted(
                     e for e in attached_ids if e in rebuilt_ids
@@ -1079,6 +1124,12 @@ class AdaptiveChatEngine:
             }
 
         evidence_view = _with_review_handoff(evidence_view)
+        # 最终发给回答器前兜底：所有随消息发出的图片 evidence_id 必须在模型可见 evidence 中（合法引用前提）。
+        if self.vision_asset_root is not None and vision_images:
+            evidence_view = self._ensure_image_evidence_in_view(
+                evidence_view, vision_images, view_ctx_for_imgs,
+            )
+            result["answer_view_evidence_ids"] = _view_evidence_ids(evidence_view)
         answer: dict[str, Any] | None = None
         answer_error: Exception | None = None
         answer_options = {"images": vision_images} if self.vision_asset_root is not None else {}

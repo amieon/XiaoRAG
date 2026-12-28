@@ -30,6 +30,8 @@ class ModelCallBudget:
         self.calls = 0
         self.tokens = 0
         self.reserved_tokens = 0
+        # 纯审计明细：输入/输出/缓存命中/思考链 token 与 HTTP 耗时，只落盘不进模型输入，不参与预算准入。
+        self.detail_calls: list[dict[str, Any]] = []
 
     def reserve_tokens(self, tokens: int) -> None:
         """为最终回答保留普通规划／复核调用不可使用的 token 空间。"""
@@ -80,16 +82,66 @@ class ModelCallBudget:
         self.calls += 1
         return prompt_estimate
 
-    def finish(self, prompt_estimate: int, content: str, usage: Any) -> None:
+    def finish(
+        self, prompt_estimate: int, content: str, usage: Any, *,
+        elapsed_seconds: float | None = None,
+    ) -> None:
         reported = usage.get("total_tokens") if isinstance(usage, Mapping) else None
         if type(reported) is int and reported >= 0:
             charged = reported
         else:
             charged = prompt_estimate + max(1, len(content) // 3)
         self.tokens += charged
+        self._record_detail(usage, elapsed_seconds)
         # 调用前按 prompt 估算＋最大输出准入；若实际上报仍超额，丢弃该次内容并停止后续调用。
         if self.tokens > self.max_tokens:
             raise ModelBudgetExceeded("model_token_budget_exceeded_after_call")
+
+    @staticmethod
+    def _usage_int(usage: Mapping[str, Any], key: str) -> int:
+        val = usage.get(key)
+        return int(val) if type(val) is int and val >= 0 else 0
+
+    def _record_detail(
+        self, usage: Any, elapsed_seconds: float | None,
+    ) -> None:
+        u = usage if isinstance(usage, Mapping) else {}
+        completion_details = u.get("completion_tokens_details")
+        reasoning = (
+            self._usage_int(completion_details, "reasoning_tokens")
+            if isinstance(completion_details, Mapping) else 0
+        )
+        self.detail_calls.append({
+            "prompt_tokens": self._usage_int(u, "prompt_tokens") or 0,
+            "completion_tokens": self._usage_int(u, "completion_tokens") or 0,
+            "total_tokens": self._usage_int(u, "total_tokens"),
+            "cache_hit_tokens": self._usage_int(u, "prompt_cache_hit_tokens"),
+            "cache_miss_tokens": self._usage_int(u, "prompt_cache_miss_tokens"),
+            "reasoning_tokens": reasoning,
+            "latency_seconds": round(float(elapsed_seconds), 4) if elapsed_seconds is not None else None,
+        })
+
+    def detail_snapshot(self) -> dict[str, Any]:
+        rows = self.detail_calls
+        lat = sorted(r["latency_seconds"] for r in rows if r.get("latency_seconds") is not None)
+
+        def _pct(p: float) -> float:
+            if not lat:
+                return 0.0
+            idx = min(len(lat) - 1, max(0, int(round((p / 100.0) * (len(lat) - 1)))))
+            return round(lat[idx], 4)
+
+        return {
+            "calls_recorded": len(rows),
+            "prompt_tokens": sum(r["prompt_tokens"] for r in rows),
+            "completion_tokens": sum(r["completion_tokens"] for r in rows),
+            "cache_hit_tokens": sum(r["cache_hit_tokens"] for r in rows),
+            "cache_miss_tokens": sum(r["cache_miss_tokens"] for r in rows),
+            "reasoning_tokens": sum(r["reasoning_tokens"] for r in rows),
+            "total_tokens_reported": sum(r["total_tokens"] for r in rows),
+            "latency_p50_seconds": _pct(50),
+            "latency_p95_seconds": _pct(95),
+        }
 
     def abort(self, prompt_estimate: int) -> None:
         # 失败调用也消耗了网络请求和可能的 prompt；保留保守审计量。
@@ -246,13 +298,15 @@ class OpenAICompatibleChatClient:
         if effective_disable:
             self._apply_disable_thinking(payload)
         prompt_estimate = budget.begin(messages, max_tokens, use_reserved=use_reserved)
+        started = time.perf_counter()
         try:
             response = self._post(payload)
             content, usage = _message_content(response)
         except Exception:
             budget.abort(prompt_estimate)
             raise
-        budget.finish(prompt_estimate, content, usage)
+        elapsed = time.perf_counter() - started
+        budget.finish(prompt_estimate, content, usage, elapsed_seconds=elapsed)
         return content
 
     def _sleep(self, seconds: float) -> None:

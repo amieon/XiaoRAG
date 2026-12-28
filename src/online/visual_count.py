@@ -246,8 +246,13 @@ class _LocalBudgetView:
         self.local_calls += 1
         return prompt_estimate
 
-    def finish(self, prompt_estimate: int, content: str, usage) -> None:
-        self.global_budget.finish(prompt_estimate, content, usage)
+    def finish(
+        self, prompt_estimate: int, content: str, usage, *,
+        elapsed_seconds: float | None = None,
+    ) -> None:
+        self.global_budget.finish(
+            prompt_estimate, content, usage, elapsed_seconds=elapsed_seconds,
+        )
 
     def abort(self, prompt_estimate: int) -> None:
         self.global_budget.abort(prompt_estimate)

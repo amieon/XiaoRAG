@@ -270,7 +270,12 @@ class LedgerStore:
         m = _PAGE_VALUE_RE.fullmatch(value.strip())
         if self.page_key_mode and m:
             return ("page", int(m.group(2)))
-        return ("val", _norm_label(value))
+        # 去重键只折叠大小写与连续空白、剥外层成对引号：不能删括号注释，
+        # 否则 “Openness (2020)” 与 “Openness (2021)” 等不同条目会被误并成一项。
+        text = " ".join(str(value or "").casefold().split()).strip()
+        if len(text) >= 2 and text[0] == text[-1] and text[0] in {"'", '"'}:
+            text = text[1:-1].strip()
+        return ("val", text)
 
     def update_from_review(
         self, notes: Any, *, contexts: Sequence[Mapping[str, Any]], round_idx: int,
@@ -622,7 +627,15 @@ def assess_answer_completeness(
             f"答案写成了拒答，但笔记本中已有 {len(include_items)} 条先前审稿核实为符合题意的 include 条目：{preview}"
             "（请回原文确认这些条目是否确实符合题意；若确有几条符合，应给出答案而不是拒答）。"
         )
-    elif not trigger and intent == "list" and parsed_list is not None and (missing_include or included_excludes):
+    elif (
+        not trigger and intent == "list" and parsed_list is not None
+        and (
+            included_excludes
+            or (missing_include and len(parsed_list) < len(include_items))
+        )
+    ):
+        # 仅在模型明显把 exclude 项写进答案，或数组长度少于笔记 include 总数（确有漏项空间）时核对；
+        # 模型列出的条目比笔记 include 还多时不因“没包含某条可疑 include”把正确答案叫回来改错。
         trigger = True
         code = "list_candidate_mismatch"
         if missing_include:
@@ -639,8 +652,13 @@ def assess_answer_completeness(
             )
     elif (
         intent == "count" and count_value is not None
-        and len(include_items) >= 2 and count_value != len(include_items)
+        and 2 <= len(include_items) <= 30
+        and count_value != len(include_items)
+        and count_value <= max(25, 2 * len(include_items))
     ):
+        # 只核对同量级的小规模枚举计数差（如 10 数成 7、11 数成 10）；
+        # 模型直接读表得出的数千级总数（如 8980）与笔记登记的几条候选不在一个口径，不触发核对。
+
         trigger = True
         code = "count_candidate_mismatch"
         preview = "、".join(f"“{it.get('value')}”(页 {it.get('pages')})" for it in include_items[:12])

@@ -163,6 +163,22 @@ def test_assess_answer_completeness_triggers():
     one_item = assess_answer_completeness("count", "3", items[:1])
     assert not one_item["trigger"]
 
+    # v6.5.1 事后核对防误触发：大数直读表（8980）与少量候选条目不属同一口径，不触发
+    many_include = [{"value": f"dataset-{i}", "status": "include", "pages": [1], "evidence_ids": []} for i in range(4)]
+    big_num = assess_answer_completeness("count", "8980", many_include)
+    assert not big_num["trigger"]
+    # List 模型列出 2 项而笔记只有 1 条可疑 include 时，不因未包含该可疑项而触发核对
+    list_more = assess_answer_completeness("list", '["A", "B"]', [
+        {"value": "WrongInclude", "status": "include", "pages": [1], "evidence_ids": []},
+    ])
+    assert not list_more["trigger"]
+    # 真漏项（笔记 2 条 include，模型只列 1 条）仍触发
+    real_missing = assess_answer_completeness("list", '["A"]', [
+        {"value": "A", "status": "include", "pages": [1], "evidence_ids": []},
+        {"value": "B", "status": "include", "pages": [1], "evidence_ids": []},
+    ])
+    assert real_missing["trigger"] and real_missing["code"] == "list_candidate_mismatch"
+
 
 # ---------------------------------------------------------------------------
 # 4. LedgerStore 合并、去重与真实证据溯源
