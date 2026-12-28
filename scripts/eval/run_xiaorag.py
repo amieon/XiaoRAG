@@ -161,6 +161,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="审稿调用显式关闭思考模式（减少审稿长思考链输出 token 开销）；默认关闭（保持端点默认思考设置）",
     )
     parser.add_argument(
+        "--retrieval-enumeration-boost", choices=("off", "on"), default="off",
+        help=(
+            "on 时对 List/计数意图题启用检索按字符预算装满与父块补全（不再被 top_k=10 截断浪费预算，"
+            "同父完整父块优先入上下文并保留进最终视图）；默认 off"
+        ),
+    )
+    parser.add_argument(
         "--candidate-ledger", choices=("off", "on"), default="off",
         help=(
             "on 时启用 List/计数跨轮候选登记簿（审稿顺带输出笔记、合并去重与证据溯源、交卷完备性核对，"
@@ -229,6 +236,7 @@ def _config(args: argparse.Namespace) -> dict:
         "ready_list_count_delivery": args.ready_list_count_delivery,
         "protect_full_scan_inventory": args.protect_full_scan_inventory == "on",
         "candidate_ledger": args.candidate_ledger,
+        "retrieval_enumeration_boost": args.retrieval_enumeration_boost == "on",
         "reviewer_disable_thinking": bool(args.reviewer_disable_thinking),
         "retrieval_backend": args.retrieval_backend,
         "retrieval_rrf_k": args.rrf_k,

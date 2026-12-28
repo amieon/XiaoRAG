@@ -100,6 +100,39 @@ def is_refusal_text(text: Any) -> bool:
     return any(pat.search(clean) for pat in _REFUSAL_RES)
 
 
+_COVERAGE_UNCERTAINTY_PATTERNS = (
+    r"only\s+(?:selected|part|partial|some)\b",
+    r"covers?\s+only\s+(?:part|some)\b",
+    r"cannot\s+(?:be\s+)?(?:determin\w*|confirm\w*|verif\w*)\s+(?:a\s+|the\s+)?(?:complete|full|exact|total)\b",
+    r"complete\s+(?:list|inventory|count|coverage|scan|index|table\s+of\s+contents)\s+(?:is\s+|can\s+be\s+)?not\b",
+    r"not\s+(?:a\s+)?(?:full|complete)\s+(?:inventory|scan|coverage|list)\b",
+    r"(?:partial|incomplete)\s+(?:coverage|inventory|list|scan)\b",
+    r"full\s+document\s+is\s+not\s+covered",
+    r"cannot\s+rule\s+out\b",
+    r"does\s+not\s+(?:cover|include)\s+an?\s*(?:complete|full)\b",
+    r"lacks?\s+[^.\n]{0,40}\b(?:complete|full)\b[^.\n]{0,40}\b(?:inventory|list|content|coverage)\b",
+    r"未(?:完整)?覆盖|只覆盖|仅覆盖|仅列出部分|只列出部分",
+    r"缺少[^。\n]{0,20}(?:完整)?(?:清单|列表|目录)",
+    r"没有(?:提供)?[^。\n]{0,15}完整(?:清单|列表|目录)",
+    r"(?:完整|全部|全篇|全文)[^。\n]{0,12}(?:清单|列表|枚举)[^。\n]{0,8}(?:缺|未|不)",
+    r"(?:无法|不能)确认[^。\n]{0,20}(?:完整|全部|所有|是否唯一|穷尽)",
+    r"(?:不能|无法)排除[^。\n]{0,15}(?:其他|还有|遗漏)",
+)
+_COVERAGE_UNCERTAINTY_RE = re.compile(
+    "|".join(f"(?:{p})" for p in _COVERAGE_UNCERTAINTY_PATTERNS), re.IGNORECASE,
+)
+
+
+def has_coverage_uncertainty(*texts: Any) -> bool:
+    """判断答案/审稿理由是否属于『已找到部分证据、但因未扫全/不能确认穷尽而不敢下结论』。"""
+    for text in texts:
+        if isinstance(text, str) and text.strip():
+            clean = _CITATION_RE.sub("", text)
+            if _COVERAGE_UNCERTAINTY_RE.search(clean):
+                return True
+    return False
+
+
 def _clean_note_value(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
@@ -475,6 +508,7 @@ LEDGER_REVIEWER_EXTRA = (
     "系统会自动跨轮合并去重；纠正先前误判时重发同 value 并给新 status 即可，不要用 unsure 覆盖已确认的 include。"
     "4）判 ready 时把所有支撑 include 的 evidence_id 放进 answer_evidence_ids；题面指定页码/章节/对象范围已核对、"
     "候选已确认就给 ready，不要因无法证明绝对穷尽而无限 need_more（只有题面指定范围明显未读完时才 need_more）。"
+    "若已有多条明确 include 候选、仅因担心可能还有遗漏而不确定是否穷尽（尤其补搜之后），也优先给 ready 让回答器基于已确认项作答。"
 )
 
 
@@ -563,7 +597,8 @@ def _count_include_mentions(clean: str, include_items: Sequence[Mapping[str, Any
 
 
 def assess_answer_completeness(
-    intent: str, answer_text: str, items: Sequence[Mapping[str, Any]],
+    intent: str, answer_text: str, items: Sequence[Mapping[str, Any]], *,
+    coverage_uncertainty: bool = False,
 ) -> dict[str, Any]:
     """纯函数：核对最终答案与笔记本候选之间的确定性不一致信号（不直接改答案）。"""
     clean = _CITATION_RE.sub("", str(answer_text or "")).strip()
@@ -619,6 +654,15 @@ def assess_answer_completeness(
                 "这种混合句会被抽取器判成无法作答而直接得 0 分。笔记本 include 候选有 "
                 f"{len(include_items)} 条：" + "、".join(f"“{it.get('value')}”" for it in include_items[:10])
             )
+    if not trigger and refusal and coverage_uncertainty:
+        trigger = True
+        code = "incomplete_coverage_refusal"
+        reasons.append(
+            "你的答案因为『证据只覆盖部分内容/缺少完整清单/无法确认是否穷尽』而拒答。"
+            "这种因担心遗漏而交白卷的写法在确实有相关证据时是白丢分："
+            f"请回当前 evidence 原文与附图逐条核实，把已亲眼确认符合题面条件的条目去重后作为当前最佳答案交出"
+            f"（当前笔记本含 include {len(include_items)} 条、unsure {sum(1 for it in items if it.get('status') == 'unsure')} 条）。"
+        )
     if not trigger and refusal and include_items:
         trigger = True
         code = "refusal_with_include_items"
@@ -683,10 +727,40 @@ def assess_answer_completeness(
 
 
 def build_reconcile_instruction(
-    intent: str, store: LedgerStore, assessment: Mapping[str, Any],
+    intent: str, store: LedgerStore, assessment: Mapping[str, Any], *,
+    extra_clues: str = "",
 ) -> str:
     view_json = json.dumps(store.prompt_view(max_items=40, max_chars=2600), ensure_ascii=False)
     code = assessment.get("code")
+    if code == "incomplete_coverage_refusal":
+        if intent == "list":
+            body_rule = (
+                "answer 正文去掉引用后必须只是一个 JSON 数组字面量（例如 [\"ORACLE\", \"IBM\"] 或按题面示例的 [\"p1\", \"p2\"]），"
+                "元素只写原文短名称本身（公司写短名，不加解释或序号），数组前后不得有任何解释或否定文字。"
+            )
+        else:
+            body_rule = (
+                "answer 正文去掉引用后必须只写纯整数本身（例如 3），整数必须等于你核实后纳入计算的合格条目数，"
+                "绝不写英文数词、单位、区间或任何解释句。"
+            )
+        clue_block = (
+            "\n上一轮审稿记录到的线索（仅供定位，必须回 evidence 原文复核，不要照抄审稿措辞）：「"
+            + str(extra_clues).strip()[:500] + "」"
+        ) if str(extra_clues or "").strip() else ""
+        return "\n".join([
+            "\n【交卷核对：不要因『怕还有遗漏』交白卷，请基于已核实证据给出最佳答案】",
+            "你上一版因为觉得证据只覆盖部分页面、缺少完整清单而无法确认穷尽，选择了拒答。现在做最后一次定向复核：",
+            "候选笔记本：" + view_json + clue_block,
+            "处理规则：",
+            "1）回到当前输入 evidence 原文与随附图片，把明确满足题面全部条件（对象/年份/期间/平台/范围载体/排除项）的条目逐条找出并去重；"
+            "上一轮审稿线索与笔记本 include/unsure 里出现的候选也要逐一回原文核实，符合条件的都收进来。",
+            "2）核心要求：不要因为『不确定文档其他页是否还有遗漏』而拒答——先把你在当前 evidence 里已经亲眼核实合格的条目作为最佳答案给出；"
+            "数组元素个数（或计数整数）必须恰好等于你最终确认合格的条目数，严禁写任何『无法确认完整/部分确认』之类的解释或否定尾句。",
+            body_rule,
+            "3）诚实底线：只有当你核对后确认当前 evidence 里没有任何符合题面条件的条目（例如只有其他年份/其他人群/相邻概念的替代数据）时，"
+            "才允许输出简短纯拒答句（不夹带任何候选数值或半截清单）。",
+            "4）只输出合法 JSON（schema_version=chat-answer.v1，status 为 answered 或 partial，evidence_ids 与正文 [ev_...] 引用严格一致，且只引用输入 evidence 中存在的 ID）。",
+        ])
     if code == "wrapped_conclusion_needs_cleaning":
         if intent == "count":
             body_rule = (

@@ -442,6 +442,7 @@ def run_xiaorag_evaluation(
             "context_pool_mode": config.get("evidence_pool_mode", "baseline"),
             "page_hint_mode": config.get("page_hint_mode", "hard"),
             "page_direct_max_units": config.get("page_direct_max_units", 24),
+            "retrieval_enumeration_boost": bool(config.get("retrieval_enumeration_boost", False)),
         },
     )
     frozen = {

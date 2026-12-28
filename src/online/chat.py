@@ -8,7 +8,7 @@ from .answering import EvidenceAnswerer
 from .answer_context_delivery import ANSWER_CONTEXT_DELIVERY_MODES, DELIVERY_PAGE_SELECTION_MODES
 from .context_views import (
     ANSWER_VIEW_FILTER_MODES, EVIDENCE_POOL_MODES,
-    build_reviewer_answer_view, evidence_prompt_view,
+    build_reviewer_answer_view, evidence_prompt_view, order_enum_boost_contexts_for_view,
 )
 from .conversation import ConversationSession, principal_scope_hash
 from .ledger import (
@@ -17,6 +17,7 @@ from .ledger import (
     assess_answer_completeness,
     build_answer_ledger_instruction,
     build_reconcile_instruction,
+    has_coverage_uncertainty,
     is_clean_answer_form,
     is_refusal_text,
     ledger_question_intent,
@@ -473,7 +474,19 @@ class AdaptiveChatEngine:
             "rounds": list(store.round_updates),
             "items": snapshot,
         })
-        assessment = assess_answer_completeness(intent, answer.get("answer"), snapshot)
+        review_reason = (
+            str(latest_review.get("reason") or "")
+            if isinstance(latest_review, Mapping) else ""
+        )
+        coverage_uncertainty = bool(
+            intent in ("list", "count")
+            and len(evidence_view.get("evidence") or []) >= 2
+            and has_coverage_uncertainty(answer.get("answer"), review_reason)
+        )
+        assessment = assess_answer_completeness(
+            intent, answer.get("answer"), snapshot,
+            coverage_uncertainty=coverage_uncertainty,
+        )
         audit["final_check"] = assessment
 
         if stop_reason == "reviewer_impossible" or (
@@ -499,7 +512,10 @@ class AdaptiveChatEngine:
         }
         if self.vision_asset_root is not None:
             reconcile_kwargs["images"] = list(images)
-        reconcile_instruction = build_reconcile_instruction(intent, store, assessment)
+        reconcile_instruction = build_reconcile_instruction(
+            intent, store, assessment,
+            extra_clues=review_reason if assessment.get("code") == "incomplete_coverage_refusal" else "",
+        )
         try:
             call_kwargs = self._call_with_supported_extras(
                 self.answerer.answer, reconcile_kwargs,
@@ -531,10 +547,15 @@ class AdaptiveChatEngine:
             after_refusal = is_refusal_text(ans2.get("answer"))
             if not before_refusal and after_refusal:
                 reject_reason = "non_refusal_became_refusal"
-            elif assessment["code"] in {"refusal_with_include_items", "wrapped_conclusion_needs_cleaning"} and after_refusal:
+            elif assessment["code"] in {
+                "refusal_with_include_items", "wrapped_conclusion_needs_cleaning",
+                "incomplete_coverage_refusal",
+            } and after_refusal:
                 reject_reason = "refusal_not_resolved_or_cleaned_to_refusal"
-            elif assessment["code"] == "wrapped_conclusion_needs_cleaning":
-                # 本体提纯核对只接受干净的答案本体格式（纯整数/双整数数组，或纯数组字面量，无解释头尾）。
+            elif assessment["code"] in {
+                "wrapped_conclusion_needs_cleaning", "incomplete_coverage_refusal",
+            }:
+                # 本体提纯与覆盖不全挽救只接受干净的答案本体格式（无解释头尾，避免再次被抽取器判拒答）。
                 if not is_clean_answer_form(intent, ans2["answer"]):
                     reject_reason = "reconcile_not_clean_answer_form"
             elif intent == "list" and assessment.get("parsed_list_length") is not None:
@@ -926,12 +947,44 @@ class AdaptiveChatEngine:
                         *ledger_view_priority,
                     ])),
                 }
+        # 枚举增强激活的上下文里，把已装入的父块补全行一并放入视图优先与白名单，
+        # 防止 ready 点名过滤或 candidate_pages 重建把完整父块（含跨页清单）漏掉。
+        parent_boost_view_ids: list[str] = []
+        if any(
+            isinstance(c, Mapping) and isinstance(c.get("expansion"), Mapping)
+            and isinstance(c["expansion"].get("enum_parent_boost"), Mapping)
+            and c["expansion"]["enum_parent_boost"].get("active")
+            for c in contexts
+        ):
+            for c in contexts:
+                for r in (c.get("evidence") or []):
+                    if (
+                        isinstance(r, Mapping)
+                        and r.get("derivation") == "expanded_parent_context"
+                        and r.get("expansion_kind") == "parent"
+                        and isinstance(r.get("evidence_id"), str)
+                        and r["evidence_id"] not in parent_boost_view_ids
+                    ):
+                        parent_boost_view_ids.append(r["evidence_id"])
+            parent_boost_view_ids = parent_boost_view_ids[:16]
+        if (
+            parent_boost_view_ids and isinstance(latest_review, Mapping)
+            and latest_review.get("status") == "ready"
+        ):
+            base_rev = view_latest_review if isinstance(view_latest_review, Mapping) else latest_review
+            view_latest_review = {
+                **base_rev,
+                "answer_evidence_ids": list(dict.fromkeys([
+                    *(base_rev.get("answer_evidence_ids") or []),
+                    *parent_boost_view_ids,
+                ])),
+            }
         merged_priority_ids = (
             list(dict.fromkeys([*(hint_priority_ids or []), *ledger_view_priority]))
             if (hint_priority_ids or ledger_view_priority) else None
         )
         evidence_view, answer_only_ids, view_chars, vision_trace, filter_trace = build_reviewer_answer_view(
-            contexts, view_chars=view_chars, latest_review=view_latest_review,
+            order_enum_boost_contexts_for_view(contexts), view_chars=view_chars, latest_review=view_latest_review,
             final_open_ids=final_open_ids, has_vision_assets=self.vision_asset_root is not None,
             filter_mode=self.answer_view_filter_mode,
             max_extra_items=self.answer_view_filter_max_extra,
@@ -1063,11 +1116,13 @@ class AdaptiveChatEngine:
                     if k in evidence_view
                 }
                 next_only_ids = (
-                    list(dict.fromkeys([*answer_only_ids, *attached_ids]))
+                    list(dict.fromkeys([
+                        *answer_only_ids, *attached_ids, *parent_boost_view_ids,
+                    ]))
                     if answer_only_ids is not None else None
                 )
                 next_priority_ids = list(dict.fromkeys([
-                    *final_open_ids, *attached_ids, *(hint_priority_ids or []),
+                    *final_open_ids, *attached_ids, *parent_boost_view_ids, *(hint_priority_ids or []),
                     *_view_evidence_ids(evidence_view),
                 ]))
                 rebuilt_view = evidence_prompt_view(
@@ -1272,7 +1327,16 @@ class AdaptiveChatEngine:
                 if degraded_from is not None:
                     # 循环降级（重规划契约/裁判失败）但仍产出答案：调用方可据此按答案评分。
                     result["degraded_from"] = degraded_from
-                if ledger_store is not None and ledger_intent and ledger_store.has_items():
+                coverage_check_needed = (
+                    ledger_store is not None and bool(ledger_intent)
+                    and has_coverage_uncertainty(
+                        answer.get("answer") if isinstance(answer, Mapping) else "",
+                        latest_review.get("reason") if isinstance(latest_review, Mapping) else "",
+                    )
+                )
+                if ledger_store is not None and ledger_intent and (
+                    ledger_store.has_items() or coverage_check_needed
+                ):
                     try:
                         self._maybe_reconcile_ledger_answer(
                             question=question, intent=ledger_intent, store=ledger_store,

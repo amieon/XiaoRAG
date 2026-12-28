@@ -87,6 +87,7 @@ def build_holdout_run_args(
             "--ready-list-count-delivery", "off",
             "--protect-full-scan-inventory", "off",
             "--candidate-ledger", "off",
+            "--retrieval-enumeration-boost", "off",
         ])
     else:
         args.extend([
@@ -101,6 +102,7 @@ def build_holdout_run_args(
             "--ready-list-count-delivery", "on",
             "--protect-full-scan-inventory", "on",
             "--candidate-ledger", "on",
+            "--retrieval-enumeration-boost", "on",
             "--eval-contract-v3",
             "--eval-contract-v2",
         ])

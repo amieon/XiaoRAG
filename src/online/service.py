@@ -24,6 +24,7 @@ from .context_views import EVIDENCE_POOL_MODES, is_asset_card_row
 from .page_hints import (
     PAGE_HINT_MODES, cover_intent, parse_page_hints, parse_page_hints_extended,
 )
+from .ledger import ledger_question_intent
 from .planning import validate_query_plan
 
 
@@ -272,6 +273,10 @@ class EvidenceTaskService:
         self.routing_neighbor_expansion = neighbor_mode
         self.neighbor_max_added = neighbor_max_added
         self.neighbor_max_pages = neighbor_max_pages
+        enum_boost = config.get("retrieval_enumeration_boost", False)
+        if not isinstance(enum_boost, bool):
+            raise ValueError("routing_retrieval_enumeration_boost_must_be_bool")
+        self.retrieval_enumeration_boost = enum_boost
         self._sibling_cache: dict[str, dict[str, list[str]]] = {}
         self._inventory_cache: dict[str, set[str]] = {}
 
@@ -338,15 +343,18 @@ class EvidenceTaskService:
 
     def _search(
         self, query: str, *, limits: Mapping[str, Any], allowed: set[str],
-        candidate_k: int, source: str,
+        candidate_k: int, source: str, fill_budget: bool = False,
     ) -> list[dict[str, Any]]:
         top_k = limits["top_k"]
         # boilerplate_demotion 放在末端做稳定降权：即使不开 reranker，也必须先取回 rerank_k
         # 候选池再降权截断到 top_k；否则只在已截断的 top_k 条内部换位，第 11+ 名的有效证据补不进来。
-        retrieval_k = (
+        base_retrieval_k = (
             max(top_k, self.rerank_k)
             if (self.reranker is not None or self.boilerplate_demotion) else top_k
         )
+        # fill_budget（枚举/计数题）：取回 candidate_k 上限的候选池交给 context_budget_chars 装填，
+        # 避免 top_k=10 只装几千字、白白浪费 20k 预算并漏掉排在 11～50 名的目标证据。
+        retrieval_k = max(base_retrieval_k, candidate_k) if fill_budget else base_retrieval_k
         candidate_k = max(candidate_k, retrieval_k)
         hits = self.sessions[source].search(
             query, top_k=retrieval_k, candidate_k=candidate_k,
@@ -356,12 +364,13 @@ class EvidenceTaskService:
         if self.reranker is not None and hits:
             hits = rerank_rrf_hits(
                 query, hits, reranker=self.reranker,
-                top_k=retrieval_k if self.boilerplate_demotion else top_k,
+                top_k=retrieval_k if (self.boilerplate_demotion or fill_budget) else top_k,
             )
         if self.boilerplate_demotion and hits:
             # 放在 CE 后做最终稳定降权，否则 CE 会完全抵消 RRF 阶段的顺序变化。
             hits = demote_boilerplate_hits(
-                query, hits, repeated=self.boilerplate_lines[source], top_k=top_k,
+                query, hits, repeated=self.boilerplate_lines[source],
+                top_k=retrieval_k if fill_budget else top_k,
             )
         observer = getattr(self.sessions[source], "observe_final_hits", None)
         if callable(observer):
@@ -1178,6 +1187,12 @@ class EvidenceTaskService:
         decisions: dict[str, dict[str, Any]] = {}
         if not caller:
             return self._context(plan, groups, states, decisions, status="forbidden")
+        enum_boost_active = bool(
+            self.retrieval_enumeration_boost
+            and ledger_question_intent(
+                question if isinstance(question, str) and question.strip() else str(plan.get("query") or "")
+            ) is not None
+        )
 
         def execute(
             group: dict[str, Any], source: str, round_no: int, queries: list[str],
@@ -1245,6 +1260,7 @@ class EvidenceTaskService:
                 hits = self._search(
                     query, limits=plan["limits"], allowed=query_allowed,
                     candidate_k=candidate_k, source=source,
+                    fill_budget=enum_boost_active,
                 )
                 before = len(state["evidence"])
                 processed_unit_ids: set[str] = set()
@@ -1468,14 +1484,97 @@ class EvidenceTaskService:
         self._inject_opened_evidence(plan, groups, states, decisions, caller, open_evidence)
         return self._context(
             plan, groups, states, decisions, principals=caller,
-            original_question=question,
+            original_question=question, enum_boost=enum_boost_active,
         )
+
+    def _merge_parent_boost_rows(
+        self, plan: Mapping[str, Any], group: Mapping[str, Any], principals: set[str],
+        rows: list[dict[str, Any]], evidence_by_id: dict[str, dict[str, Any]],
+        group_ids_by_evidence: dict[str, set[str]], *,
+        max_parents: int = 8, max_parent_chars: int = 2400,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """把同父下比命中子块更完整的父块全文插在子块前，让 20k 预算优先装入完整父块。
+
+        解决 OCR 换行/滑窗把列表项与短语切进相邻重叠子块、模型只拿到半截清单的问题；
+        父块过短或长度与命中子块相当（无增量信息）时不注入，避免无效重复。
+        """
+        parents_info: dict[str, dict[str, Any]] = {}
+        order_pids: list[str] = []
+        for r in rows:
+            if not isinstance(r, Mapping) or r.get("derivation"):
+                continue
+            pid = r.get("parent_id")
+            if not isinstance(pid, str) or not pid:
+                continue
+            ctext = r.get("body_text") or r.get("search_text") or ""
+            if pid not in parents_info:
+                parents_info[pid] = {
+                    "origin": r, "max_child_len": len(ctext), "min_child_len": len(ctext),
+                    "sources": [r["evidence_id"]],
+                    "source": r.get("evidence_source") or self.evidence_source,
+                }
+                order_pids.append(pid)
+            else:
+                info = parents_info[pid]
+                info["max_child_len"] = max(info["max_child_len"], len(ctext))
+                info["min_child_len"] = min(info["min_child_len"], len(ctext))
+                if len(info["sources"]) < 8 and r["evidence_id"] not in info["sources"]:
+                    info["sources"].append(r["evidence_id"])
+
+        parent_rows: dict[str, dict[str, Any]] = {}
+        for pid in order_pids:
+            if len(parent_rows) >= max_parents:
+                break
+            info = parents_info[pid]
+            source = info["source"]
+            session = self.sessions.get(source)
+            parent_rec = (
+                (getattr(session, "parents_by_id", {}) or {}).get(pid)
+                if session is not None else None
+            )
+            if not isinstance(parent_rec, Mapping) or not self._record_allowed(
+                plan, group, principals, parent_rec,
+            ):
+                continue
+            pbody = parent_rec.get("body_text")
+            if not isinstance(pbody, str) or not pbody.strip():
+                continue
+            # 只为短碎片补父块（命中子块里有 <=240 字符的小碎片）；本就完整的大段不额外换大父块占预算。
+            if info["min_child_len"] > 240:
+                continue
+            clean_len = len(pbody.strip())
+            if clean_len > max_parent_chars or clean_len <= info["max_child_len"] + 24:
+                continue
+            origin = info["origin"]
+            pev = self._expanded_evidence(source, "parent", parent_rec, origin)
+            if pev is None:
+                continue
+            # 继承触发子块的检索 rank/mode，让 _priority_key 把父块排在同档而非末尾。
+            origin_ret = origin.get("retrieval") if isinstance(origin.get("retrieval"), Mapping) else {}
+            pev["retrieval"] = dict(origin_ret)
+            pev["expanded_from"] = list(info["sources"])
+            evidence_by_id[pev["evidence_id"]] = pev
+            group_ids_by_evidence.setdefault(pev["evidence_id"], set()).add(group["group_id"])
+            parent_rows[pid] = pev
+
+        if not parent_rows:
+            return list(rows), []
+        out_rows: list[dict[str, Any]] = []
+        emitted: set[str] = set()
+        for r in rows:
+            pid = r.get("parent_id") if isinstance(r, Mapping) else None
+            pev = parent_rows.get(pid)
+            if pev is not None and pev["evidence_id"] not in emitted:
+                out_rows.append(pev)
+                emitted.add(pev["evidence_id"])
+            out_rows.append(r)
+        return out_rows, [pev["evidence_id"] for pev in parent_rows.values()]
 
     def _context(
         self, plan: dict[str, Any], groups: list[dict[str, Any]],
         states: dict[str, dict[str, Any]], decisions: Mapping[str, dict[str, Any]],
         *, status: str | None = None, principals: set[str] | None = None,
-        original_question: str | None = None,
+        original_question: str | None = None, enum_boost: bool = False,
     ) -> dict[str, Any]:
         group_order = {group["group_id"]: index for index, group in enumerate(groups)}
         evidence_by_id: dict[str, dict[str, Any]] = {}
@@ -1490,6 +1589,7 @@ class EvidenceTaskService:
             group["group_id"]: self._covered(group, states[group["group_id"]]["evidence"].values())
             for group in groups
         }
+        enum_parent_candidates: list[str] = []
         if status == "forbidden":
             retained_ids, retained_by_group, used_chars = set(), {group["group_id"]: set() for group in groups}, 0
             budget_excluded = {group["group_id"]: [] for group in groups}
@@ -1498,12 +1598,27 @@ class EvidenceTaskService:
             retained_by_group = {group["group_id"]: set() for group in groups}
             budget_excluded = {group["group_id"]: [] for group in groups}
             budget = plan["limits"]["context_budget_chars"]
+            top_k_limit = plan["limits"]["top_k"]
+
+            def is_base_row(row: Mapping[str, Any]) -> bool:
+                ret = row.get("retrieval") if isinstance(row.get("retrieval"), Mapping) else {}
+                if ret.get("mode") in ("full_scan", "page_direct", "opened"):
+                    return True
+                rank = ret.get("rank")
+                return rank is None or type(rank) is not int or rank <= top_k_limit
+
             ordered_evidence = {}
+            ordered_extra = {}
             for group in groups:
-                ordered_evidence[group["group_id"]] = sorted(
+                all_rows = sorted(
                     states[group["group_id"]]["evidence"].values(),
                     key=self._priority_key,
                 )
+                # 严格超集原则：先按原 top_k 规则保留全部基线证据（含 full_scan 全量清单），
+                # 第 top_k 名之后的额外检索候选只参与第二步“剩余空位填充”，绝不挤掉基线与全量清单。
+                ordered_evidence[group["group_id"]] = [r for r in all_rows if is_base_row(r)]
+                ordered_extra[group["group_id"]] = [r for r in all_rows if not is_base_row(r)]
+
             # 组间轮转，避免高分组耗尽预算后，其他必选组一条也没有进入 Context。
             max_rows = max((len(rows) for rows in ordered_evidence.values()), default=0)
             allocation_groups = [group for group in groups if group["required"]] + [
@@ -1527,6 +1642,60 @@ class EvidenceTaskService:
                     retained_ids.add(evidence_id)
                     retained_by_group[group["group_id"]].add(evidence_id)
                     used_chars += cost
+
+            enum_baseline_order: list[str] = []
+            enum_extra_fill: list[str] = []
+            if enum_boost:
+                # 按基线排序键记录基线保留顺序，供视图层优先保住基线核心证据。
+                base_kept_all = [evidence_by_id[eid] for eid in retained_ids]
+                base_kept_all.sort(key=self._priority_key)
+                enum_baseline_order = [r["evidence_id"] for r in base_kept_all]
+
+            if enum_boost and principals and used_chars < budget:
+                # 第二步 A：只为“基线已保留的子块”补全完整父块，填剩余空位（父块先于额外检索行）。
+                parent_fill_groups: dict[str, list[dict[str, Any]]] = {}
+                for group in allocation_groups:
+                    gid = group["group_id"]
+                    kept_base = [
+                        evidence_by_id[eid] for eid in retained_ids
+                        if eid in retained_by_group[gid] and evidence_by_id[eid].get("derivation") is None
+                    ]
+                    kept_base.sort(key=self._priority_key)
+                    _, pids_added = self._merge_parent_boost_rows(
+                        plan, group, principals, kept_base, evidence_by_id, group_ids_by_evidence,
+                    )
+                    parent_fill_groups[gid] = [
+                        evidence_by_id[e] for e in pids_added if e in evidence_by_id
+                    ]
+                    for eid in pids_added:
+                        if eid not in enum_parent_candidates:
+                            enum_parent_candidates.append(eid)
+                for fill_map in (parent_fill_groups, ordered_extra):
+                    fill_max = max((len(v) for v in fill_map.values()), default=0)
+                    for row_index in range(fill_max):
+                        for group in allocation_groups:
+                            gid = group["group_id"]
+                            rows = fill_map[gid]
+                            if row_index >= len(rows) or used_chars >= budget:
+                                continue
+                            evidence = rows[row_index]
+                            evidence_id = evidence["evidence_id"]
+                            if evidence_id in retained_ids:
+                                retained_by_group[gid].add(evidence_id)
+                                continue
+                            text = evidence["body_text"] or evidence["search_text"] or ""
+                            cost = len(evidence.get("context_prefix") or "") + len(text)
+                            if used_chars + cost > budget:
+                                if evidence_id not in budget_excluded[gid]:
+                                    budget_excluded[gid].append(evidence_id)
+                                continue
+                            retained_ids.add(evidence_id)
+                            retained_by_group[gid].add(evidence_id)
+                            used_chars += cost
+                            if fill_map is ordered_extra and evidence_id not in enum_extra_fill:
+                                enum_extra_fill.append(evidence_id)
+                for gid in budget_excluded:
+                    budget_excluded[gid] = [e for e in budget_excluded[gid] if e not in retained_ids]
 
         context_coverage = {
             group["group_id"]: self._covered(
@@ -1853,6 +2022,18 @@ class EvidenceTaskService:
                 "mode": self.routing_parent_expansion,
                 "added_count": sum(len(value) for value in expansion_added.values()),
                 "added_chars": expansion_chars,
+                "enum_parent_boost": {
+                    "active": bool(enum_boost),
+                    "candidate_ids": (
+                        list(dict.fromkeys(enum_parent_candidates)) if enum_boost else []
+                    ),
+                    "retained_ids": (
+                        [e for e in enum_parent_candidates if e in retained_ids]
+                        if enum_boost else []
+                    ),
+                    "baseline_order_ids": enum_baseline_order if enum_boost else [],
+                    "extra_fill_ids": enum_extra_fill if enum_boost else [],
+                },
             },
             "status": status,
             "query_plan": deepcopy(plan),

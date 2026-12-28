@@ -447,6 +447,89 @@ def _clean_otsl_display_text(text: str) -> str:
     return "\n".join(lines).strip() or text
 
 
+def order_enum_boost_contexts_for_view(
+    contexts: Sequence[Mapping[str, Any]], *, max_extra_chars: int = 4500,
+) -> list[Mapping[str, Any]]:
+    """为枚举增强上下文生成视图用浅拷贝（不改原 contexts）：
+
+    1. 父块行原位保留随 round_robin 正常装填；全文已被该轮父块包含的重复子块在视图中省去，
+       用一份完整父块替代重叠碎片（避免父子叠加白占视图预算）；
+    2. extra_fill 额外补充检索行放到该轮末尾，并受“同页最多 2 行 + 跨轮总字符上限”约束，
+       只填视图剩余空间，绝不挤掉基线金标行。
+    """
+    out: list[Mapping[str, Any]] = []
+    extra_chars_used = 0
+    extra_page_counts: dict[tuple[str, int], int] = {}
+    any_active = False
+    for c in contexts:
+        exp = c.get("expansion") if isinstance(c, Mapping) and isinstance(c.get("expansion"), Mapping) else {}
+        epb = exp.get("enum_parent_boost") if isinstance(exp.get("enum_parent_boost"), Mapping) else {}
+        if epb.get("active"):
+            any_active = True
+            break
+    if not any_active:
+        return list(contexts)
+
+    for c in contexts:
+        if not isinstance(c, Mapping):
+            out.append(c)
+            continue
+        exp = c.get("expansion") if isinstance(c.get("expansion"), Mapping) else {}
+        epb = exp.get("enum_parent_boost") if isinstance(exp.get("enum_parent_boost"), Mapping) else {}
+        if not epb.get("active"):
+            out.append(c)
+            continue
+        extra_ids = set(epb.get("extra_fill_ids") or [])
+        ev = list(c.get("evidence") or [])
+        parent_texts: list[str] = []
+        base_part: list[Any] = []
+        extra_part: list[Any] = []
+        deferred_page_rows: list[Any] = []
+        page_row_counts: dict[tuple[str, int], int] = {}
+        for r in ev:
+            if not isinstance(r, Mapping):
+                base_part.append(r)
+                continue
+            if r.get("evidence_id") in extra_ids:
+                continue
+            t = (r.get("body_text") or r.get("text") or "").strip()
+            if r.get("derivation") == "expanded_parent_context" and r.get("expansion_kind") == "parent":
+                if t:
+                    parent_texts.append(t)
+                base_part.append(r)
+                continue
+            if t and any(t in pt for pt in parent_texts):
+                # 父块已包含该子块全文，视图中不重复放置重叠子块
+                continue
+            pages = tuple(sorted(p for p in (r.get("page_numbers") or []) if isinstance(p, int))) or (0,)
+            pkey = (str(r.get("document_id") or ""), pages[0])
+            page_row_counts[pkey] = page_row_counts.get(pkey, 0) + 1
+            if page_row_counts[pkey] > 6:
+                # 同一页前 6 行优先保留，超出的同页重复块降级到本轮末尾补位，避免单页霸屏挤掉其他页。
+                deferred_page_rows.append(r)
+            else:
+                base_part.append(r)
+        base_part.extend(deferred_page_rows)
+        for r in ev:
+            if not isinstance(r, Mapping) or r.get("evidence_id") not in extra_ids:
+                continue
+            text = r.get("body_text") or r.get("search_text") or ""
+            cost = len(r.get("context_prefix") or "") + len(text)
+            if extra_chars_used + cost > max_extra_chars:
+                continue
+            pages = tuple(sorted(p for p in (r.get("page_numbers") or []) if isinstance(p, int))) or (0,)
+            pkey = (str(r.get("document_id") or ""), pages[0])
+            if extra_page_counts.get(pkey, 0) >= 2:
+                continue
+            extra_page_counts[pkey] = extra_page_counts.get(pkey, 0) + 1
+            extra_chars_used += cost
+            extra_part.append(r)
+        cc = dict(c)
+        cc["evidence"] = [*base_part, *extra_part]
+        out.append(cc)
+    return out
+
+
 def model_evidence_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """把富视图行转换为真正发给模型的紧凑 JSON 行（内部消费仍用富视图，不丢字段）。
 
