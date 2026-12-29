@@ -17,13 +17,23 @@ from typing import Any, Iterable, Mapping
 
 
 # 显式页码范围解析：完整消费页码表达式，绝不返回半截子集（半截解析曾会把未解析页从范围锁中踢掉）。
-_STRICT_SCOPE_START_RE = re.compile(r"\b(?:on|in)\s+pages?\s+(?=\d)", re.IGNORECASE)
+_PAGE_NUM_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+    "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20,
+}
+_NUM_ALT = r"(?:\d{1,4}|twenty|nineteen|eighteen|seventeen|sixteen|fifteen|fourteen|thirteen|twelve|eleven|ten|nine|eight|seven|six|five|four|three|two|one)"
+_STRICT_SCOPE_START_RE = re.compile(
+    rf"\b(?:on|in|according\s+to)\s+pages?\s+(?={_NUM_ALT}(?![\d.A-Za-z]))"
+    rf"|\bfrom\s+pages?\s+(?={_NUM_ALT}(?![\d.A-Za-z])\s*(?:to\b|[-–—]))",
+    re.IGNORECASE,
+)
 _STRICT_TOKEN_RE = re.compile(
-    r"\s*(?:(?P<page>pages?)\b|(?P<and>and)\b|(?P<to>to)\b|(?P<dash>[-–—])|(?P<sep>[,&])|(?P<num>\d+(?![\d.])))",
+    rf"\s*(?:(?P<page>pages?)\b|(?P<and>and)\b|(?P<or>or)\b|(?P<to>to)\b|(?P<dash>[-–—])|(?P<sep>[,&])|(?P<num>{_NUM_ALT})(?![\d.A-Za-z]))",
     re.IGNORECASE,
 )
 _STRICT_TAIL_UNCONSUMED_RE = re.compile(
-    r"^\s*(?:(?:[,&]|and\b|or\b|to\b|[-–—])\s*(?:pages?\s+)?\d|\d)",
+    rf"^\s*(?:(?:[,&]|and\b|or\b|to\b|[-–—])\s*(?:pages?\s+)?{_NUM_ALT}\b|{_NUM_ALT}\b|[.,]\s*\d)",
     re.IGNORECASE,
 )
 
@@ -44,6 +54,14 @@ def _strict_page_tokens(text: str) -> tuple[list[tuple[str, str]], list[int]]:
     return tokens, ends
 
 
+def _parse_page_num(raw: str) -> int | None:
+    t = raw.strip().lower()
+    if t.isdigit():
+        v = int(t)
+        return v if v > 0 else None
+    return _PAGE_NUM_WORDS.get(t)
+
+
 def _parse_strict_page_expression(question: str, max_pages: int) -> list[int] | None:
     m = _STRICT_SCOPE_START_RE.search(question)
     if not m:
@@ -53,8 +71,8 @@ def _parse_strict_page_expression(question: str, max_pages: int) -> list[int] | 
     if not tokens:
         return None
 
-    # 文法：expr := item (sep item)*；item := PAGE? NUM (dash/to NUM)?；
-    # sep := (','|'&') AND? | AND（支持 "10, 11, and 12"、"10 & 11"、"10 and page 11"、"10 to 12"）。
+    # 文法：expr := item (sep item)*；item := PAGE? NUM ((dash|to) PAGE? NUM)?；
+    # sep := (','|'&') (AND)? | AND（支持 "10, 11, and 12"、"10 & 11"、"10 and page 11"、"10 to page 12"、"page three"）。
     items: list[tuple[int, int]] = []
     pos = 0
 
@@ -63,14 +81,20 @@ def _parse_strict_page_expression(question: str, max_pages: int) -> list[int] | 
             i += 1
         if i >= len(tokens) or tokens[i][0] != "num":
             return None
-        a = int(tokens[i][1])
+        a = _parse_page_num(tokens[i][1])
         i += 1
+        if a is None:
+            return None
         if i < len(tokens) and tokens[i][0] in ("dash", "to"):
             i += 1
+            if i < len(tokens) and tokens[i][0] == "page":
+                i += 1
             if i >= len(tokens) or tokens[i][0] != "num":
                 return None
-            b = int(tokens[i][1])
+            b = _parse_page_num(tokens[i][1])
             i += 1
+            if b is None:
+                return None
             return (a, b), i
         return (a, a), i
 
@@ -78,11 +102,11 @@ def _parse_strict_page_expression(question: str, max_pages: int) -> list[int] | 
         if i >= len(tokens):
             return None
         t = tokens[i][0]
-        if t == "and":
+        if t in ("and", "or"):
             return i + 1
         if t == "sep":
             j = i + 1
-            if tokens[i][1] == "," and j < len(tokens) and tokens[j][0] == "and":
+            if tokens[i][1] == "," and j < len(tokens) and tokens[j][0] in ("and", "or"):
                 j += 1
             return j
         return None
@@ -102,7 +126,7 @@ def _parse_strict_page_expression(question: str, max_pages: int) -> list[int] | 
         items.append(nxt[0])
         pos = nxt[1]
 
-    # 残留安全检查：若紧跟未消费的数字或带数字的并列/区间连接符（如 "or 12"、", 13"、"12"），
+    # 残留安全检查：若紧跟未消费的数字/数词或带数字连接符（如 "or 12"、", 13"、"12"、"12.5"），
     # 说明只解析了半截，宁可返回 None 不锁定，也绝不返回漏页子集。
     consumed_end = token_ends[pos - 1] if 0 < pos <= len(token_ends) else 0
     if _STRICT_TAIL_UNCONSUMED_RE.match(tail[consumed_end:]):
@@ -110,8 +134,6 @@ def _parse_strict_page_expression(question: str, max_pages: int) -> list[int] | 
 
     out: list[int] = []
     for a, b in items:
-        if a <= 0 or b <= 0:
-            return None
         lo, hi = min(a, b), max(a, b)
         if hi - lo + 1 > max_pages:
             return None
@@ -130,9 +152,10 @@ _ROMAN_PAGE_VALUES = frozenset({
 def explicit_page_scope(question: Any, *, max_pages: int = 12) -> list[int] | None:
     """解析题面显式限定的物理页码列表（如 "on pages 10 and 11" -> [10, 11]）。
 
-    仅匹配介词 on/in 后的 page/pages 数字表达式，完整消费从句（支持牛津逗号、&、to 区间、重复 page）；
-    若残留未消费的数字或带数字连接符（如 "or 12"）、页数超过 max_pages（如 pages 1-200）、页码 <=0 或解析失败，
-    一律返回 None 不锁定，绝不返回半截子集。全部输入仅为题面文本。
+    匹配介词 on/in/according to/from 后的 pages 数字或英文数词（one~twenty）表达式，完整消费从句
+    （支持牛津逗号、&、or、to 区间含 to page N、重复 page）；若残留未消费数字或带数字连接符（如 "or 12"、"12.5"）、
+    页数超过 max_pages（如 pages 1-200）、页码 <=0 或解析失败，一律返回 None 不锁定，绝不返回半截子集。
+    全部输入仅为题面文本。
     """
     if not isinstance(question, str) or not question.strip() or type(max_pages) is not int or max_pages < 1:
         return None

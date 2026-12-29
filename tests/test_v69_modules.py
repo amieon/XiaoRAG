@@ -71,13 +71,19 @@ def test_explicit_page_scope_is_full_clause_without_switch():
     assert explicit_page_scope("Models on pages 10–12 and page 14?") == [10, 11, 12, 14]
     assert explicit_page_scope("Models on pages 10, 11 and 12?") == [10, 11, 12]
     assert explicit_page_scope("Which items appear on pages 5, 7 and 9?") == [5, 7, 9]
+    # 完整消费的 or 表达式合法（10, 11 or 12 对应候选页全集 [10,11,12]，不丢页）；
     # 不安全/不完整表达式一律拒绝锁定（None），绝不返回半截子集
-    assert explicit_page_scope("Models on pages 10, 11 or 12?") is None
+    assert explicit_page_scope("Models on pages 10, 11 or 12?") == [10, 11, 12]
     assert explicit_page_scope("Models on pages 10, 12.5?") is None
     assert explicit_page_scope("Models on page 0?") is None
     assert explicit_page_scope("Summarize pages 1-200") is None
     assert explicit_page_scope("How many pages does the document have?") is None
-    assert explicit_page_scope("According to pages 10 and 11, ...") is None
+    assert explicit_page_scope("Starting from page 62, how many pages have figures?") is None
+    assert explicit_page_scope("According to pages 10 and 11, ...") == [10, 11]
+    # 英文数词前缀重叠回归守卫（fourteen 不能被截成 four）
+    assert explicit_page_scope("What is INF SERCRL LLP FAX No on page fourteen?") == [14]
+    assert explicit_page_scope("Models on page nineteen?") == [19]
+    assert explicit_page_scope("Models on page eighteen?") == [18]
     assert explicit_page_scope(None) is None
     with pytest.raises(TypeError):
         explicit_page_scope("Models on pages 10 and 11?", strict=True)
@@ -99,7 +105,9 @@ def test_service_scope_lock_default_full_clause():
     ctx = svc.build_task_context(_plan(), principals={"group:dev"}, question="What models on pages 10, 11, and 12?")
     assert ctx["expansion"]["enum_page_boost"]["scope_locked_pages"] == [10, 11, 12]
     ctx_or = svc.build_task_context(_plan(), principals={"group:dev"}, question="What models on pages 10, 11 or 12?")
-    assert "scope_locked_pages" not in ctx_or["expansion"]["enum_page_boost"]
+    assert ctx_or["expansion"]["enum_page_boost"]["scope_locked_pages"] == [10, 11, 12]
+    ctx_decimal = svc.build_task_context(_plan(), principals={"group:dev"}, question="What models on pages 10, 11, 12.5?")
+    assert "scope_locked_pages" not in ctx_decimal["expansion"]["enum_page_boost"]
 
 
 # ---------------------------------------------------------------------------

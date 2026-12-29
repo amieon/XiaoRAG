@@ -1012,9 +1012,48 @@ class AdaptiveChatEngine:
                     *parent_boost_view_ids,
                 ])),
             }
+        # 搜索范围局部锚点优先证据（编号章节/图表锚点、指定页内已检索行）：
+        # 1) 并入 priority_ids；2) 审稿 ready 时并入白名单并集（纯增量，不删审稿已点名证据），
+        #    解决 strict 模式下审稿窄白名单把锚点页漏掉的问题。若存在页码硬锁则先按锁定页过滤。
+        scope_priority_ids: list[str] = []
+        scope_append_only_ids: list[str] = []
+        for c in contexts:
+            exp = c.get("expansion") if isinstance(c, Mapping) else None
+            ss = exp.get("search_scope") if isinstance(exp, Mapping) else None
+            if isinstance(ss, Mapping):
+                for eid in (ss.get("priority_evidence_ids") or []):
+                    if not isinstance(eid, str) or not eid:
+                        continue
+                    if ss.get("append_only"):
+                        if eid not in scope_append_only_ids:
+                            scope_append_only_ids.append(eid)
+                    elif eid not in scope_priority_ids:
+                        scope_priority_ids.append(eid)
+        if scope_priority_ids and locked_from_pack:
+            scope_priority_ids = filter_evidence_ids_by_locked_pages(
+                scope_priority_ids, contexts, locked_from_pack,
+            )
+        if scope_append_only_ids and locked_from_pack:
+            scope_append_only_ids = filter_evidence_ids_by_locked_pages(
+                scope_append_only_ids, contexts, locked_from_pack,
+            )
+        if (
+            (scope_priority_ids or scope_append_only_ids) and isinstance(view_latest_review, Mapping)
+            and view_latest_review.get("status") == "ready"
+        ):
+            view_latest_review = {
+                **view_latest_review,
+                "answer_evidence_ids": list(dict.fromkeys([
+                    *(view_latest_review.get("answer_evidence_ids") or []),
+                    *scope_priority_ids[:24],
+                    *scope_append_only_ids[:16],
+                ])),
+            }
         merged_priority_ids = (
-            list(dict.fromkeys([*(hint_priority_ids or []), *ledger_view_priority]))
-            if (hint_priority_ids or ledger_view_priority) else None
+            list(dict.fromkeys([
+                *(hint_priority_ids or []), *ledger_view_priority, *scope_priority_ids[:24],
+            ]))
+            if (hint_priority_ids or ledger_view_priority or scope_priority_ids) else None
         )
         evidence_view, answer_only_ids, view_chars, vision_trace, filter_trace = build_reviewer_answer_view(
             order_enum_boost_contexts_for_view(contexts), view_chars=view_chars, latest_review=view_latest_review,
@@ -1362,6 +1401,18 @@ class AdaptiveChatEngine:
                     view_pack_by_key[(row["document_id"], row["page_numbers"][0])] = row
 
             target_keys: list[tuple[str, int]] = []
+            scope_image_keys: list[tuple[str, int]] = []
+            for c in contexts:
+                exp = c.get("expansion") if isinstance(c, Mapping) else None
+                ss = exp.get("search_scope") if isinstance(exp, Mapping) else None
+                if isinstance(ss, Mapping) and ss.get("attach_anchor_images"):
+                    for pk in (ss.get("pack_page_keys") or []):
+                        if (
+                            isinstance(pk, (list, tuple)) and len(pk) == 2
+                            and isinstance(pk[0], str) and type(pk[1]) is int
+                            and (pk[0], pk[1]) not in scope_image_keys
+                        ):
+                            scope_image_keys.append((pk[0], pk[1]))
             if scope_locked_pages:
                 for pg in merged_pages:
                     pk = pg.get("page_key") or []
@@ -1369,6 +1420,12 @@ class AdaptiveChatEngine:
                         key = (pk[0], pk[1])
                         if key not in target_keys:
                             target_keys.append(key)
+                    if len(target_keys) >= max_img_pages:
+                        break
+            elif scope_image_keys:
+                for key in scope_image_keys:
+                    if key not in target_keys:
+                        target_keys.append(key)
                     if len(target_keys) >= max_img_pages:
                         break
             elif visual_figure_question(question):
@@ -1482,6 +1539,17 @@ class AdaptiveChatEngine:
                 ledger_answer_instruction
                 + build_v68_pending_candidates_instruction(ledger_intent, ledger_store, contexts)
             )
+        scope_instruction_parts: list[str] = []
+        for c in contexts:
+            exp = c.get("expansion") if isinstance(c, Mapping) else None
+            ss = exp.get("search_scope") if isinstance(exp, Mapping) else None
+            if isinstance(ss, Mapping) and isinstance(ss.get("instruction"), str) and ss["instruction"].strip():
+                if ss["instruction"] not in scope_instruction_parts:
+                    scope_instruction_parts.append(ss["instruction"])
+        if scope_instruction_parts:
+            ledger_answer_instruction = (
+                (ledger_answer_instruction + "\n") if ledger_answer_instruction else ""
+            ) + "\n".join(scope_instruction_parts)
         last_answer_images: list[Mapping[str, Any]] = list(answer_options.get("images") or [])
         try:
             first_answer_kwargs = {

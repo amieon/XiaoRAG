@@ -27,6 +27,9 @@ from .page_hints import (
 )
 from .ledger import ledger_question_intent
 from .planning import validate_query_plan
+from .search_scope import (
+    detect_search_scope, locate_figure_table_anchors, locate_section_anchors,
+)
 
 
 TASK_CONTEXT_SCHEMA = "task-context.v1"
@@ -331,6 +334,7 @@ class EvidenceTaskService:
         self._enum_vec_norm_cache: dict[str, tuple[dict[str, int], Any, dict[str, list[str]]]] = {}
         self._sibling_cache: dict[str, dict[str, list[str]]] = {}
         self._inventory_cache: dict[str, set[str]] = {}
+        self._scope_doc_units_cache: dict[str, dict[str, list[dict[str, Any]]]] = {}
 
     @staticmethod
     def _normalize_sessions(session, evidence_source: str) -> dict[str, Any]:
@@ -1538,22 +1542,276 @@ class EvidenceTaskService:
             plan, groups, states, decisions, principals=caller,
             original_question=question, enum_boost=enum_boost_active,
         )
+        question_for_scope = (
+            question if isinstance(question, str) and question.strip() else str(plan.get("query") or "")
+        )
+        self._apply_search_scope_to_context(
+            ctx, plan, groups, states, caller, question_for_scope,
+        )
+        return ctx
+
+    def _doc_main_units(self, source: str, doc_id: str) -> list[dict[str, Any]]:
+        """按文档缓存 retrieval-unit.v1 主知识单元列表（纯内存只读，供章节/图表锚点定位复用）。"""
+        by_doc = self._scope_doc_units_cache.get(source)
+        if by_doc is None:
+            by_doc = {}
+            session = self.sessions.get(source)
+            catalog = getattr(session, "units_by_id", {}) if session is not None else {}
+            for u in catalog.values():
+                if not isinstance(u, dict) or u.get("schema_version") != "retrieval-unit.v1":
+                    continue
+                d = u.get("document_id")
+                if isinstance(d, str) and d:
+                    by_doc.setdefault(d, []).append(u)
+            self._scope_doc_units_cache[source] = by_doc
+        return by_doc.get(doc_id, [])
+
+    def _apply_search_scope_to_context(
+        self, ctx: dict[str, Any], plan: Mapping[str, Any],
+        groups: Sequence[Mapping[str, Any]], states: Mapping[str, Mapping[str, Any]],
+        caller: set[str], question: str,
+    ) -> None:
+        """内建搜索范围交付层（无开关、0 额外 LLM、只读题面）：
+
+        global/local/list 锚点题保持 v6.8 原有检索与整页包逻辑；只对 specific 非 list 题做
+        局部锚点软优先 / 局部整页包（不硬删非锚点页基线行），无法定位锚点时回退基线。
+        """
+        scope_info = detect_search_scope(question)
+        scope = scope_info["scope"]
+        kind = scope_info["kind"]
+
         enum_page_active = bool(
             self.enum_page_boost
             and caller
             and ctx.get("status") != "forbidden"
-            and enum_page_question_intent(
-                question if isinstance(question, str) and question.strip() else str(plan.get("query") or "")
-            ) is not None
+            and enum_page_question_intent(question) is not None
         )
-        if enum_page_active:
-            payload = self._build_enum_page_payload(
-                plan, groups, states, caller,
-                question=question if isinstance(question, str) else str(plan.get("query") or ""),
+
+        def run_baseline_enum_page() -> None:
+            if enum_page_active:
+                payload = self._build_enum_page_payload(
+                    plan, groups, states, caller, question=question,
+                )
+                if payload["pages"]:
+                    ctx.setdefault("expansion", {})["enum_page_boost"] = payload
+
+        # 1) global：零改动（不写 trace、不改视图与提示词）
+        if scope == "global":
+            run_baseline_enum_page()
+            return
+
+        # 2) local（无编号容器/描述性指代）：只写观测 trace，检索/装填/提示全保持基线
+        if scope == "local":
+            run_baseline_enum_page()
+            ctx.setdefault("expansion", {})["search_scope"] = {
+                "scope": scope, "kind": kind, "action": "keep_baseline",
+                "scope_note": scope_info["scope_note"],
+            }
+            return
+
+        # 3) specific + 显式页码
+        if kind == "page_range":
+            if enum_page_question_intent(question) == "list":
+                run_baseline_enum_page()
+                ctx.setdefault("expansion", {})["search_scope"] = {
+                    "scope": scope, "kind": kind, "action": "baseline_list_page_lock",
+                    "pages": list(scope_info["pages"]), "scope_note": scope_info["scope_note"],
+                }
+                return
+            # 页码只是用来定位图/表/地图等载体（如 "map on Page 3 ... population"）时：
+            # 数据可能在其它页，绝不做范围提醒或视图重排，100% 保持基线输入。
+            if re.search(
+                r"\b(?:map|figure|fig\.|table|chart|photo|image|picture|diagram|graph)s?\s+(?:on|in|at)\s+pages?\b",
+                question, re.IGNORECASE,
+            ):
+                run_baseline_enum_page()
+                ctx.setdefault("expansion", {})["search_scope"] = {
+                    "scope": scope, "kind": kind, "action": "keep_baseline_object_locator_page",
+                    "pages": list(scope_info["pages"]), "scope_note": scope_info["scope_note"],
+                }
+                return
+            # count / 普通题：不开 40k 整页包、不硬删行、不插队挤掉基线视图行；
+            # 只在审稿 ready 时把遗漏的目标页行 append-only 补到点名行之后，并给软提醒。
+            offsets = self.page_number_offsets.get("knowledge_units", {})
+            doc_ids = [d for d in (plan.get("document_ids") or []) if isinstance(d, str)]
+            if not doc_ids:
+                doc_ids = sorted({
+                    r["document_id"] for r in (ctx.get("evidence") or [])
+                    if isinstance(r, Mapping) and isinstance(r.get("document_id"), str)
+                })
+            target_phys_pages: set[int] = set()
+            for p in scope_info["pages"]:
+                if not doc_ids:
+                    target_phys_pages.add(p)
+                for d in doc_ids:
+                    off = offsets.get(d, 0)
+                    phys = p - (off if type(off) is int else 0)
+                    if phys >= 1:
+                        target_phys_pages.add(phys)
+            priority_ids: list[str] = []
+            for row in (ctx.get("evidence") or []):
+                if not isinstance(row, Mapping):
+                    continue
+                pns = {pn for pn in (row.get("page_numbers") or []) if type(pn) is int}
+                eid = row.get("evidence_id")
+                if pns & target_phys_pages and isinstance(eid, str) and eid not in priority_ids:
+                    priority_ids.append(eid)
+                if len(priority_ids) >= 16:
+                    break
+            instruction = (
+                "页码线索提醒：题面提到了页码（" + str(scope_info["scope_note"]) + "）。"
+                "若本题是统计/列举这些页上的内容，请重点核对页脚/页眉标注对应页码的原文"
+                "（注意印刷页码与 PDF 物理页序可能有偏移），避免把其他页的同类项误算进来；"
+                "若题目还需要结合其他页的相关说明才能完整作答，可正常参考其他页证据，不要仅因跨页就拒答。"
             )
-            if payload["pages"]:
+            ctx.setdefault("expansion", {})["search_scope"] = {
+                "scope": scope, "kind": kind, "action": "page_range_soft_priority",
+                "pages": list(scope_info["pages"]), "scope_note": scope_info["scope_note"],
+                "priority_evidence_ids": priority_ids, "append_only": True,
+                "instruction": instruction,
+            }
+            return
+
+        # 4) specific + 编号章节/图表：list 保持基线全局枚举包；非 list 做锚点单元注入与局部整页包
+        if kind not in ("section_unit", "figure_table"):
+            run_baseline_enum_page()
+            return
+        if enum_page_question_intent(question) == "list" or not caller or ctx.get("status") == "forbidden":
+            run_baseline_enum_page()
+            ctx.setdefault("expansion", {})["search_scope"] = {
+                "scope": scope, "kind": kind, "action": "keep_baseline_list_pack",
+                "scope_note": scope_info["scope_note"],
+            }
+            return
+
+        source = "knowledge_units"
+        session = self.sessions.get(source)
+        catalog = getattr(session, "units_by_id", {}) if session is not None else {}
+        if not catalog:
+            run_baseline_enum_page()
+            return
+
+        group_allowed: list[set[str]] = [
+            self._eligible_ids(plan, g, caller, source, scoped=False) for g in groups
+        ]
+        union_allowed: set[str] = set().union(*group_allowed) if group_allowed else set()
+        doc_ids = sorted({
+            str(catalog[u]["document_id"])
+            for u in union_allowed
+            if u in catalog and isinstance(catalog[u].get("document_id"), str) and catalog[u]["document_id"]
+        })
+
+        ordered_uids: list[str] = []
+        if scope_info["section_anchors"]:
+            for d in doc_ids:
+                loc = locate_section_anchors(self._doc_main_units(source, d), scope_info["section_anchors"])
+                for uid in loc["unit_ids"]:
+                    if uid not in ordered_uids:
+                        ordered_uids.append(uid)
+        if scope_info["figure_anchors"]:
+            for d in doc_ids:
+                loc = locate_figure_table_anchors(self._doc_main_units(source, d), scope_info["figure_anchors"])
+                for uid in loc["unit_ids"]:
+                    if uid not in ordered_uids:
+                        ordered_uids.append(uid)
+
+        pair_set: set[tuple[str, int]] = set()
+        for uid in ordered_uids:
+            rec = catalog.get(uid)
+            if not isinstance(rec, Mapping):
+                continue
+            d = rec.get("document_id")
+            if not isinstance(d, str):
+                continue
+            for p in (rec.get("page_numbers") or []):
+                if type(p) is int and p > 0:
+                    pair_set.add((d, p))
+        anchor_pairs = sorted(pair_set)
+
+        if not ordered_uids or not anchor_pairs:
+            run_baseline_enum_page()
+            ctx.setdefault("expansion", {})["search_scope"] = {
+                "scope": scope, "kind": kind, "action": "fallback_baseline_anchor_unresolved",
+                "fallback_reason": "anchor_not_found", "scope_note": scope_info["scope_note"],
+            }
+            return
+
+        # 锚点单元软优先：已检索到的先排，未检索到且过权限/质量门禁的注入上下文（总数上限 24）
+        anchor_uid_set = set(ordered_uids)
+        existing_uids: set[str] = set()
+        priority_eids: list[str] = []
+        rows_out: list[Any] = list(ctx.get("evidence") or [])
+        for row in rows_out:
+            if isinstance(row, Mapping) and row.get("unit_id") in anchor_uid_set:
+                existing_uids.add(row.get("unit_id"))
+                eid = row.get("evidence_id")
+                if isinstance(eid, str) and eid not in priority_eids:
+                    priority_eids.append(eid)
+
+        injected_count = 0
+        for rank, uid in enumerate(ordered_uids, 1):
+            if len(priority_eids) >= 24:
+                break
+            if uid in existing_uids or uid not in union_allowed:
+                continue
+            row, rejection = self._accept({"unit_id": uid}, union_allowed, source)
+            if rejection is not None or row is None:
+                continue
+            ret = dict(row.get("retrieval") or {})
+            ret.update({"mode": "scope_anchor_inject", "rank": rank})
+            row["retrieval"] = ret
+            existing_uids.add(uid)
+            rows_out.append(row)
+            self._last_accepted_evidence[row["evidence_id"]] = row
+            if row["evidence_id"] not in priority_eids:
+                priority_eids.append(row["evidence_id"])
+            injected_count += 1
+        if injected_count:
+            ctx["evidence"] = rows_out
+
+        action = "anchor_soft_priority_only"
+        fallback_reason: str | None = None
+        attach_images = False
+        pack_page_keys: list[list[Any]] = []
+        if len(anchor_pairs) <= 8 and self.enum_page_boost:
+            payload = self._build_enum_page_payload(
+                plan, groups, states, caller, question=question, restrict_pages=anchor_pairs,
+            )
+            if payload.get("pages"):
                 ctx.setdefault("expansion", {})["enum_page_boost"] = payload
-        return ctx
+                action = "local_anchor_page_pack"
+                pack_page_keys = [list(pg["page_key"]) for pg in payload["pages"][:4] if pg.get("page_key")]
+                attach_images = (kind == "figure_table")
+            else:
+                fallback_reason = "local_page_pack_empty"
+        else:
+            fallback_reason = "anchor_pages_exceed_8"
+
+        if kind == "section_unit":
+            instruction = (
+                "范围限定提醒：本题只问指定章节/单元（" + str(scope_info["scope_note"]) + "）内的内容。"
+                "已优先放入该章节对应页及锚点证据；请只统计/依据该指定章节范围内的条目作答，"
+                "不要把其他章节（Unit/Section/Chapter）或相邻页中属于其他章节的同类条目混进来。"
+            )
+        else:
+            instruction = (
+                "范围限定提醒：本题只问指定图表（" + str(scope_info["scope_note"]) + "）本身的内容。"
+                "已优先放入该图表所在页及对应原图；请只针对该图表内的元素统计/作答，"
+                "不要把正文其他插图、相邻图表或整页其他部分的对象算入。"
+            )
+
+        ctx.setdefault("expansion", {})["search_scope"] = {
+            "scope": scope, "kind": kind, "action": action,
+            "scope_note": scope_info["scope_note"],
+            "anchor_unit_count": len(ordered_uids),
+            "injected_unit_count": injected_count,
+            "anchor_pages": sorted({p for (_, p) in anchor_pairs}),
+            "priority_evidence_ids": priority_eids[:24],
+            "attach_anchor_images": attach_images,
+            "pack_page_keys": pack_page_keys,
+            "fallback_reason": fallback_reason,
+            "instruction": instruction,
+        }
 
     def _enum_knn_unit_ids(
         self, source: str, doc_id: str, seed_unit_ids: Sequence[str], limit: int = 240,
@@ -1605,6 +1863,7 @@ class EvidenceTaskService:
         self, plan: Mapping[str, Any], groups: Sequence[Mapping[str, Any]],
         states: Mapping[str, Mapping[str, Any]], caller: set[str],
         question: str = "",
+        *, restrict_pages: Sequence[tuple[str, int]] | None = None,
     ) -> dict[str, Any]:
         """为枚举意图题准备整页装填的页序与候选 evidence 行（全部过权限/质量/文档门禁）。"""
         source = "knowledge_units"
@@ -1715,6 +1974,19 @@ class EvidenceTaskService:
                 ordered_pages = locked_pairs[: self.enum_page_max_pages]
                 if len(scope_locked_pages) > len(ordered_pages):
                     scope_locked_pages = [pn for (_, pn) in ordered_pages]
+
+        if restrict_pages is not None:
+            # 局部锚点页整页包：只取指定锚点页，但刻意不写 scope_locked_pages 硬锁字段，
+            # 让 chat.py 的 build_enum_page_view 先原子装入锚点整页，再用剩余预算保留基线视图证据。
+            scope_locked_pages = []
+            ordered_pages = []
+            for key in restrict_pages:
+                if isinstance(key, (list, tuple)) and len(key) == 2:
+                    pair = (str(key[0]), int(key[1]))
+                    if pair not in ordered_pages:
+                        ordered_pages.append(pair)
+                if len(ordered_pages) >= self.enum_page_max_pages:
+                    break
 
         pages_out: list[dict[str, Any]] = []
         all_rows_by_id: dict[str, dict[str, Any]] = {}
