@@ -1,4 +1,4 @@
-"""v6.9 内建修复与精简序列化单测（全部内建于默认代码路径，无 v6.9 开关参数；纯本地 0 API）。"""
+"""页码严格解析与范围守卫内建单测（无开关参数；回答视图统一走完整 title_path 的 model_evidence_row；纯本地 0 API）。"""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -17,11 +17,10 @@ from online.answering import ANSWER_SYSTEM_PROMPT, EvidenceAnswerer
 from online.context_views import (
     _candidate_row, build_reviewer_answer_view, evidence_prompt_view,
     filter_evidence_ids_by_locked_pages, filter_view_rows_to_locked_pages,
-    model_answer_evidence_row, model_answer_evidence_view, model_evidence_view,
+    model_evidence_row, model_evidence_view,
 )
 from online.page_labels import (
-    apply_footer_page_labels_to_view, build_footer_page_label_index,
-    build_header_fallback_labels, explicit_page_scope,
+    apply_footer_page_labels_to_view, build_footer_page_label_index, explicit_page_scope,
 )
 import run_v69_eval as v69_script  # noqa: E402
 
@@ -104,10 +103,10 @@ def test_service_scope_lock_default_full_clause():
 
 
 # ---------------------------------------------------------------------------
-# 2. 内建：页脚只清非正估算 + 页眉一致性回退直接并入 build_footer_page_label_index
+# 2. 页脚真实标签回填：无页脚标签时一律清除线性估算（不把估算页码喂给模型），不做页眉猜测补齐
 # ---------------------------------------------------------------------------
 
-def test_footer_default_keeps_positive_clears_nonpositive():
+def test_footer_clears_all_unverified_estimates_and_writes_real_labels():
     view = {"evidence": [
         {"evidence_id": "a", "document_id": "d", "page_numbers": [5], "printed_page_numbers": [4]},
         {"evidence_id": "b", "document_id": "d", "page_numbers": [2], "printed_page_numbers": [-6]},
@@ -117,31 +116,22 @@ def test_footer_default_keeps_positive_clears_nonpositive():
     labels = {"d2": {4: "iii"}}
     out, st = apply_footer_page_labels_to_view(view, labels)
     by_id = {r["evidence_id"]: r for r in out["evidence"]}
-    assert by_id["a"]["printed_page_numbers"] == [4]
+    assert "printed_page_numbers" not in by_id["a"]
     assert "printed_page_numbers" not in by_id["b"]
     assert "printed_page_numbers" not in by_id["c"]
     assert by_id["e"]["printed_page_numbers"] == ["iii"]
-    assert st == {"updated_rows": 1, "cleared_estimated_rows": 2}
+    assert st == {"updated_rows": 1, "cleared_estimated_rows": 3}
 
 
-def _header_page(pn: int, header_text: str | None) -> dict:
-    blocks = []
-    if header_text is not None:
-        blocks.append({"block_type": "number", "bbox": [10, 10, 40, 28], "text": header_text})
-    blocks.append({"block_type": "footer", "bbox": [10, 950, 100, 965], "text": "www.example.org"})
-    return {"page_no": pn, "width": 800, "height": 1000, "blocks": blocks}
-
-
-def test_header_fallback_builtin_in_label_index(tmp_path: Path):
-    pages = [_header_page(pn, str(pn - 1)) for pn in range(1, 11)]
-    out = build_header_fallback_labels(pages, {})
-    assert len(out) == 9 and 1 not in out and out[2] == "1" and out[10] == "9"
-    assert 3 not in build_header_fallback_labels(pages, {3: "custom"})
-    assert build_header_fallback_labels(pages[:4], {}) == {}
-    bad_pages = [_header_page(pn, txt) for pn, txt in zip(range(1, 11), ["5", "99", "3", "88", "2", "77", "9", "66", "1", "55"])]
-    assert build_header_fallback_labels(bad_pages, {}) == {}
-    assert build_header_fallback_labels(pages, {2: "50", 3: "60", 4: "70"}) == {}
-
+def test_footer_label_index_does_not_guess_from_page_headers(tmp_path: Path):
+    # 页眉区有纯数字但页脚无页码：不得用页眉数字猜标签
+    pages = [
+        {
+            "page_no": pn, "width": 800, "height": 1000,
+            "blocks": [{"block_type": "number", "bbox": [10, 10, 40, 28], "text": str(pn - 1)}],
+        }
+        for pn in range(1, 11)
+    ]
     sub = tmp_path / "parsed"
     doc_dir = sub / "docA"
     (doc_dir / "results").mkdir(parents=True)
@@ -149,9 +139,7 @@ def test_header_fallback_builtin_in_label_index(tmp_path: Path):
     (doc_dir / "results" / "document.json").write_text(
         json.dumps({"document_id": "docA", "pages": pages}), encoding="utf-8",
     )
-    # 无参数默认即包含页眉一致性回退
-    idx_default = build_footer_page_label_index(sub, ["docA"])
-    assert idx_default["docA"][2] == "1" and idx_default["docA"][10] == "9"
+    assert build_footer_page_label_index(sub, ["docA"]) == {}
 
 
 # ---------------------------------------------------------------------------
@@ -181,7 +169,7 @@ def test_scope_filter_helpers():
 
 
 # ---------------------------------------------------------------------------
-# 4. 内建：回答器精简 JSON 固定序列化 + 装填计费同源 + 审稿器格式不变
+# 4. 回答器视图统一走 model_evidence_row（保留完整 title_path）+ 计费发送同源 + 提示词不变
 # ---------------------------------------------------------------------------
 
 def _rich_ctx() -> list[dict]:
@@ -208,17 +196,16 @@ def _rich_ctx() -> list[dict]:
     return [{"evidence_source": "knowledge_units", "evidence": rows}]
 
 
-def test_model_answer_evidence_row_fields_and_billing_match():
+def test_model_evidence_row_keeps_full_title_path_and_billing_matches():
     ctx = _rich_ctx()
     cand = _candidate_row(ctx[0]["evidence"][0], page_offset=-1)
-    m = model_answer_evidence_row(cand)
+    m = model_evidence_row(cand)
     assert m["evidence_id"] == "ev_0" and m["text"] == "item 0 value"
     assert m["page_numbers"] == [10] and m["printed_page_numbers"] == [9]
-    assert m["title"] == "1 Subsection Detailed Analysis of Results"[:60]
-    for banned in ("title_path", "retrieval_mode", "full_scan_kind"):
-        assert banned not in m
+    assert m["title_path"] == ["Chapter Four: Experimental Evaluation of Methods", "1 Subsection Detailed Analysis of Results"]
+    assert "title" not in m
 
-    tr_m = model_answer_evidence_row(_candidate_row(ctx[0]["evidence"][-1], page_offset=None))
+    tr_m = model_evidence_row(_candidate_row(ctx[0]["evidence"][-1], page_offset=None))
     assert tr_m["text"] == "Model：GPT" and tr_m["row_index"] == 2 and tr_m["table_row_count"] == 9
 
     many_rows = []
@@ -228,22 +215,17 @@ def test_model_answer_evidence_row_fields_and_billing_match():
         r["body_text"] = f"row {i} content text. " * 8
         many_rows.append(r)
     bulk_ctx = [{"evidence_source": "knowledge_units", "evidence": many_rows}]
-    std_view = evidence_prompt_view(bulk_ctx, max_chars=10000, pool_mode="content_first")
-    ans_view = evidence_prompt_view(bulk_ctx, max_chars=10000, pool_mode="content_first", for_answer=True)
+    view = evidence_prompt_view(bulk_ctx, max_chars=10000, pool_mode="content_first")
     expected_used = sum(
-        len(json.dumps(model_answer_evidence_row(r), ensure_ascii=False)) + 2
-        for r in ans_view["evidence"]
+        len(json.dumps(model_evidence_row(r), ensure_ascii=False)) + 2
+        for r in view["evidence"]
     )
-    assert ans_view["used_chars"] == expected_used
-    assert len(ans_view["evidence"]) > len(std_view["evidence"])
-    view_payload = model_answer_evidence_view(ans_view)
-    assert all("title_path" not in r for r in view_payload["evidence"])
-    # 审稿器序列化保持原格式（仍保留 title_path）
-    reviewer_payload = model_evidence_view(ans_view)
-    assert "title_path" in reviewer_payload["evidence"][0]
+    assert view["used_chars"] == expected_used
+    view_payload = model_evidence_view(view)
+    assert all("title_path" in r for r in view_payload["evidence"])
 
 
-def test_build_reviewer_answer_view_uses_answer_billing_and_no_fill_trace():
+def test_build_reviewer_answer_view_uses_same_billing_and_no_fill_trace():
     ctx = _rich_ctx()
     kw = dict(
         view_chars=20000, latest_review={"status": "ready", "answer_evidence_ids": ["ev_0", "ev_1"]},
@@ -252,14 +234,14 @@ def test_build_reviewer_answer_view_uses_answer_billing_and_no_fill_trace():
     )
     ev, *_rest, ft = build_reviewer_answer_view(ctx, **kw)
     expected_used = sum(
-        len(json.dumps(model_answer_evidence_row(r), ensure_ascii=False)) + 2
+        len(json.dumps(model_evidence_row(r), ensure_ascii=False)) + 2
         for r in ev["evidence"]
     )
     assert ev["used_chars"] == expected_used
     assert "ready_page_fill" not in ft
 
 
-def test_evidence_answerer_always_sends_compact_json_with_prompt_unchanged(monkeypatch):
+def test_evidence_answerer_sends_full_title_path_with_prompt_unchanged(monkeypatch):
     captured = []
 
     def fake_complete_json(client, *, system_prompt, payload, validator, **kwargs):
@@ -278,8 +260,11 @@ def test_evidence_answerer_always_sends_compact_json_with_prompt_unchanged(monke
     (sys_p, pay) = captured[0]
     assert sys_p == ANSWER_SYSTEM_PROMPT
     row0 = pay["evidence"]["evidence"][0]
-    assert "title" in row0 and "title_path" not in row0
-    assert "retrieval_mode" not in row0 and "full_scan_kind" not in row0
+    assert row0["title_path"] == [
+        "Chapter Four: Experimental Evaluation of Methods",
+        "1 Subsection Detailed Analysis of Results",
+    ]
+    assert "title" not in row0
 
 
 # ---------------------------------------------------------------------------

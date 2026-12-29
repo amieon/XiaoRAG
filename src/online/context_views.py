@@ -176,11 +176,6 @@ def _candidate_row(row: Mapping[str, Any], page_offset: int | None = None) -> di
     return candidate
 
 
-def _evidence_row_billing_cost(candidate: Mapping[str, Any], for_answer: bool) -> int:
-    row_model = model_answer_evidence_row(candidate) if for_answer else model_evidence_row(candidate)
-    return len(json.dumps(row_model, ensure_ascii=False)) + 2
-
-
 def evidence_prompt_view(
     contexts: Sequence[Mapping[str, Any]], *, max_chars: int,
     only_ids: Iterable[str] | None = None, priority_ids: Iterable[str] | None = None,
@@ -188,12 +183,9 @@ def evidence_prompt_view(
     asset_card_char_ratio: float = 0.25,
     page_offsets: Mapping[str, int] | None = None,
     protect_full_scan_inventory: bool = False,
-    for_answer: bool = False,
 ) -> dict[str, Any]:
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError("evidence_view_max_chars_must_be_positive_integer")
-    if not isinstance(for_answer, bool):
-        raise ValueError("evidence_view_for_answer_must_be_bool")
     _validate_pool_options(pool_mode, asset_card_max_items, asset_card_char_ratio, protect_full_scan_inventory)
     if only_ids is None:
         wanted: set[str] | None = None
@@ -256,7 +248,7 @@ def evidence_prompt_view(
         )
         candidate = _candidate_row(row, page_offset=offset)
         # 真实预算记账：按最终发给模型的紧凑 JSON 字符数（含键名、标点与转义）计费。
-        cost = _evidence_row_billing_cost(candidate, for_answer)
+        cost = len(json.dumps(model_evidence_row(candidate), ensure_ascii=False)) + 2
         if used + cost > char_limit:
             omitted.add(evidence_id)
             return False
@@ -347,7 +339,7 @@ def evidence_prompt_view(
                     continue
                 offset = page_offsets.get(r.get("document_id")) if isinstance(page_offsets, Mapping) else None
                 cand = _candidate_row(r, page_offset=offset)
-                cost = _evidence_row_billing_cost(cand, for_answer)
+                cost = len(json.dumps(model_evidence_row(cand), ensure_ascii=False)) + 2
                 if inv_used + cost > inv_budget:
                     continue
                 if try_add(r, max_chars):
@@ -546,17 +538,14 @@ def build_enum_page_view(
     preserve_ids: Sequence[str] = (),
     extra_keep_ids: Sequence[str] = (),
     page_offsets: Mapping[str, int] | None = None,
-    for_answer: bool = False,
 ) -> dict[str, Any]:
     """枚举题页级原子装填视图：preserve 视觉资产行后，按页序整页装入，装不下整页则跳过试下一页。
 
     支持按 evidence_ids（整页合成行）或 unit_ids（块行）指定每页成员；剩余预算再用 extra_keep_ids 兜底基线行。
-    计费方式与 evidence_prompt_view 完全一致（紧凑 JSON 字符数；for_answer=True 时按回答器精简行计费）。
+    计费方式与 evidence_prompt_view 完全一致（紧凑 JSON 字符数）。
     """
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError("enum_page_view_max_chars_invalid")
-    if not isinstance(for_answer, bool):
-        raise ValueError("enum_page_view_for_answer_must_be_bool")
     row_by_unit: dict[str, Mapping[str, Any]] = {}
     row_by_id: dict[str, Mapping[str, Any]] = {}
     for context in contexts:
@@ -577,7 +566,7 @@ def build_enum_page_view(
     def cost_of(row: Mapping[str, Any]) -> int:
         offset = page_offsets.get(row.get("document_id")) if isinstance(page_offsets, Mapping) else None
         candidate = _candidate_row(row, page_offset=offset)
-        return _evidence_row_billing_cost(candidate, for_answer)
+        return len(json.dumps(model_evidence_row(candidate), ensure_ascii=False)) + 2
 
     def store(row: Mapping[str, Any]) -> None:
         nonlocal used
@@ -699,44 +688,6 @@ def model_evidence_view(view: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-_ANSWER_COMPACT_TITLE_MAX_CHARS = 60
-
-
-def model_answer_evidence_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    """回答器专用精简模型行：用于最终回答器视图的装填计费与实际发送。
-
-    - 完整保留 ANSWER_SYSTEM_PROMPT 明确引用的字段（evidence_id、record_type、非默认 evidence_origin、
-      text、row_index、table_row_count）以及页码定位字段（page_numbers、printed_page_numbers）；
-    - title_path 多级数组压成末级标题 title（截断 60 字符），去掉审稿专用的 retrieval_mode / full_scan_kind；
-    - 审稿器视图仍走 model_evidence_row，完全不受影响；table_row 的 cells 仍经 model_evidence_row 渲染。
-    """
-    m = model_evidence_row(row)
-    out: dict[str, Any] = {"evidence_id": m.get("evidence_id")}
-    for k in (
-        "record_type", "evidence_origin", "row_index", "table_row_count",
-        "text", "page_numbers", "printed_page_numbers",
-    ):
-        if k in m:
-            out[k] = m[k]
-    tp = m.get("title_path")
-    if isinstance(tp, list) and tp and isinstance(tp[-1], str) and tp[-1].strip():
-        out["title"] = tp[-1].strip()[:_ANSWER_COMPACT_TITLE_MAX_CHARS]
-    return out
-
-
-def model_answer_evidence_view(view: Mapping[str, Any]) -> dict[str, Any]:
-    """回答器视图的标准序列化：与 model_answer_evidence_row 计费严格同源（审稿器仍用 model_evidence_view）。"""
-    return {
-        "evidence_source": view.get("evidence_source", "knowledge_units"),
-        "evidence": [
-            model_answer_evidence_row(row) for row in (view.get("evidence") or [])
-            if isinstance(row, Mapping)
-        ],
-        "conflicts": deepcopy(view.get("conflicts") or []),
-        "conflict_policy": view.get("conflict_policy", "retain_all_values_no_silent_selection"),
-    }
-
-
 def filter_evidence_ids_by_locked_pages(
     evidence_ids: Iterable[str], contexts: Sequence[Mapping[str, Any]],
     locked_pages: Iterable[int] | None,
@@ -834,7 +785,6 @@ def build_reviewer_answer_view(
         "asset_card_char_ratio": asset_card_char_ratio,
         "page_offsets": page_offsets,
         "protect_full_scan_inventory": protect_full_scan_inventory,
-        "for_answer": True,  # 本函数产物只交给回答器：装填计费按回答器紧凑行计
     }
     # 额外优先证据（如题面显式页范围内的资产卡片）：排在点名与 Final Open 之后，
     # 进入 priority 集合从而豁免非点名卡片按文本去重与条数上限，但仍受 only_ids 白名单约束。

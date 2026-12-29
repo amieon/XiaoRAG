@@ -458,7 +458,7 @@ class AdaptiveChatEngine:
             return evidence_view
         extra_view = evidence_prompt_view(
             contexts, max_chars=10**9, only_ids=missing, priority_ids=missing,
-            for_answer=True, **self._pool_kwargs(),
+            **self._pool_kwargs(),
         )
         extra_rows = extra_view.get("evidence") or []
         new_evidence = [*extra_rows, *(evidence_view.get("evidence") or [])]
@@ -1105,7 +1105,6 @@ class AdaptiveChatEngine:
                 preserve_ids=preserve_ids,
                 extra_keep_ids=_view_evidence_ids(evidence_view),
                 page_offsets=self._page_offsets(),
-                for_answer=True,
             )
             if enum_view["evidence"]:
                 evidence_view = enum_view
@@ -1264,8 +1263,7 @@ class AdaptiveChatEngine:
                 rebuilt_view = evidence_prompt_view(
                     view_ctx_for_imgs,
                     max_chars=view_chars, only_ids=next_only_ids,
-                    priority_ids=next_priority_ids,
-                    for_answer=True, **self._pool_kwargs(),
+                    priority_ids=next_priority_ids, **self._pool_kwargs(),
                 )
                 rebuilt_view.update(extra_fields)
                 rebuilt_view = self._ensure_image_evidence_in_view(
@@ -1524,8 +1522,7 @@ class AdaptiveChatEngine:
                 )
                 evidence_view = evidence_prompt_view(
                     contexts, max_chars=retry_view_chars, only_ids=retry_only_ids,
-                    priority_ids=retry_priority_ids,
-                    for_answer=True, **self._pool_kwargs(),
+                    priority_ids=retry_priority_ids, **self._pool_kwargs(),
                 )
                 retry_visible_ids = {
                     row["evidence_id"] for row in evidence_view["evidence"]

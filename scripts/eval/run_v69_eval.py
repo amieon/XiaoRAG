@@ -1,12 +1,12 @@
-"""v6.9 验证跑批：内建 bug 修复 + 页眉回退 + 回答器精简 JSON（全部直接内建于代码，无额外开关参数）。
+"""干净基线验证跑批：恢复 v6.8 回答视图口径 + 页码严格解析/范围守卫（无开关参数）。
 
-v6.9 相对 v6.8 的差异全部固化在默认代码路径中：
-- 显式页码子句完整解析（修复 "10, 11, and 12" 只锁前两页的问题），并在账本/整页视图阶段做范围守卫；
-- 页脚页码只清除非正（<=0）的垃圾估算，保留正常正数估算；缺少页脚标签的文档自动用一致性页眉数字补齐；
-- 发给回答器的证据行固定使用精简 JSON（title_path 压缩为末级 title），装填计费与发送格式严格同源；
-- 审稿器视图序列化与 ANSWER_SYSTEM_PROMPT 等提示词红线完全不变。
+当前默认代码路径口径（精简 JSON、估算页码保留与页眉回退已按复盘结论移除）：
+- 显式页码子句完整解析（修复 "10, 11, and 12" 只锁前两页的问题；实测全库检索差异为 0），并保留范围守卫；
+- 页脚页码只写真实页脚标签，无真实标签的行清除全部线性估算（不给模型未核实估算页码）；
+- 回答器与审稿器统一使用 model_evidence_row / model_evidence_view，完整保留章节树 title_path，计费与发送同源；
+- ANSWER_SYSTEM_PROMPT 等提示词常量完全不变。
 
-默认与已落盘的 v6.8（holdout-v68-p0）同 scope 配对对比，基线已出分则 0 API 复用。
+默认输出目录为 holdout-v68view-restored（与旧 v6.9 精简 JSON 目录隔离），并与 v6.8（holdout-v68-p0）配对对比。
 """
 from __future__ import annotations
 
@@ -37,11 +37,14 @@ def build_v69_run_args(
     model: str = "deepseek-flash", base_url: str = "https://api.deepseek.com/v1",
     enum_page_view_chars: int = 40000, enum_page_max_pages: int = 80,
     v68_image_max_pages: int = 10, reviewer_disable_thinking: bool = False,
+    dense_weight: float | None = None,
 ) -> list[str]:
     extra_args: list[str] = []
     for flag in V68_BASE_FLAGS:
         extra_args.extend([flag, "on"])
     extra_args.extend(["--v68-image-max-pages", str(v68_image_max_pages)])
+    if dense_weight is not None:
+        extra_args.extend(["--dense-weight", str(dense_weight)])
     run_args = hrun.build_holdout_run_args(
         tasks=tasks, task_manifest=task_manifest, index_dir=INDEX_DIR, run_dir=run_dir,
         vision_page_root=VISION_PAGE_ROOT, arm="improved",
@@ -73,13 +76,15 @@ def resolve_v69_baseline(scope: str) -> tuple[str, Path, Path]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="v6.9 内建修复验证跑批（默认 52 题高信号子集，配对 v6.8 落盘基线）",
+        description="干净基线（v6.8 回答视图 + 页码严格解析/范围守卫）验证跑批（默认 52 题子集，配对 v6.8 基线）",
     )
     ap.add_argument("--scope", choices=("subset", "full"), default="subset", help="subset=52题子集（默认）；full=全量100题")
-    ap.add_argument("--tag", default=None, help="输出标识，默认 holdout-v69-clean（subset）/ holdout-v69-clean-full（full）")
+    ap.add_argument("--tag", default=None, help="输出标识，默认 holdout-v68view-restored（subset）/ holdout-v68view-restored-full（full）")
     ap.add_argument("--enum-page-view-chars", type=int, default=40000)
     ap.add_argument("--enum-page-max-pages", type=int, default=80)
     ap.add_argument("--v68-image-max-pages", type=int, default=10)
+    ap.add_argument("--dense-weight", type=float, default=None,
+                    help="可选透传 RRF dense 权重（默认不传=线上 1.0；传 2 时未指定 --tag 会自动加 -dw2 后缀防止覆盖基线目录）")
     ap.add_argument("--baseline-official-dir", type=Path, default=None)
     ap.add_argument("--baseline-run-dir", type=Path, default=None)
     ap.add_argument("--model", default="deepseek-flash")
@@ -102,7 +107,9 @@ def main(argv: list[str] | None = None) -> int:
         tasks_path = FULL_TASKS
         manifest_path = FULL_MANIFEST
 
-    tag = args.tag or ("holdout-v69-clean" if args.scope == "subset" else "holdout-v69-clean-full")
+    tag = args.tag or ("holdout-v68view-restored" if args.scope == "subset" else "holdout-v68view-restored-full")
+    if args.dense_weight is not None and not args.tag:
+        tag = f"{tag}-dw{args.dense_weight:g}"
     run_dir = ROOT / f"outputs/eval/mmlong-{tag}-run"
     score_dir = ROOT / f"outputs/eval/mmlong-{tag}-score"
     official_dir = ROOT / f"outputs/eval/mmlong-{tag}-official-flash"
@@ -124,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     if expected != n_tasks:
         raise RuntimeError(f"preflight_task_count_mismatch:{expected}!={n_tasks}")
 
-    print("=== v6.9（内建：页码完整解析与范围守卫 + 页脚非正清除/页眉回退 + 回答器精简JSON）===")
+    print("=== 干净基线（v6.8 完整 title_path 回答视图与真实页脚标签 + 页码完整解析与范围守卫）===")
     print(f"  scope: {args.scope}（{n_tasks} 题" + (f"，其中意图可激活 {n_active} 题）" if n_active >= 0 else "）"))
     print(f"  run_dir: {run_dir.relative_to(ROOT)}")
     print(f"  默认配对基准: {base_label}（{base_off_dir.relative_to(ROOT) if base_off_dir else None}）")
@@ -139,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         enum_page_max_pages=args.enum_page_max_pages,
         v68_image_max_pages=args.v68_image_max_pages,
         reviewer_disable_thinking=args.reviewer_disable_thinking,
+        dense_weight=args.dense_weight,
     )
 
     python = Path(sys.executable).resolve()

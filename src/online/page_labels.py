@@ -10,7 +10,6 @@
 """
 from __future__ import annotations
 
-from collections import Counter
 import json
 from pathlib import Path
 import re
@@ -238,90 +237,10 @@ def _document_json_paths(vision_page_root: Path, wanted: set[str]) -> dict[str, 
     return found
 
 
-def extract_page_header_numeric_label(page: Mapping[str, Any]) -> int | None:
-    """提取页眉区（y2 <= 0.10*h）唯一无歧义的纯数字候选页码，供 v6.9 页眉一致性回退使用。"""
-    if not isinstance(page, Mapping):
-        return None
-    height = page.get("height")
-    if not isinstance(height, (int, float)) or height <= 0:
-        return None
-    blocks = page.get("blocks")
-    if not isinstance(blocks, list):
-        return None
-    found: set[int] = set()
-    for b in blocks:
-        if not isinstance(b, Mapping):
-            continue
-        bb = b.get("bbox")
-        if not isinstance(bb, (list, tuple)) or len(bb) != 4:
-            continue
-        try:
-            x1, y1, x2, y2 = (float(v) for v in bb)
-        except (TypeError, ValueError):
-            continue
-        if y2 <= y1:
-            continue
-        lbl = _normalize_footer_label(b.get("text"))
-        if lbl is None or not lbl.isdigit():
-            continue
-        val = int(lbl)
-        if val > 0 and y2 <= height * 0.10 and (y2 - y1) <= height * 0.06:
-            found.add(val)
-    return next(iter(found)) if len(found) == 1 else None
-
-
-def build_header_fallback_labels(
-    pages: Iterable[Mapping[str, Any]], existing_labels: Mapping[int, str],
-) -> dict[int, str]:
-    """从页眉数字候选中按线性偏移一致性投票推导缺失页的印刷页码标签。
-
-    严格护栏（全部满足才返回非空 dict）：
-    1. pn >= 2 的候选页至少 5 页满足同一偏移 best_off = label - pn，且占比 >= 80%；
-    2. 若该文档已有真实页脚数字标签且与候选重叠页 >= 2，重叠页数值一致率必须 >= 80%（防页眉图号/章节号冲突）；
-    3. 只给原本没有页脚标签、且本身也满足 best_off 偏移的页补标签（label > 0）。
-    """
-    cand: dict[int, int] = {}
-    for p in pages:
-        if not isinstance(p, Mapping):
-            continue
-        pn = p.get("page_no")
-        if type(pn) is not int or pn < 1:
-            continue
-        lbl = extract_page_header_numeric_label(p)
-        if lbl is not None:
-            cand[pn] = lbl
-    votes = Counter(cand[pn] - pn for pn in cand if pn >= 2)
-    n_all = sum(1 for pn in cand if pn >= 2)
-    if not votes or n_all < 5:
-        return {}
-    best_off, _ = sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))[0]
-    agree = sum(1 for pn in cand if pn >= 2 and cand[pn] - pn == best_off)
-    if agree < 5 or agree < 0.8 * n_all:
-        return {}
-    overlap = [
-        pn for pn, v in cand.items()
-        if isinstance(existing_labels, Mapping)
-        and isinstance(existing_labels.get(pn), str) and existing_labels[pn].isdigit()
-    ]
-    if len(overlap) >= 2:
-        same = sum(1 for pn in overlap if int(existing_labels[pn]) == cand[pn])
-        if same < 0.8 * len(overlap):
-            return {}
-    out: dict[int, str] = {}
-    for pn in sorted(cand):
-        if pn in existing_labels or cand[pn] - pn != best_off or cand[pn] <= 0:
-            continue
-        out[pn] = str(cand[pn])
-    return out
-
-
 def build_footer_page_label_index(
     vision_page_root: str | Path | None, document_ids: Iterable[str],
 ) -> dict[str, dict[int, str]]:
-    """构建 {document_id: {physical_page_no: printed_label_str}}，异常安全降级为空。
-
-    先提取页脚标签；对缺少页脚标签的页，自动用通过偏移一致性校验的页眉数字页码补齐。
-    """
+    """构建 {document_id: {physical_page_no: printed_label_str}}，异常安全降级为空。"""
     wanted = {str(d) for d in document_ids if isinstance(d, str) and d}
     if vision_page_root is None or not wanted:
         return {}
@@ -349,40 +268,18 @@ def build_footer_page_label_index(
             lbl = extract_page_footer_label(p)
             if lbl is not None:
                 doc_map[pn] = lbl
-        doc_map.update(build_header_fallback_labels(pages, doc_map))
         if doc_map:
             index[doc_id] = doc_map
     return index
 
 
-def _all_positive_page_estimates(value: Any) -> bool:
-    if not isinstance(value, list) or not value:
-        return False
-    for x in value:
-        if isinstance(x, bool):
-            return False
-        if isinstance(x, int):
-            if x <= 0:
-                return False
-        elif isinstance(x, float):
-            if not (x > 0 and x.is_integer()):
-                return False
-        elif isinstance(x, str):
-            s = x.strip()
-            if not s.isdigit() or int(s) <= 0:
-                return False
-        else:
-            return False
-    return True
-
-
 def apply_footer_page_labels_to_view(
     view: Mapping[str, Any], label_index: Mapping[str, Mapping[int, str]],
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    """把视图行中的 printed_page_numbers 修正为真实页脚标签；无可靠标签的行只清除非正/非法估算。
+    """把视图行中的 printed_page_numbers 修正为真实页脚标签；无可靠标签的行清除线性偏移估算值。
 
-    仅在 page_numbers 中每一页都有真实页脚标签时写入 printed_page_numbers（保证多页一一对应）；
-    缺标签行保留全为正数的 p+offset 估算，只清除 <=0 的负数/零估算（罗马页/封面负页码垃圾）。返回 (新 view, 统计 dict)。
+    仅在 page_numbers 中每一页都有真实页脚标签时写入 printed_page_numbers（保证多页一一对应），
+    避免部分页缺失导致错位。返回 (新 view, 统计 dict)。
     """
     rows = view.get("evidence") if isinstance(view, Mapping) else None
     if not isinstance(rows, list):
@@ -409,10 +306,7 @@ def apply_footer_page_labels_to_view(
                 updated += 1
             r["printed_page_numbers"] = new_printed
         elif "printed_page_numbers" in r:
-            if _all_positive_page_estimates(r.get("printed_page_numbers")):
-                new_rows.append(r)
-                continue
-            # 例如全局线性偏移 -8 把罗马数字目录页算成 -1/-5：清除非正/非法页码估算。
+            # 例如全局线性偏移 -8 把罗马数字目录页算成 -1/-5：无真实页脚标签时宁可不给也不误导。
             r.pop("printed_page_numbers", None)
             cleared += 1
         new_rows.append(r)
