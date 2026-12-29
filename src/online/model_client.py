@@ -248,11 +248,6 @@ class OpenAICompatibleChatClient:
         self.transport_attempts_total = 0
 
     @property
-    def _is_official_deepseek_endpoint(self) -> bool:
-        host = (parse.urlparse(self.url).hostname or "").casefold()
-        return "deepseek" in host
-
-    @property
     def resolved_thinking_style(self) -> str:
         """本次实际使用的关思考字段风格。
 

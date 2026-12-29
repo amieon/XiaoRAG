@@ -9,7 +9,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from online.answering import EvidenceAnswerer
 from online.context_views import (
-    build_reviewer_answer_view, evidence_prompt_view, model_evidence_row, model_evidence_view,
+    build_reviewer_answer_view, evidence_prompt_view,
+    model_answer_evidence_view, model_evidence_row, model_evidence_view,
 )
 from online.model_client import ModelCallBudget
 
@@ -118,13 +119,15 @@ def test_budget_matches_real_serialized_model_payload():
     assert "omitted_evidence_ids" not in compact
 
     # 经过 reviewer 过滤与图片紧凑视图两种分支后，同样满足真实预算约束。
+    # 注意：build_reviewer_answer_view 产物只交给回答器，装填计费与发送都走 model_answer_evidence_view。
     review = {"status": "ready", "answer_evidence_ids": ["ev_r2", "ev_r4"]}
     fview, _only, _vc, _vt, _tr = build_reviewer_answer_view(
         contexts, view_chars=3000, latest_review=review,
         final_open_ids=["ev_r2"], has_vision_assets=True,
         filter_mode="conservative_append", max_extra_items=8,
     )
-    assert len(json.dumps(model_evidence_view(fview)["evidence"], ensure_ascii=False)) <= fview["limit_chars"]
+    ans_sent = model_answer_evidence_view(fview)["evidence"]
+    assert len(json.dumps(ans_sent, ensure_ascii=False)) <= fview["limit_chars"]
 
 
 def test_answerer_sends_compact_rows_and_keeps_evidence_id_citation_contract():

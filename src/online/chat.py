@@ -9,6 +9,7 @@ from .answer_context_delivery import ANSWER_CONTEXT_DELIVERY_MODES, DELIVERY_PAG
 from .context_views import (
     ANSWER_VIEW_FILTER_MODES, EVIDENCE_POOL_MODES,
     build_enum_page_view, build_reviewer_answer_view, evidence_prompt_view,
+    filter_evidence_ids_by_locked_pages, filter_view_rows_to_locked_pages,
     is_asset_card_row, order_enum_boost_contexts_for_view,
 )
 from .conversation import ConversationSession, principal_scope_hash
@@ -456,7 +457,8 @@ class AdaptiveChatEngine:
         if not missing:
             return evidence_view
         extra_view = evidence_prompt_view(
-            contexts, max_chars=10**9, only_ids=missing, priority_ids=missing, **self._pool_kwargs(),
+            contexts, max_chars=10**9, only_ids=missing, priority_ids=missing,
+            for_answer=True, **self._pool_kwargs(),
         )
         extra_rows = extra_view.get("evidence") or []
         new_evidence = [*extra_rows, *(evidence_view.get("evidence") or [])]
@@ -944,11 +946,28 @@ class AdaptiveChatEngine:
         # 也保证最终回答器能看到并引用这些支撑条目原文（不改原 latest_review 字典本身）。
         view_latest_review = latest_review
         ledger_view_priority: list[str] = []
+        # 范围锁纯 bug 修复（无独立开关）：范围锁整页包生效时，账本补装 ID 先过滤到锁定页，
+        # 防止越界检索命中项经账本 only_ids / priority_ids 从后门补进锁定视图。
+        locked_from_pack: list[int] = []
+        for c in contexts:
+            ep = (c.get("expansion") or {}).get("enum_page_boost") if isinstance(c, Mapping) else None
+            if isinstance(ep, Mapping):
+                for p in (ep.get("scope_locked_pages") or []):
+                    if type(p) is int and p not in locked_from_pack:
+                        locked_from_pack.append(p)
+        scope_guard_trace: dict[str, Any] | None = None
+        if locked_from_pack:
+            scope_guard_trace = {"locked_pages": sorted(locked_from_pack), "dropped_ledger_ids": []}
         if ledger_store is not None and ledger_store.has_items():
             known_eids_now = self._known_evidence_ids(contexts)
             ledger_view_priority = [
                 e for e in ledger_store.evidence_ids_for_view(max_ids=32) if e in known_eids_now
             ]
+            if locked_from_pack:
+                kept_ids = filter_evidence_ids_by_locked_pages(ledger_view_priority, contexts, locked_from_pack)
+                kept_set = set(kept_ids)
+                scope_guard_trace["dropped_ledger_ids"] = [e for e in ledger_view_priority if e not in kept_set]
+                ledger_view_priority = kept_ids
             if (
                 isinstance(latest_review, Mapping)
                 and latest_review.get("status") == "ready"
@@ -1005,6 +1024,8 @@ class AdaptiveChatEngine:
             extra_priority_ids=merged_priority_ids,
             **self._pool_kwargs(),
         )
+        if scope_guard_trace is not None:
+            filter_trace["scope_ledger_scope_guard"] = scope_guard_trace
         # v6.7：审稿流程已完成，仅在最终回答视图层对枚举意图题做 kNN 页序 + 整页原子装填。
         enum_page_payloads = []
         merged_pages: list[dict[str, Any]] = []
@@ -1084,6 +1105,7 @@ class AdaptiveChatEngine:
                 preserve_ids=preserve_ids,
                 extra_keep_ids=_view_evidence_ids(evidence_view),
                 page_offsets=self._page_offsets(),
+                for_answer=True,
             )
             if enum_view["evidence"]:
                 evidence_view = enum_view
@@ -1096,6 +1118,15 @@ class AdaptiveChatEngine:
                     "view_chars": view_chars,
                     "final_evidence_count": len(evidence_view["evidence"]),
                 }
+        if scope_guard_trace is not None:
+            kept_rows, dropped_view_ids = filter_view_rows_to_locked_pages(
+                evidence_view.get("evidence") or [], scope_guard_trace["locked_pages"],
+                keep_ids=final_open_ids,
+            )
+            if dropped_view_ids:
+                evidence_view = {**evidence_view, "evidence": kept_rows}
+            scope_guard_trace["dropped_final_view_ids"] = dropped_view_ids
+            filter_trace["scope_ledger_scope_guard"] = scope_guard_trace
         if ledger_store is not None:
             final_view_ids_now = {row["evidence_id"] for row in evidence_view["evidence"]}
             filter_trace["candidate_ledger_retained_ids"] = [
@@ -1233,7 +1264,8 @@ class AdaptiveChatEngine:
                 rebuilt_view = evidence_prompt_view(
                     view_ctx_for_imgs,
                     max_chars=view_chars, only_ids=next_only_ids,
-                    priority_ids=next_priority_ids, **self._pool_kwargs(),
+                    priority_ids=next_priority_ids,
+                    for_answer=True, **self._pool_kwargs(),
                 )
                 rebuilt_view.update(extra_fields)
                 rebuilt_view = self._ensure_image_evidence_in_view(
@@ -1288,23 +1320,26 @@ class AdaptiveChatEngine:
         # v6.8：真实页脚印刷页码回填（修正线性偏移估算在罗马数字/封面页产生的负数页码），默认关闭。
         v68_page_trace: dict[str, Any] = {}
         if getattr(self.service, "v68_footer_page_labels", False):
+            label_cache = self._v68_footer_label_cache
             doc_ids_needed = {
                 str(row.get("document_id"))
                 for row in (evidence_view.get("evidence") or [])
                 if isinstance(row, Mapping) and isinstance(row.get("document_id"), str) and row.get("document_id")
             }
-            missing_lbl_docs = sorted(d for d in doc_ids_needed if d not in self._v68_footer_label_cache)
+            missing_lbl_docs = sorted(d for d in doc_ids_needed if d not in label_cache)
             if missing_lbl_docs and self.vision_page_root is not None:
                 try:
-                    fetched_labels = build_footer_page_label_index(self.vision_page_root, missing_lbl_docs)
+                    fetched_labels = build_footer_page_label_index(
+                        self.vision_page_root, missing_lbl_docs,
+                    )
                 except Exception:
                     fetched_labels = {}
                 for d in missing_lbl_docs:
-                    self._v68_footer_label_cache[d] = fetched_labels.get(d, {})
+                    label_cache[d] = fetched_labels.get(d, {})
             for d in missing_lbl_docs:
-                self._v68_footer_label_cache.setdefault(d, {})
+                label_cache.setdefault(d, {})
             evidence_view, lbl_stats = apply_footer_page_labels_to_view(
-                evidence_view, self._v68_footer_label_cache,
+                evidence_view, label_cache,
             )
             if lbl_stats["updated_rows"] or lbl_stats["cleared_estimated_rows"]:
                 result["answer_view_evidence_ids"] = _view_evidence_ids(evidence_view)
@@ -1489,7 +1524,8 @@ class AdaptiveChatEngine:
                 )
                 evidence_view = evidence_prompt_view(
                     contexts, max_chars=retry_view_chars, only_ids=retry_only_ids,
-                    priority_ids=retry_priority_ids, **self._pool_kwargs(),
+                    priority_ids=retry_priority_ids,
+                    for_answer=True, **self._pool_kwargs(),
                 )
                 retry_visible_ids = {
                     row["evidence_id"] for row in evidence_view["evidence"]
@@ -1535,7 +1571,9 @@ class AdaptiveChatEngine:
                 retry_call_kwargs = self._call_with_supported_extras(
                     self.answerer.answer,
                     self._disable_thinking_call_kwargs(self.answerer.answer, retry_call_kwargs),
-                    {"extra_instruction": "\n".join(extra_instruction_parts) if extra_instruction_parts else None},
+                    {
+                        "extra_instruction": "\n".join(extra_instruction_parts) if extra_instruction_parts else None,
+                    },
                 )
                 last_answer_images = list(retry_options.get("images") or [])
                 try:

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter
 import csv
 from decimal import Decimal, InvalidOperation
 import json
@@ -18,7 +18,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from evaluation.io import canonical_json, jsonl_bytes, prepare_empty_output_directory, read_json, read_jsonl, write_json, write_jsonl
+from evaluation.io import prepare_empty_output_directory, read_json, read_jsonl, write_json
 from evaluation.tasks import validate_eval_tasks
 from online.context_views import evidence_prompt_view
 from online.visual_count import visual_count_intent
@@ -88,10 +88,6 @@ def _gold_literal_in_text(spec: dict, text: str):
         items = [x for x in items if x]
         return bool(items) and sum(x in _compact(text) for x in items) >= max(1, len(items) - 1)
     return None
-
-
-def _pair(row_doc, page):
-    return (str(row_doc or ""), int(page))
 
 
 def _page_refs(pairs) -> list[dict]:

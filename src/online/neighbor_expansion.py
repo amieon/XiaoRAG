@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-from copy import deepcopy
 import re
 from typing import Any, Mapping, Sequence
 
@@ -295,12 +294,3 @@ def collect_neighbor_candidates(
     trace["candidates_before_budget"] = len(candidates)
     trace["anchor_ids"] = sorted(anchor_ids)
     return candidates, trace
-
-
-def neighbor_prompt_metadata(row: Mapping[str, Any]) -> dict[str, Any]:
-    """可安全放进 evidence 行的审计元数据。"""
-    return deepcopy({
-        key: row.get(key) for key in (
-            "derivation", "expansion_kind", "expanded_from", "neighbor_page_number",
-        )
-    })

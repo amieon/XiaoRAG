@@ -10,17 +10,118 @@
 """
 from __future__ import annotations
 
+from collections import Counter
 import json
 from pathlib import Path
 import re
 from typing import Any, Iterable, Mapping
 
 
-_EXPLICIT_PAGE_CLAUSE_RE = re.compile(
-    r"\b(?:on|in)\s+pages?\s+(\d+(?:\s*(?:[-–—]\s*\d+|(?:,|and)\s*\d+))*)",
+# 显式页码范围解析：完整消费页码表达式，绝不返回半截子集（半截解析曾会把未解析页从范围锁中踢掉）。
+_STRICT_SCOPE_START_RE = re.compile(r"\b(?:on|in)\s+pages?\s+(?=\d)", re.IGNORECASE)
+_STRICT_TOKEN_RE = re.compile(
+    r"\s*(?:(?P<page>pages?)\b|(?P<and>and)\b|(?P<to>to)\b|(?P<dash>[-–—])|(?P<sep>[,&])|(?P<num>\d+(?![\d.])))",
     re.IGNORECASE,
 )
-_PAGE_TOKEN_OR_RANGE_RE = re.compile(r"\d+\s*[-–—]\s*\d+|\d+")
+_STRICT_TAIL_UNCONSUMED_RE = re.compile(
+    r"^\s*(?:(?:[,&]|and\b|or\b|to\b|[-–—])\s*(?:pages?\s+)?\d|\d)",
+    re.IGNORECASE,
+)
+
+
+def _strict_page_tokens(text: str) -> tuple[list[tuple[str, str]], list[int]]:
+    tokens: list[tuple[str, str]] = []
+    ends: list[int] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _STRICT_TOKEN_RE.match(text, pos)
+        if not m or m.end() == pos:
+            break
+        kind = m.lastgroup or ""
+        tokens.append((kind, m.group(kind)))
+        ends.append(m.end())
+        pos = m.end()
+    return tokens, ends
+
+
+def _parse_strict_page_expression(question: str, max_pages: int) -> list[int] | None:
+    m = _STRICT_SCOPE_START_RE.search(question)
+    if not m:
+        return None
+    tail = question[m.end():]
+    tokens, token_ends = _strict_page_tokens(tail)
+    if not tokens:
+        return None
+
+    # 文法：expr := item (sep item)*；item := PAGE? NUM (dash/to NUM)?；
+    # sep := (','|'&') AND? | AND（支持 "10, 11, and 12"、"10 & 11"、"10 and page 11"、"10 to 12"）。
+    items: list[tuple[int, int]] = []
+    pos = 0
+
+    def parse_item(i: int) -> tuple[tuple[int, int], int] | None:
+        if i < len(tokens) and tokens[i][0] == "page":
+            i += 1
+        if i >= len(tokens) or tokens[i][0] != "num":
+            return None
+        a = int(tokens[i][1])
+        i += 1
+        if i < len(tokens) and tokens[i][0] in ("dash", "to"):
+            i += 1
+            if i >= len(tokens) or tokens[i][0] != "num":
+                return None
+            b = int(tokens[i][1])
+            i += 1
+            return (a, b), i
+        return (a, a), i
+
+    def parse_sep(i: int) -> int | None:
+        if i >= len(tokens):
+            return None
+        t = tokens[i][0]
+        if t == "and":
+            return i + 1
+        if t == "sep":
+            j = i + 1
+            if tokens[i][1] == "," and j < len(tokens) and tokens[j][0] == "and":
+                j += 1
+            return j
+        return None
+
+    first = parse_item(0)
+    if first is None:
+        return None
+    items.append(first[0])
+    pos = first[1]
+    while True:
+        sep_end = parse_sep(pos)
+        if sep_end is None:
+            break
+        nxt = parse_item(sep_end)
+        if nxt is None:
+            break
+        items.append(nxt[0])
+        pos = nxt[1]
+
+    # 残留安全检查：若紧跟未消费的数字或带数字的并列/区间连接符（如 "or 12"、", 13"、"12"），
+    # 说明只解析了半截，宁可返回 None 不锁定，也绝不返回漏页子集。
+    consumed_end = token_ends[pos - 1] if 0 < pos <= len(token_ends) else 0
+    if _STRICT_TAIL_UNCONSUMED_RE.match(tail[consumed_end:]):
+        return None
+
+    out: list[int] = []
+    for a, b in items:
+        if a <= 0 or b <= 0:
+            return None
+        lo, hi = min(a, b), max(a, b)
+        if hi - lo + 1 > max_pages:
+            return None
+        for p in range(lo, hi + 1):
+            if p not in out:
+                out.append(p)
+        if len(out) > max_pages:
+            return None
+    return out or None
 
 _ROMAN_PAGE_VALUES = frozenset({
     "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x",
@@ -30,37 +131,13 @@ _ROMAN_PAGE_VALUES = frozenset({
 def explicit_page_scope(question: Any, *, max_pages: int = 12) -> list[int] | None:
     """解析题面显式限定的物理页码列表（如 "on pages 10 and 11" -> [10, 11]）。
 
-    仅匹配介词 on/in 后的 page/pages 数字表达式；若页数超过 max_pages（如 pages 1-200）
-    或解析失败则返回 None（不锁定），防止误把整本书锁死。全部输入仅为题面文本。
+    仅匹配介词 on/in 后的 page/pages 数字表达式，完整消费从句（支持牛津逗号、&、to 区间、重复 page）；
+    若残留未消费的数字或带数字连接符（如 "or 12"）、页数超过 max_pages（如 pages 1-200）、页码 <=0 或解析失败，
+    一律返回 None 不锁定，绝不返回半截子集。全部输入仅为题面文本。
     """
     if not isinstance(question, str) or not question.strip() or type(max_pages) is not int or max_pages < 1:
         return None
-    m = _EXPLICIT_PAGE_CLAUSE_RE.search(question)
-    if not m:
-        return None
-    segment = m.group(1)
-    out: list[int] = []
-    for tok in _PAGE_TOKEN_OR_RANGE_RE.findall(segment):
-        nums = re.findall(r"\d+", tok)
-        if len(nums) == 2 and re.search(r"[-–—]", tok):
-            a, b = int(nums[0]), int(nums[1])
-            if a <= 0 or b <= 0:
-                continue
-            lo, hi = min(a, b), max(a, b)
-            if hi - lo + 1 > max_pages:
-                return None
-            for p in range(lo, hi + 1):
-                if p not in out:
-                    out.append(p)
-        elif len(nums) == 1:
-            p = int(nums[0])
-            if p <= 0:
-                continue
-            if p not in out:
-                out.append(p)
-        if len(out) > max_pages:
-            return None
-    return out or None
+    return _parse_strict_page_expression(question, max_pages)
 
 
 def _normalize_footer_label(raw: Any) -> str | None:
@@ -161,10 +238,90 @@ def _document_json_paths(vision_page_root: Path, wanted: set[str]) -> dict[str, 
     return found
 
 
+def extract_page_header_numeric_label(page: Mapping[str, Any]) -> int | None:
+    """提取页眉区（y2 <= 0.10*h）唯一无歧义的纯数字候选页码，供 v6.9 页眉一致性回退使用。"""
+    if not isinstance(page, Mapping):
+        return None
+    height = page.get("height")
+    if not isinstance(height, (int, float)) or height <= 0:
+        return None
+    blocks = page.get("blocks")
+    if not isinstance(blocks, list):
+        return None
+    found: set[int] = set()
+    for b in blocks:
+        if not isinstance(b, Mapping):
+            continue
+        bb = b.get("bbox")
+        if not isinstance(bb, (list, tuple)) or len(bb) != 4:
+            continue
+        try:
+            x1, y1, x2, y2 = (float(v) for v in bb)
+        except (TypeError, ValueError):
+            continue
+        if y2 <= y1:
+            continue
+        lbl = _normalize_footer_label(b.get("text"))
+        if lbl is None or not lbl.isdigit():
+            continue
+        val = int(lbl)
+        if val > 0 and y2 <= height * 0.10 and (y2 - y1) <= height * 0.06:
+            found.add(val)
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def build_header_fallback_labels(
+    pages: Iterable[Mapping[str, Any]], existing_labels: Mapping[int, str],
+) -> dict[int, str]:
+    """从页眉数字候选中按线性偏移一致性投票推导缺失页的印刷页码标签。
+
+    严格护栏（全部满足才返回非空 dict）：
+    1. pn >= 2 的候选页至少 5 页满足同一偏移 best_off = label - pn，且占比 >= 80%；
+    2. 若该文档已有真实页脚数字标签且与候选重叠页 >= 2，重叠页数值一致率必须 >= 80%（防页眉图号/章节号冲突）；
+    3. 只给原本没有页脚标签、且本身也满足 best_off 偏移的页补标签（label > 0）。
+    """
+    cand: dict[int, int] = {}
+    for p in pages:
+        if not isinstance(p, Mapping):
+            continue
+        pn = p.get("page_no")
+        if type(pn) is not int or pn < 1:
+            continue
+        lbl = extract_page_header_numeric_label(p)
+        if lbl is not None:
+            cand[pn] = lbl
+    votes = Counter(cand[pn] - pn for pn in cand if pn >= 2)
+    n_all = sum(1 for pn in cand if pn >= 2)
+    if not votes or n_all < 5:
+        return {}
+    best_off, _ = sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+    agree = sum(1 for pn in cand if pn >= 2 and cand[pn] - pn == best_off)
+    if agree < 5 or agree < 0.8 * n_all:
+        return {}
+    overlap = [
+        pn for pn, v in cand.items()
+        if isinstance(existing_labels, Mapping)
+        and isinstance(existing_labels.get(pn), str) and existing_labels[pn].isdigit()
+    ]
+    if len(overlap) >= 2:
+        same = sum(1 for pn in overlap if int(existing_labels[pn]) == cand[pn])
+        if same < 0.8 * len(overlap):
+            return {}
+    out: dict[int, str] = {}
+    for pn in sorted(cand):
+        if pn in existing_labels or cand[pn] - pn != best_off or cand[pn] <= 0:
+            continue
+        out[pn] = str(cand[pn])
+    return out
+
+
 def build_footer_page_label_index(
     vision_page_root: str | Path | None, document_ids: Iterable[str],
 ) -> dict[str, dict[int, str]]:
-    """构建 {document_id: {physical_page_no: printed_label_str}}，异常安全降级为空。"""
+    """构建 {document_id: {physical_page_no: printed_label_str}}，异常安全降级为空。
+
+    先提取页脚标签；对缺少页脚标签的页，自动用通过偏移一致性校验的页眉数字页码补齐。
+    """
     wanted = {str(d) for d in document_ids if isinstance(d, str) and d}
     if vision_page_root is None or not wanted:
         return {}
@@ -192,18 +349,40 @@ def build_footer_page_label_index(
             lbl = extract_page_footer_label(p)
             if lbl is not None:
                 doc_map[pn] = lbl
+        doc_map.update(build_header_fallback_labels(pages, doc_map))
         if doc_map:
             index[doc_id] = doc_map
     return index
 
 
+def _all_positive_page_estimates(value: Any) -> bool:
+    if not isinstance(value, list) or not value:
+        return False
+    for x in value:
+        if isinstance(x, bool):
+            return False
+        if isinstance(x, int):
+            if x <= 0:
+                return False
+        elif isinstance(x, float):
+            if not (x > 0 and x.is_integer()):
+                return False
+        elif isinstance(x, str):
+            s = x.strip()
+            if not s.isdigit() or int(s) <= 0:
+                return False
+        else:
+            return False
+    return True
+
+
 def apply_footer_page_labels_to_view(
     view: Mapping[str, Any], label_index: Mapping[str, Mapping[int, str]],
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    """把视图行中的 printed_page_numbers 修正为真实页脚标签；无可靠标签的行清除线性偏移估算值。
+    """把视图行中的 printed_page_numbers 修正为真实页脚标签；无可靠标签的行只清除非正/非法估算。
 
-    仅在 page_numbers 中每一页都有真实页脚标签时写入 printed_page_numbers（保证多页一一对应），
-    避免部分页缺失导致错位。返回 (新 view, 统计 dict)。
+    仅在 page_numbers 中每一页都有真实页脚标签时写入 printed_page_numbers（保证多页一一对应）；
+    缺标签行保留全为正数的 p+offset 估算，只清除 <=0 的负数/零估算（罗马页/封面负页码垃圾）。返回 (新 view, 统计 dict)。
     """
     rows = view.get("evidence") if isinstance(view, Mapping) else None
     if not isinstance(rows, list):
@@ -230,7 +409,10 @@ def apply_footer_page_labels_to_view(
                 updated += 1
             r["printed_page_numbers"] = new_printed
         elif "printed_page_numbers" in r:
-            # 例如全局线性偏移 -8 把罗马数字目录页算成 -1/-5：无真实页脚标签时宁可不给也不误导。
+            if _all_positive_page_estimates(r.get("printed_page_numbers")):
+                new_rows.append(r)
+                continue
+            # 例如全局线性偏移 -8 把罗马数字目录页算成 -1/-5：清除非正/非法页码估算。
             r.pop("printed_page_numbers", None)
             cleared += 1
         new_rows.append(r)

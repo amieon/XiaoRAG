@@ -486,14 +486,6 @@ class LedgerStore:
             compact.pop()
             truncated = True
 
-    def audit_summary(self) -> dict[str, Any]:
-        return {
-            "intent": self.intent,
-            "counts": self.counts(),
-            "rounds": list(self.round_updates),
-            "items": self.items_snapshot(),
-        }
-
 
 LEDGER_REVIEWER_EXTRA = (
     "候选笔记本规则（本题唯一允许新增的额外字段为 ledger_notes，优先级高于前文“不输出额外字段”）："

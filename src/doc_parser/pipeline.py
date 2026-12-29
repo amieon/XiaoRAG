@@ -891,20 +891,3 @@ def write_page_result(
     with (root / "routes.jsonl").open("w", encoding="utf-8") as stream:
         for record in result.records:
             stream.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
-
-
-def empty_document_ir(
-    *,
-    document_id: str,
-    source_path: str | None,
-    content_hash: str | None = None,
-    mime_type: str | None = None,
-) -> DocumentIR:
-    return DocumentIR(
-        document_id=document_id,
-        pages=[],
-        source_path=source_path,
-        content_hash=content_hash,
-        mime_type=mime_type,
-        metadata={"pipeline": PIPELINE_VERSION},
-    )

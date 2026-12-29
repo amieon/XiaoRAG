@@ -120,11 +120,6 @@ def _native_blocks(native: dict) -> list[tuple[str, str, dict]]:
     return blocks
 
 
-def _native_text(native: dict) -> str:
-    """兼容旧调用：按块顺序拼接文本。"""
-    return "\n\n".join(text for _, text, _ in _native_blocks(native) if text)
-
-
 def _native_pages(
     prepared_root: Path,
     *,

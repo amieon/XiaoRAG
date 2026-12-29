@@ -5,7 +5,7 @@ from copy import deepcopy
 import re
 from typing import Any, Mapping, Sequence
 
-from .context_views import model_evidence_view
+from .context_views import model_answer_evidence_view
 from .model_client import ModelCallBudget, OpenAICompatibleChatClient, complete_json
 from .prompt_guards import UNTRUSTED_INPUT_NOTICE
 
@@ -307,7 +307,7 @@ class EvidenceAnswerer:
                     "若随附整页图中也未明确提供原问条件的数据，请用简短自然语言说明缺少哪项条件数据（句中不要夹带替代数值）并保持 status 为 partial。"
                 )
         evidence_prompt = {
-            key: value for key, value in model_evidence_view(evidence_view).items()
+            key: value for key, value in model_answer_evidence_view(evidence_view).items()
             if key != "answer_context_page_delivery"
         }
         payload: dict[str, Any] = {

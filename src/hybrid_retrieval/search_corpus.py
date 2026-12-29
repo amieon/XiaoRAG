@@ -67,15 +67,6 @@ def write_jsonl(path: str | Path, records: Sequence[dict[str, Any]]) -> None:
     ), encoding="utf-8")
 
 
-def _asset_block_ids(asset: Mapping[str, Any]) -> list[str]:
-    ids: list[str] = []
-    for ref in asset.get("asset_refs") or []:
-        if isinstance(ref, dict) and isinstance(ref.get("block_id"), str) and ref["block_id"]:
-            if ref["block_id"] not in ids:
-                ids.append(ref["block_id"])
-    return ids
-
-
 def _asset_labels(asset: Mapping[str, Any]) -> list[str]:
     labels: list[str] = []
     for kind in asset.get("content_kinds") or []:
