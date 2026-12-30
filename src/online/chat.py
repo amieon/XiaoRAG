@@ -13,6 +13,7 @@ from .context_views import (
     is_asset_card_row, order_enum_boost_contexts_for_view,
 )
 from .conversation import ConversationSession, principal_scope_hash
+from .visual_answer_delivery import append_answer_evidence_crops
 from .ledger import (
     LEDGER_MODES,
     LEDGER_REVIEWER_V68_EXTRA,
@@ -1512,6 +1513,21 @@ class AdaptiveChatEngine:
             }
         if v68_page_trace:
             filter_trace["v68"] = v68_page_trace
+
+        # 审稿答案证据视觉补交付（内建、无开关、0 额外 LLM）：
+        # vision_final_open 只按 open_evidence_ids 发图，纯文本审稿器判 ready 时 answer_evidence_ids 里的图表常漏发；
+        # 这里只把审稿最后一轮 answer_evidence_ids 行中尚未交付的视觉 crop 追加给回答器（不追加纯文本行整页图）。
+        # 所有追加图的 evidence_id 均已在 evidence_view 内，文本视图、检索上下文、审稿输入全部 0 改动。
+        if self.vision_asset_root is not None:
+            answer_ids = latest_review.get("answer_evidence_ids") if isinstance(latest_review, Mapping) else None
+            vision_images, ans_vis_trace = append_answer_evidence_crops(
+                contexts=contexts, answer_evidence_ids=answer_ids,
+                evidence_view=evidence_view, service=self.service,
+                asset_root=self.vision_asset_root, existing_images=vision_images,
+                latest_review=latest_review,
+            )
+            if ans_vis_trace.get("checked_answer_rows") or ans_vis_trace.get("added_crops"):
+                filter_trace["answer_visual_crops"] = ans_vis_trace
 
         # 最终发给回答器前兜底：所有随消息发出的图片 evidence_id 必须在模型可见 evidence 中（合法引用前提）。
         if self.vision_asset_root is not None and vision_images:

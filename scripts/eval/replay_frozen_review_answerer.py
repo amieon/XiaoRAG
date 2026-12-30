@@ -916,33 +916,45 @@ def main(argv: list[str] | None = None) -> int:
                         ordered_runs.append(d["run"])
             write_jsonl_atomic(run_dirs[a] / "runs.jsonl", ordered_runs)
 
+        is_partial_run = len(selected_ids) < len(all_tasks)
         for a in arms:
             n_runs = len(read_jsonl(run_dirs[a] / "runs.jsonl"))
             if n_runs < len(selected_ids):
                 print(f"\n[警告] Arm {a} 只有 {n_runs}/{len(selected_ids)} 题完成主跑；先对其余已完成题评分，或直接重跑同命令续跑。")
+            # score_run.py 要求空输出目录；续跑/重评分前只清理它自身写出的三个产物文件
+            if score_dirs[a].is_dir():
+                for fname in ("scores.jsonl", "summary.csv", "summary.json"):
+                    fpath = score_dirs[a] / fname
+                    if fpath.is_file():
+                        fpath.unlink()
+            score_cmd = [
+                str(ROOT / "scripts/eval/score_run.py"),
+                "--tasks", str(tasks_path), "--task-manifest", str(manifest_path),
+                "--runs", str(run_dirs[a] / "runs.jsonl"), "--output-dir", str(score_dirs[a]),
+                "--top-k", "10",
+            ]
+            official_cmd = [
+                str(ROOT / "scripts/eval/score_official_mmlong.py"),
+                "--tasks", str(tasks_path), "--task-manifest", str(manifest_path),
+                "--runs", str(run_dirs[a] / "runs.jsonl"), "--output-dir", str(official_dirs[a]),
+                "--base-url", args.base_url, "--model", args.extractor_model, "--resume",
+            ]
+            if is_partial_run:
+                # 部分题回放：未跑题在本地跳过（0 抽取器 API 调用），不抛 missing_run 中断评分
+                score_cmd.append("--allow-partial")
+                official_cmd.append("--allow-partial")
             hrun._run_step(
-                python,
-                [
-                    str(ROOT / "scripts/eval/score_run.py"),
-                    "--tasks", str(tasks_path), "--task-manifest", str(manifest_path),
-                    "--runs", str(run_dirs[a] / "runs.jsonl"), "--output-dir", str(score_dirs[a]),
-                    "--top-k", "10",
-                ],
+                python, score_cmd,
                 dry_run=False, label=f"Arm {a} 本地离线评分（0 API）",
             )
             if not args.skip_official:
                 hrun._run_step(
-                    python,
-                    [
-                        str(ROOT / "scripts/eval/score_official_mmlong.py"),
-                        "--tasks", str(tasks_path), "--task-manifest", str(manifest_path),
-                        "--runs", str(run_dirs[a] / "runs.jsonl"), "--output-dir", str(official_dirs[a]),
-                        "--base-url", args.base_url, "--model", args.extractor_model, "--resume",
-                    ],
+                    python, official_cmd,
                     dry_run=False, label=f"Arm {a} 官方规则评分（抽取器 {args.extractor_model}，--resume 缓存）",
                 )
                 official_by_arm[a] = {
                     r["task_id"]: r for r in read_jsonl(official_dirs[a] / "official_scores.jsonl")
+                    if r.get("status") == "scored"
                 }
 
     diag = build_cross_arm_diagnostics(
@@ -1038,6 +1050,52 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir, "A_vs_v68源跑_同视图噪声地板", official_dirs["A"], args.source_official_dir,
                 turns_by_arm.get("A", {}), src_pseudo_turns,
             )
+
+    # 只针对实际跑过且成功抽取的 selected_ids 输出配对摘要（避免部分题回放时未跑题 0 分稀释 overall_acc）
+    if official_by_arm and source_turns:
+        src_off_rows = (
+            {r["task_id"]: r for r in read_jsonl(args.source_official_dir / "official_scores.jsonl")}
+            if args.source_official_dir and (args.source_official_dir / "official_scores.jsonl").is_file() else {}
+        )
+        paired_summary: dict[str, Any] = {}
+        for a in arms:
+            arm_sc = official_by_arm.get(a) or {}
+            common_ids = [t for t in selected_ids if t in arm_sc and t in src_off_rows]
+            if common_ids:
+                per_task = []
+                n_imp = n_deg = 0
+                for t in common_ids:
+                    s0 = float(src_off_rows[t].get("score") or 0.0)
+                    s1 = float(arm_sc[t].get("score") or 0.0)
+                    if s1 > s0 + 1e-6:
+                        n_imp += 1
+                    elif s1 < s0 - 1e-6:
+                        n_deg += 1
+                    per_task.append({
+                        "task_id": t, "suffix": t[-6:], "source_score": s0, "replay_score": s1,
+                        "source_prediction": src_off_rows[t].get("pred"),
+                        "replay_prediction": arm_sc[t].get("pred"),
+                        "gold": src_off_rows[t].get("answer"),
+                    })
+                paired_summary[a] = {
+                    "n_paired_tasks": len(common_ids),
+                    "source_mean_acc": round(sum(x["source_score"] for x in per_task) / len(per_task), 4),
+                    "replay_mean_acc": round(sum(x["replay_score"] for x in per_task) / len(per_task), 4),
+                    "improved": n_imp, "degraded": n_deg, "unchanged": len(common_ids) - n_imp - n_deg,
+                    "improved_suffixes": [x["suffix"] for x in per_task if x["replay_score"] > x["source_score"] + 1e-6],
+                    "degraded_suffixes": [x["suffix"] for x in per_task if x["replay_score"] < x["source_score"] - 1e-6],
+                    "per_task": per_task,
+                }
+        if paired_summary:
+            write_json_atomic(cmp_root / "selected_paired_summary.json", paired_summary)
+            for a, ps in paired_summary.items():
+                print(
+                    f"\n[所选 {ps['n_paired_tasks']} 题配对汇总 Arm {a} vs 源跑官方分] "
+                    f"均分 {ps['source_mean_acc']:.4f} → {ps['replay_mean_acc']:.4f} "
+                    f"（升 {ps['improved']} / 跌 {ps['degraded']} / 平 {ps['unchanged']}）"
+                )
+                print(f"  升题号：{ps['improved_suffixes']}  跌题号：{ps['degraded_suffixes']}")
+            print("  注：请读 selected_paired_summary.json；official_summary.json 的 overall_acc 含未跑题的 0 分，不用于本实验。")
 
     print(f"\n汇总目录：{cmp_root}")
     return 0
