@@ -127,6 +127,7 @@ class AdaptiveChatEngine:
         candidate_ledger: str = "off", reviewer_disable_thinking: bool = False,
         context_view_content_page_cap: int = 0,
         visual_answer_crop_delivery: bool = True,
+        review_condition_gate: str = "off",
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -235,6 +236,9 @@ class AdaptiveChatEngine:
         if not isinstance(visual_answer_crop_delivery, bool):
             raise ValueError("visual_answer_crop_delivery_must_be_bool")
         self.visual_answer_crop_delivery = visual_answer_crop_delivery
+        if review_condition_gate not in ("off", "on"):
+            raise ValueError("review_condition_gate_invalid")
+        self.review_condition_gate = review_condition_gate
         self.evidence_pool_mode = evidence_pool_mode
         self.asset_card_max_items = asset_card_max_items
         self.asset_card_char_ratio = float(asset_card_char_ratio)
@@ -907,6 +911,15 @@ class AdaptiveChatEngine:
                     result.setdefault("review_self_consistency_events", []).append({
                         "round": outer_round, **guard_trace,
                     })
+            if self.review_condition_gate == "on" and isinstance(review, Mapping):
+                from .condition_gate import apply_review_condition_gate
+                review, cg_trace = apply_review_condition_gate(
+                    review, evidence_view=evidence_view, mode=self.review_condition_gate,
+                )
+                if cg_trace.get("triggered") or cg_trace.get("condition_count"):
+                    result.setdefault("review_condition_gate_events", []).append({
+                        "round": outer_round, **cg_trace,
+                    })
             if ledger_store is not None and isinstance(review, Mapping):
                 ledger_store.update_from_review(
                     review.get("ledger_notes"), contexts=contexts, round_idx=outer_round,
@@ -1213,14 +1226,24 @@ class AdaptiveChatEngine:
         answer_mode = "answered" if stop_reason == "ready" else "partial"
         vision_images: list[dict[str, Any]] = []
         if self.vision_asset_root is not None:
-            from .vision import build_final_open_images
+            from .vision import build_final_open_images, order_open_ids_for_image_delivery
             visible_ids = {row["evidence_id"] for row in evidence_view["evidence"]}
+            authorized_ids = {
+                row["evidence_id"]
+                for context in contexts
+                for row in (context.get("evidence") or [])
+                if isinstance(row, dict) and isinstance(row.get("evidence_id"), str)
+            }
+            ordered_open_ids, restore_trace = order_open_ids_for_image_delivery(
+                final_open_ids, reviews, visible_ids=visible_ids, authorized_ids=authorized_ids,
+            )
             vision_images, vision_trace = build_final_open_images(
-                contexts, [item for item in final_open_ids if item in visible_ids],
+                contexts, ordered_open_ids,
                 service=self.service, asset_root=self.vision_asset_root,
                 page_root=self.vision_page_root,
                 max_crops=self.vision_max_crops, max_pages=self.vision_max_pages,
             )
+            vision_trace["open_id_filter_restore"] = restore_trace
             result["vision_final_open"] = vision_trace
         cascade_trace: dict[str, Any] | None = None
         # 首轮快速通道未实际尝试过的级联 B 才在这里补跑一次（例如首轮 open_ids 为空被跳过）。

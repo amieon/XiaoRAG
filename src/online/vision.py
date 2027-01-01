@@ -124,6 +124,68 @@ def _page_roots(page_root: str | Path | None) -> dict[str, Path]:
     return result
 
 
+def order_open_ids_for_image_delivery(
+    final_open_ids: Sequence[str],
+    reviews: Sequence[Mapping[str, Any]],
+    *,
+    visible_ids: set[str] | frozenset[str],
+    authorized_ids: set[str] | frozenset[str],
+) -> tuple[list[str], dict[str, list[str]]]:
+    """为 Final Open 图片解析排列 open IDs：保留可见证据主体顺序，补回被文本视图误吞的合法点图 ID。
+
+    背景：审稿器点名的 open_evidence_ids 常指向文本行，若该行在最终回答文本视图（受字符预算/过滤器裁剪）中
+    不可见，旧逻辑 ``item in visible_ids`` 会把它静默丢弃（且不进 rejected 审计）；但简单取消该过滤又会让
+    早期轮次被审稿自己否定的猜测 ID 抢占 max_crops/max_pages 配额。
+
+    折中规则（最小补漏）：
+    - base_requested：保持 final_open_ids 中属于 visible_ids 的原相对顺序不变（沿用旧机制过滤早期无关项）；
+    - latest_swallowed：最后一轮审稿点名、通过 authorized_ids 授权校验、但未进 base_requested 的 ID 置顶，
+      体现最新一轮审稿判断优先；
+    - older_swallowed：更早轮次（越近越优先）点名、通过授权校验、但未进 base_requested 的其余 ID 垫后，
+      只填补剩余配额空位，不挤占原有图片名额。
+
+    纯函数，不修改传入的 final_open_ids 与 reviews，也不改变文本视图本身。
+    """
+    base_requested = [
+        item for item in dict.fromkeys(final_open_ids or ())
+        if isinstance(item, str) and item and item in visible_ids
+    ]
+    seen_extra: set[str] = set(base_requested)
+    rounds_valid: list[list[str]] = []
+    for review in reviews or ():
+        if not isinstance(review, Mapping):
+            continue
+        cur: list[str] = []
+        seen_cur: set[str] = set()
+        for eid in review.get("open_evidence_ids") or []:
+            if not isinstance(eid, str) or not eid or eid in seen_cur:
+                continue
+            if eid not in authorized_ids:
+                continue
+            seen_cur.add(eid)
+            cur.append(eid)
+        rounds_valid.append(cur)
+
+    latest_swallowed: list[str] = []
+    older_swallowed: list[str] = []
+    if rounds_valid:
+        for eid in rounds_valid[-1]:
+            if eid not in seen_extra:
+                seen_extra.add(eid)
+                latest_swallowed.append(eid)
+        for cur in reversed(rounds_valid[:-1]):
+            for eid in cur:
+                if eid not in seen_extra:
+                    seen_extra.add(eid)
+                    older_swallowed.append(eid)
+
+    ordered = latest_swallowed + base_requested + older_swallowed
+    return ordered, {
+        "restored_latest_open_ids": list(latest_swallowed),
+        "restored_older_open_ids": list(older_swallowed),
+    }
+
+
 def build_final_open_images(
     contexts: Sequence[Mapping[str, Any]], open_evidence_ids: Sequence[str], *,
     service: Any, asset_root: str | Path, page_root: str | Path | None = None,

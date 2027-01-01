@@ -240,6 +240,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--concise-answers", action="store_true",
         help="开启评测专用简洁结构化答案契约（默认关闭，日常自然语言对话不注入）；不读取 answer_spec 金标字段",
     )
+    parser.add_argument(
+        "--review-condition-gate", choices=("off", "on"), default="off",
+        help=(
+            "on 时启用审稿条件槽位核验与通用按需开图契约（condition_checks 原文 span 程序核验，"
+            "ready 存在未核验 missing 条件时改判 impossible 并交回答器结合文本/原图复核；open_evidence_ids "
+            "支持文本缺视觉细节时请求看原图；0 额外 LLM 调用）；默认 off 保持原行为"
+        ),
+    )
     return parser
 
 
@@ -326,6 +334,9 @@ def _config(args: argparse.Namespace) -> dict:
         cfg["search_scope_boost"] = False
     if args.visual_answer_crop_delivery != "on":
         cfg["visual_answer_crop_delivery"] = False
+    # 仅在显式开启时写入 config/frozen，保证默认 frozen 与历史配置逐字节一致。
+    if args.review_condition_gate == "on":
+        cfg["review_condition_gate"] = "on"
     return cfg
 
 

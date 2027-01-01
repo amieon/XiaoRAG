@@ -347,6 +347,9 @@ def _engine_for_task(
     if eval_v2:
         from online.planner import REVIEWER_REFILL_QUERY_V2_EXTRA
         reviewer_extra = REVIEWER_REFILL_QUERY_V2_EXTRA
+    if config.get("review_condition_gate", "off") == "on":
+        from online.planner import REVIEW_CONDITION_GATE_EXTRA
+        reviewer_extra = (reviewer_extra + "\n" + REVIEW_CONDITION_GATE_EXTRA).strip()
     return AdaptiveChatEngine(
         service=service, principals=set(config["principals"]),
         planner=planner,
@@ -393,6 +396,7 @@ def _engine_for_task(
         reviewer_disable_thinking=config.get("reviewer_disable_thinking", False),
         context_view_content_page_cap=int(config.get("context_view_content_page_cap", 0)),
         visual_answer_crop_delivery=bool(config.get("visual_answer_crop_delivery", True)),
+        review_condition_gate=config.get("review_condition_gate", "off"),
     )
 
 

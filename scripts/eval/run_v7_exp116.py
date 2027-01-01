@@ -20,6 +20,9 @@ v7 默认配方（只叠加有正收益证据的组件，剔除实测负优化�
   # 正式跑 v7（默认输出 outputs/eval/v7-full-exp116-run 与 -official-flash）：
   .\\.venv\\Scripts\\python.exe scripts\\eval\\run_v7_exp116.py
   # 中断后续跑：同命令（会自动检测已有 run-manifest 并 --resume）
+  # v7.1（P0-1 视图非点名补位 max_extra=50 纯预算填充 + P0-2 数值尾括号剥离）：
+  .\\.venv\\Scripts\\python.exe scripts\\eval\\run_v7_exp116.py --preset v71 --dry-run
+  .\\.venv\\Scripts\\python.exe scripts\\eval\\run_v7_exp116.py --preset v71
 """
 from __future__ import annotations
 
@@ -63,8 +66,11 @@ def build_v7_run_cmd(
     vision_page_root: Path, base_url: str, model: str, api_key_env: str,
     fusion_kernel: str = "quantile_linear", content_page_cap: int = 1,
     search_scope_boost: bool = False, visual_answer_crop_delivery: bool = True,
+    answer_view_filter_max_extra: int = 8,
     resume: bool = False,
 ) -> list[str]:
+    if type(answer_view_filter_max_extra) is not int or not 0 <= answer_view_filter_max_extra <= 50:
+        raise ValueError("answer_view_filter_max_extra_invalid")
     extra = [
         *V68_FULL_FLAGS,
         "--fusion-kernel", fusion_kernel,
@@ -74,6 +80,9 @@ def build_v7_run_cmd(
     ]
     if content_page_cap > 0:
         extra += ["--context-view-content-page-cap", str(content_page_cap)]
+    if answer_view_filter_max_extra != 8:
+        # hrun 基础参数里写死了 8，extra_args 追加在末尾，argparse 同名参数取最后一次出现值，故精确覆盖为指定值。
+        extra += ["--answer-view-filter-max-extra", str(answer_view_filter_max_extra)]
     raw = hrun.build_holdout_run_args(
         tasks=tasks, task_manifest=task_manifest, index_dir=index_dir, run_dir=run_dir,
         vision_page_root=vision_page_root, arm="improved", model=model, base_url=base_url,
@@ -90,7 +99,13 @@ def main() -> int:
     ap.add_argument("--task-manifest", type=Path, default=p["manifest"])
     ap.add_argument("--index", type=Path, default=p["index"])
     ap.add_argument("--vision-page-root", type=Path, default=p["vision_page_root"])
-    ap.add_argument("--tag", default="v7-full-exp116", help="运行标识（决定输出目录名与续跑身份）")
+    ap.add_argument("--preset", choices=("v7", "v71"), default="v7",
+                    help="v7=历史 v7 原样复现（max_extra=8，默认 tag v7-full-exp116）；"
+                         "v71=v7 + 非点名补位纯预算填充 max_extra=50（默认 tag v71-full-exp116，独立新目录）")
+    ap.add_argument("--tag", default=None,
+                    help="运行标识（决定输出目录名与续跑身份）；默认随 --preset 取 v7-full-exp116 或 v71-full-exp116")
+    ap.add_argument("--max-extra", type=int, default=None,
+                    help="conservative_append 非点名补位条数上限（0~50），默认随 --preset 取 8 或 50")
     ap.add_argument("--fusion-kernel", choices=KERNEL_CHOICES, default="quantile_linear")
     ap.add_argument("--content-page-cap", type=int, default=1, help="默认 1（开启页级多样性装填）；0 关闭")
     ap.add_argument("--search-scope-boost", choices=("off", "on"), default="off",
@@ -111,6 +126,10 @@ def main() -> int:
 
     if args.content_page_cap < 0:
         raise SystemExit("--content-page-cap 必须是非负整数")
+    tag = args.tag or ("v71-full-exp116" if args.preset == "v71" else "v7-full-exp116")
+    max_extra = args.max_extra if args.max_extra is not None else (50 if args.preset == "v71" else 8)
+    if not 0 <= max_extra <= 50:
+        raise SystemExit("--max-extra 必须在 0~50 之间")
 
     tasks_src = args.tasks.resolve()
     manifest_src = args.task_manifest.resolve()
@@ -124,8 +143,8 @@ def main() -> int:
         raise SystemExit(f"vision_page_root 不存在: {vision_page_root}")
 
     out_root = (ROOT / "outputs/eval").resolve()
-    run_dir = out_root / f"{args.tag}-run"
-    off_dir = out_root / f"{args.tag}-official-flash"
+    run_dir = out_root / f"{tag}-run"
+    off_dir = out_root / f"{tag}-official-flash"
 
     if args.limit:
         eff_tasks, eff_manifest = write_sliced_inputs(tasks_src, manifest_src, args.limit, run_dir / "_sliced_inputs")
@@ -154,6 +173,7 @@ def main() -> int:
         content_page_cap=args.content_page_cap,
         search_scope_boost=(args.search_scope_boost == "on"),
         visual_answer_crop_delivery=(args.visual_answer_crop_delivery == "on"),
+        answer_view_filter_max_extra=max_extra,
         resume=do_resume,
     )
     score_cmd = [
@@ -164,14 +184,15 @@ def main() -> int:
         "--api-key-env", args.api_key_env, "--resume",
     ]
 
-    print(f"=== {args.tag}（题数 {len(t_objs)}，fusion={args.fusion_kernel}，content_page_cap={args.content_page_cap}，"
+    print(f"=== {tag}（preset={args.preset}，题数 {len(t_objs)}，fusion={args.fusion_kernel}，"
+          f"content_page_cap={args.content_page_cap}，max_extra={max_extra}，"
           f"search_scope={args.search_scope_boost}，visual_crop_delivery={args.visual_answer_crop_delivery}） ===")
     print("[主跑]", subprocess.list2cmdline(run_cmd))
     if not args.skip_official:
         print("[官方评分]", subprocess.list2cmdline(score_cmd))
 
     if args.dry_run:
-        print(f"\n--dry-run 预检全部通过（0 API 调用）：题数 {len(t_objs)}，run_dir={run_dir}，off_dir={off_dir}")
+        print(f"\n--dry-run 预检全部通过（0 API 调用）：preset={args.preset}，题数 {len(t_objs)}，run_dir={run_dir}，off_dir={off_dir}")
         return 0
 
     need_key = (not args.skip_main) or (not args.skip_official)
@@ -210,13 +231,23 @@ def main() -> int:
     if len(valid) < n:
         print("⚠️ 警告：存在未成功评分的题目（上面已同时给出全部题记0口径均分）！")
 
+    v7_off = ROOT / "outputs/eval/v7-full-exp116-official-flash/official_scores.jsonl"
+    cur_off = off_dir / "official_scores.jsonl"
+    if v7_off.is_file() and cur_off.resolve() != v7_off.resolve():
+        print(f"\n=== 与 v7（同 116 题、同索引、同模型）0 API 配对对比：v7 vs {tag} ===")
+        subprocess.run([
+            sys.executable, str(ROOT / "scripts/eval/compare_two_official.py"),
+            "--base-a", str(v7_off), "--base-b", str(cur_off),
+            "--label-a", "v7", "--label-b", tag,
+        ], cwd=str(ROOT), check=False)
+
     v63_off = ROOT / "outputs/eval/v63-full-exp116-v6fix-official-flash/official_scores.jsonl"
-    if v63_off.is_file():
+    if v63_off.is_file() and cur_off.resolve() != v63_off.resolve():
         print("\n=== 与历史 v6.3（同 116 题、同索引、同模型）0 API 配对对比 ===")
         subprocess.run([
             sys.executable, str(ROOT / "scripts/eval/compare_two_official.py"),
             "--base-a", str(v63_off), "--base-b", str(off_dir / "official_scores.jsonl"),
-            "--label-a", "v6.3", "--label-b", args.tag,
+            "--label-a", "v6.3", "--label-b", tag,
         ], cwd=str(ROOT), check=False)
     return 0
 

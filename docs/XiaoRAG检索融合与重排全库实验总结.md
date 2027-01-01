@@ -1,6 +1,6 @@
 # XiaoRAG 检索融合、重排器与向量模型全库实验总结
 
-> 生成时间：2027-01-01 17:22:07
+> 生成时间：2027-01-01 22:30:58
 > 数据状态：**114/114 篇计划新文档全部完成解析、导出与终版索引构建**，所有离线融合、消融、重排器与 Embedding 代际实验均已跑完并落盘。
 > 费用说明：本总结中的新增离线实验（全库 14 策略融合、A 方案消融、4 个重排器 8 组复测、5 个 Embedding 模型混合检索与纯 Dense 对比）全部为**本地离线运行，0 API 费用**。文中最后给出在线付费主实验的预检与执行命令模板，由你自行决定何时付费执行。
 
@@ -23,6 +23,8 @@
 > **最新进展（2027-01-01 在线 `new100` 主实验跑完后追加）**：`new100` 在线主实验已完成（见 10.6 节：QL Acc +3.01pp、严格满分 +4pp、Token −3.53%，p=0.34）；随后针对“为什么离线显著在线弱”定位出**原版 20k 回答视图压缩漏斗**（原版视图压缩在 657 题上白丢 20~23 题金标找齐），并实现了可选的**页级多样性装填开关 `content_page_cap`**（默认 0 关闭，离线 657 题验证找回 +18/+20 题、零回退、p≈10⁻⁶，且让视图口径下 QL 对 RRF 优势重回显著 p=0.0201）——完整细节见 **第十一章**。
 
 > **🏆 最新主线成绩（2027-01-01 v7 集大成版 116 题跑完落盘，官方实测）**：在**同 116 题、同索引指纹（`sha256:e247486e...`）、同模型（`deepseek-flash`）、同官方规则评分器与抽取模型**条件下，**v7 官方均分 Acc 达 70.81%（严格满分率 66.38%，官方 F1 65.60%），相对 v6.3（Acc 63.91%、满分率 59.48%、F1 57.13%）分别净提升 +6.90pp、+6.90pp、+8.47pp**；配对 Bootstrap 95% CI **[+0.91, +12.94]pp**（不含 0）、精确置换检验 **p=0.0225**、Wilcoxon **p=0.0195**，统计显著！116/116 全部 `scored`、0 报错、0 个 402。完整配方、涨跌逐题归因与诚实边界见 **第十二章**。
+
+> **🛠️ 下一步后处理优化已落地待在线验证（2027-01-01，0 API 完成代码与离线验证）**：在 v7（70.81%）瓶颈解剖基础上，已完成 **P0-1（回答视图非点名补位名额 `max_extra_items` 8→50 纯预算填充，让 `000225` 类被白名单挡掉的分母行进入视图）** 与 **P0-2（评测精简模式下纯数值尾括号注释剥离，治 `000373` 被抽取器误杀为 Not answerable）** 代码落地，连同此前的**契约 E/G 修订**构成 **v7.1 组合改进版**（`run_v7_exp116.py --preset v71`，独立新目录不污染 v7）。离线回放已证实分母行进视图且 116 题金标页覆盖零回退、括号剥离在 116 题中只改动 `000373` 一题零误伤；**尚未跑付费在线验证**，详见 **12.9**。
 
 ### 1.2 当前项目处于什么水平？
 
@@ -1223,7 +1225,7 @@ v7 的 +6.90pp 总提升几乎全部来自视觉交付改进带来的视觉标�
 
 按失分归类（合计 33.861 分）：
 - **A. 页与证据已给但答错/部分分：25 题，丢 20.84 分（61.5%）**。细分为四个机制根因：
-  1. **OTSL `<fcel>` 标签污染表格视图、挤掉关键分母行**：80 道非 UNA 中有 **56 道（70%）**上下文含未清洗的 `<fcel>/<lcel>/<nl>` OTSL 原始标签及 LaTeX 显著性标记（如括号加小写字母上标）（且部分 `table_row` 记录 `body_text` 为空）。实证 `000225`：模型从 p4 正文准确读到“每天上网 71% + 每周 3-5 次 11% = **82%**”（与模型答案 `82` 吻合），但 p16 含分母 `Total for all 65+ (n=1,526)` 的那行 OTSL 文本（997 字符）**被挤出最终回答视图（`in_final_view=False`）**——模型手里只有百分比没有分母 n，只能交出 `82`（金标 `0.82 × 1526 ≈ 1251`）！`000219`（金标 4087 / 模型 1038）同属“百分比 × 分母 n 求人数”链条断裂（分母行缺失或 LLM 心算漏乘）。
+  1. **关键分母行未进入回答视图白名单（根因已核实修正：不是 OTSL 标签乱码占预算，而是审稿只点 3 条 + 补位硬名额 `max_extra_items=8` 把分母行挡在 `only_ids` 白名单外）**：实证 `000225`：模型从 p4 正文读到“每天上网 71% + 每周 3-5 次 11% = **82%**”（与模型答案 `82` 吻合），p16 含分母 `Total for all 65+ (n=1,526)` 的证据行（`ev_27e8a511343f8276bc9a2733`）**已经在 `task_contexts` 里**，但没有进入最终回答视图（`in_final_view=False`）——模型手里只有百分比没有分母 n，只能交出 `82`（金标 `0.82 × 1526 ≈ 1251`）！**更正说明（2027-01-01 落地 P0 前核实，详见 12.9.1）**：此前这里写成“`<fcel>` 标签污染把分母行挤出 20k 预算”不准确——`model_evidence_row` 本就调用 `_clean_otsl_display_text` / `_table_row_display_text` 把 OTSL 清洗成竖线文本/“表头：值”后才发给模型，该行发给模型的干净文本为 789 字符、**完全不含 `<fcel>`**（997 字符带 `<fcel>` 的是内部富视图 `task_contexts` 里的 `body_text` 原文）；且 `000225` 基线最终视图只用了 **8,645 / 20,000** 字符（预算剩 56.8% 没用满），分母行是被 **8 条补位名额白名单**挡住的，不是被字符预算挤掉的。`000219`（金标 4087 / 模型 1038）同属“百分比 × 分母 n 求人数”链条断裂（分母未取准或 LLM 心算漏乘）。
   2. **纯格式/括号注释/空格触发 ANLS 或抽取器误杀（约 3.8～4 分白丢，最易修）**：
      - `000373`（最冤的 1 分）：模型 raw 输出为 **`155.98 (proposed dividend for 2002-2003 was lower, not higher, than for 2001-2002)`**——正确答案 `155.98` 已在开头，但模型违反契约 E 加了含 `not` 的括号辩解句，导致抽取器把整句抽成 `Not answerable`（0 分）。若在交付抽取器前用纯代码剥除数值后的括号注释，即可还原 `155.98`；
      - `000372`（List）：5 位董事姓名全对，仅因金标 `Mr.R.A.Shah` 无空格、模型写 `Mr. R.A. Shah` 多空格，List 字符串比较从 1.0 扣到 **0.846**（丢 0.154）；
@@ -1238,13 +1240,306 @@ v7 的 +6.90pp 总提升几乎全部来自视觉交付改进带来的视觉标�
 
 | 优先级 | 改进项 | 作用机制与目标题 | 额外 LLM 成本 | 预期可捞空间（诊断估算，非承诺） |
 |---|---|---|---|---|
-| **P0-1（纯代码）** | **视图层 OTSL `<fcel>`/LaTeX 显著性标记清洗 + 清理空 `table_row`**：`<nl>` 转换行、`<fcel>` 内容用竖线拼接、`<lcel>` 合并占位展开或跳过、去掉无读数意义的字母上标显著性标注 | 减少 20%~30% 无意义标签字符，让分母行（如 `n=1,526`）与完整表格行进视图；提升 Table/跨页读数 | **0**（纯本地字符串处理） | 直接针对 Table 8.15 分失分与 `000225` 类分母缺失，间接改善约 **2～4 分** |
-| **P0-2（纯代码）** | **回答交付抽取器前的数值括号注释强制剥离**：当 `status=answered` 且答案为“数值开头紧跟左括号注释”时按契约 E 只保留数值本体 | 治 `000373` 括号 `not higher` 被抽取器误抽成 Not answerable | **0** | **+1 分**（约 +0.86pp），极确定性 |
-| **P1-1（窄门控）** | **解除“视觉外观类 impossible 不补图”死锁 + 视觉外观题 0 图窄兜底**：仅对题面明确问颜色/红字/图标题/logo 外观或 `reviewer_impossible` 且理由为“文本无颜色/样式信息”的窄子集，补发 1～2 页整页原图给回答器；**绝不碰普通 0 图纯文本题和 UNA 默认策略** | 治 `000393` 红字、`000391` 图标题、`000412` 图 listing 等“有图没发”错题 | **0 额外 LLM 调用**（只多发图，略增图 Token） | 目标 3～5 题，预计可救 **1～3 分**，需小样本验证 UNA 不误伤 |
-| **P1-2（先离线回放）** | **UNA 显式条件未匹配护栏**：纯代码提取题面 4 位年份/关键约束对象，若未在最终引用证据文本中出现（如问 2018 证据只有 2016、问 aircraft 证据只有 car），拦截 ready 直接上浮或提示核对条件 | 针对 `000384`（2018 vs 2016）、`000374`（2003 vs 2002）等年份陷阱 | **0**（离线回放先测，若上线规则触发也只增核对提示） | 7 道 UNA 硬答中预计可拦 **2～4 道（+2～4 分）**；必须用已落盘 v7 trace **0 API 先算 80 道非 UNA 误伤率**，净收益为正再上线 |
+| **P0-1（纯代码）** | **放开回答视图 `conservative_append` 非点名补位的条数硬名额：`answer_view_filter_max_extra` 8 → 50（实测等价于纯 20k 字符预算填充）**（已落地，见 12.9.2；替代此前误判的 OTSL 清洗方案） | 让已在基础 20k 视图内、但被 `only_ids` 白名单挡掉的同页补充行（如 p16 分母行 `n=1,526`、邻块表格行）在字符预算内自然补入；只动最终回答视图，不动审稿器视图与点名优先级 | **0 额外 LLM 调用**（仅回答器输入略增，平均 +12.25% 视图字符） | 离线回放已证实 `000225` 分母行进入视图（116 题金标页覆盖 0 回退）；实际分数提升需在线验证 |
+| **P0-2（纯代码）** | **回答交付抽取器前的数值尾括号注释剥离**：评测精简模式下，当答案严格为“数值本体 + 纯括号尾 + 可选 `[ev_...]` 引用”时只保留数值本体与引用（已落地，见 12.9.3） | 治 `000373` 括号 `not higher` 被抽取器误抽成 Not answerable | **0**（纯本地正则，0 额外调用） | **+1 分**（约 +0.86pp）的高确定性空间（仍需抽取器实际返回 `155.98` 验证，规则分已验证 1.0） |
+| **P1-1（窄门控）** | **解除“视觉外观类 impossible 不补图”死锁**（注：原“颜色关键词正则触发补图”设想已弃用，非正则模型自主 Open 方案已落地为 `review_condition_gate`，见 **12.10**） | 治 `000393` 红字、`000391` 图标题、`000412` 图 listing 等“有图没发”错题 | **0 额外 LLM 调用**（只多发图，略增图 Token） | 非正则方案代码已就绪（默认关闭），先用 16 题小诊断集实测 |
+| **P1-2（先离线回放）** | **UNA 显式条件未匹配护栏**（注：原“4 位年份正则抽取”设想已弃用，改为模型抽取条件槽位 + 程序原文 span 核验的非正则方案，已落地为 `review_condition_gate`，见 **12.10**） | 针对 `000384`（2018 vs 2016）、`000374`（2003 vs 2002）等条件陷阱 | **0 额外 LLM 调用次数**（改现有审稿器输出契约） | 非正则方案代码已就绪（默认关闭），先用带误伤对照的 16 题实测 |
 | **P2（阅读器结构能力）** | **人数换算程序辅助（Decimal 算 `percent × n`）+ 视觉计数走分图/bbox 清点（复用仓库已有 `visual_count.py` 思路）**：避免 LLM 心算 `0.82×1526` 与一次性看整页估数 | 治 `000219`/`000225` 百分比乘 n 漏乘、`000422`/`000738` 图内计数漏数 | 规则内最多复用已有视觉级联调用预算 | 针对 Int 剩余 12 分与计数类失分，属于中期模块升级方向 |
 
-**总体判断**：116 题上 **70.81% 远未到极限**（干净 110 题已相当于 74.67%，理论上限 98.28%）。P0 纯代码层（OTSL 清洗 + 数值括号剥离）零 API 成本、风险最低，建议优先落地并用离线 trace 回放验证视图改善；P1 的 UNA 条件护栏与视觉补图先用落盘 trace 做 0 API 净收益模拟，确认“正收益、低误伤”后再考虑付费在线验证。
+**总体判断**：116 题上 **70.81% 远未到极限**（干净 110 题已相当于 74.67%，理论上限 98.28%）。P0 纯代码层（**P0-1 放开非点名补位白名单条数名额** + **P0-2 数值尾括号剥离**）已完成代码落地与 0 API 离线回放/单测验证（详见 **12.9**）；P1 的 UNA 条件护栏与视觉补图下一步先用落盘 trace 做 0 API 净收益模拟，确认“正收益、低误伤”后再考虑付费在线验证。
+
+
+
+### 12.9 P0 纯代码优化落地记录与 0 API 离线回放验证（2027-01-01）
+
+本节记录用户批准“P0 直接改代码”后的实际落地内容、动手前核实出的事实更正、离线精确回放扫描结果与测试结论。**全程 0 API 调用，未花一分钱；未代跑任何付费在线验证，v7 历史成绩仍为已落盘的 70.81%。**
+
+#### 1. 重要事实更正：`<fcel>` 早已清洗，模型根本看不到乱码（之前看错了视图层）
+
+动手改 P0-1 前核查 `src/online/context_views.py` 发现：
+- **`model_evidence_row`（第 663～705 行）本来就是发给模型的清洗入口**：
+  - 非 `table_row` 且含 OTSL 标记的行会走 `_clean_otsl_display_text`（第 438～477 行），调用 `doc_parser.table_structure.parse_table_text` 把 `<fcel>` 网格展开后用 `" | "` 竖线拼接（失败兜底按标签切分拼接）；
+  - `record_type == "table_row"` 的行会走 `_table_row_display_text`（第 410～431 行），把 `table_row.cells` 渲染成 `表头：值` 单行文本。
+  - 预算计费 `evidence_prompt_view` 里的 `cost` 同样按 `model_evidence_row` 清洗后的紧凑 JSON 字符数计算——**计费口径与发送口径一致，清洗后的短文本既省预算又干净**。
+- **此前误判来源**：12.8 旧版看到的 997 字符 `<fcel>` 文本来自内部富视图 `result["task_contexts"]` 里的原始 `body_text`（排查脚本直接读了富视图原文，没走 `model_evidence_row`）。对 `000225` 分母行 `ev_27e8a511343f8276bc9a2733` 实测：
+  - 富视图原始 `body_text`：997 字符，含 `<fcel>`；
+  - 真正发给模型的 `model_evidence_row(...)["text"]`：**789 字符，`<fcel>` 为 `False`（0 个乱码标签）**，内容干净可读且完整保留分母：`Total for all 65+ (n=1,526) | Total for all 65+ (n=1,526) | 59%\nGender | ... | Male (n=612) | ...`（各人群 `n=612 / 914 / 531 / 401 / 244 / 350 / 598...` 全部在）。唯一残留是少量 LaTeX 上标写法如 `\(65^{{b}}\)`（显著性字母标记，占字符极少，不构成分母丢失原因）。
+- **真正根因链条（trace 逐项核实）**：
+  1. 该分母行（`record_type="text"`，`retrieval.mode="neighbor_expansion"`，物理页 `page_numbers=[16]`）**已经在 `task_contexts` 内**，也在 20k 基础视图 `evidence_prompt_view`（33 行、`used_chars=19,942`）的**第 22 位（0 起）**；
+  2. 它位置靠后的原因：`content_page_cap=1` 让**其他每个页（p22、p20、p3、p13、p23、p10、p19、p18、p2、p21、p8 等）的首行**都排在 p16 的邻块补充行前面（页级多样性本身是对的）；
+  3. 审稿器 `latest_review`（`status='ready'`）自己只算了 `71%+11%=82%`，只点名了 **3 条** `answer_evidence_ids`（p4 百分比相关行等），**没有点名 p16 分母行**；
+  4. `conservative_append` 在 `context_views.py:856–860` 用 `len(appended_ids) < max_extra_items`（**硬上限 8 条**）生成 `appended_ids`，最终白名单 `answer_only_ids` 只有 12 行（3 点名 + 8 补位 + 1 `full_scan` 白名单），随后 `evidence_prompt_view(..., only_ids=answer_only_ids)` **先被 `only_ids` 白名单卡掉分母行**——`000225` 基线最终视图只用了 **8,645 / 20,000 字符（剩余 56.8% 预算白白闲置）**，分母行根本没机会竞争字符预算！
+  5. 同时注意：`runs.jsonl` 的 `context_evidence` 显示 p16 其实在上下文里（页级指标显示 p16“已覆盖”），但模型拿到的是 p16 的其他文本行，**唯独缺了带 `n=1,526` 的那一行**。这就是为什么“页级金标召回”看不出 `000225` 的病根。
+
+#### 2. P0-1 落地方案：`answer_view_filter_max_extra` 8 → 50（纯字符预算补位，不碰审稿视图）
+
+**关键架构事实**：`build_reviewer_answer_view` 在全工程生产代码里**只有 `src/online/chat.py:1071` 一处调用，位于整个审稿循环结束之后**。调整它的 `max_extra_items` **只改变最终回答器看到的证据视图，审稿器每一轮的输入（`chat.py:843` 的 `evidence_prompt_view`）完全不受影响**——这与当初 `cap=1` 全局改动波及审稿器导致拒答翻转的教训完全不同。
+
+**0 API 离线精确回放方法**（脚本 `var/debug/replay_answer_view_cap_sweep.py`）：
+- 输入只读本地文件：v7 落盘的 116 个 `turns/*.json`、索引 `manifest.json` 的 `page_number_offsets`、官方评分落盘 `official_scores.jsonl`。
+- 按 `chat.py:957–1352` 原样重建全部视图输入参数：合并 `ledger_view_priority`（由落盘 `candidate_ledger["items"]` 精确复算 `evidence_ids_for_view(max_ids=32)`）、`parent_boost_view_ids`、`scope_priority_ids` / `scope_append_only_ids`、`hint_priority_ids`（直接调用 `AdaptiveChatEngine._hint_asset_priority_ids`）、`final_open_ids`（累加各轮 `open_evidence_ids`），并复现 `order_enum_boost_contexts_for_view`、`enum_page_boost` 40k 整页装填覆盖分支、`scope_guard` 锁定页过滤与 `candidate_pages` 交付后 `attached_ids` 视图重建；`pool_kwargs` 使用 v7 `frozen` 原值（`content_first`、`asset_card_max_items=20`、`asset_card_char_ratio=0.25`、`protect_full_scan_inventory=True`、`content_page_cap=1`）。
+- **基线回放精度校验（`max_extra_items=8`）**：
+  - 与线上落盘 `answer_view_evidence_ids` **集合完全一致：含交付重建口径 109/116（94.0%）**，`pre_delivery` 口径 103/116；
+  - 剩余 7 题差异全部来自线上 `candidate_pages` 重建时还会读 `service._last_accepted_evidence` 内存缓存里“已过门禁但没进 20k `task_contexts`”的预算外溢行（该缓存按设计不落盘，见 `src/online/service.py:186–188` 注释），离线只有 `task_contexts` 可用；
+  - 但**金标页找齐判定一致率为 79/79（100%，零一题误判）**——对页覆盖与装填参数评估完全可靠。
+
+**先看页级金标覆盖的天花板（79 道有金标页题）**：
+- `task_contexts` 里金标页全齐的题数上限是 **73/79**（另 6 题本身在 `task_contexts` 里就没凑齐全部金标页，其中 4 题靠部分页也拿了满分，2 题 `000378`/`000905` 丢了分）；
+- 基线 `pre_delivery` 视图金标页找齐为 **71/79**，micro 金标页召回 **117/119**；
+- 仅有的 2 道“`task_contexts` 金标页齐但视图没齐”的题是 **`000371` 与 `000909`**，**这两题 v7 官方分都已经是满分 1.0**，且把 `max_extra` 提到 50 也不会改变（不是条数名额导致）；
+- **结论**：对非满分题而言，回答视图的“金标页级覆盖”早已饱和，`max_extra_items` 的价值不在多找新页，而在于**把已经进视图的那一页里的关键行（如分母行、表格合计行）放进来**。
+
+**`max_extra_items` 参数扫描（116 题全量离线回放）**：
+
+| `max_extra_items` | 平均证据行数（/题） | 平均 `used_chars`（字符） | 平均字符相对基线 | 金标页找齐（/79） | 相对基线找齐增/减 | `000225` 分母行入视图 | `000225` `used_chars`（行数） |
+|---:|---:|---:|---:|---:|---:|:---:|---:|
+| **8（v7 基线）** | 24.2 | 16,224 | — | 71 | — | **否** | 8,645（12 行） |
+| 12 | 25.0 | 16,782 | +3.44% | 71 | +0 / −0 | 否 | 11,012（16 行） |
+| 16 | 26.0 | 17,228 | +6.19% | 71 | +0 / −0 | 否 | 13,135（19 行） |
+| 20 | 27.0 | 17,630 | +8.66% | 71 | +0 / −0 | **是**（第 23/23 行） | 15,870（23 行） |
+| 24 | 27.8 | 17,906 | +10.37% | 71 | +0 / −0 | 是（第 23/27 行） | 17,500（27 行） |
+| 32 | 28.4 | 18,131 | +11.75% | 71 | +0 / −0 | 是（第 23/33 行） | — |
+| **50（v7.1 采用）** | **28.6** | **18,211** | **+12.25%** | **71** | **+0 / −0** | **是（第 23/33 行）** | **19,942（33 行）** |
+
+**选 50 而不选 24 的四个硬理由（全部有离线数据支撑）**：
+1. **50 在 116 题上等价于“完全不设条数上限、只按 20k 字符预算补位”**：把校验上限临时放宽到 100,000 模拟无上限补位后，与 `max_extra_items=50` 的 `pre_delivery_ids` 对比，**列表顺序完全相同 116/116、集合相同 116/116**！因为 20k 基础视图本身的非点名行数就不超过 50。这意味着 50 不是一个“拍脑袋调出来的魔法数字”，而是**现有参数允许范围内的“纯预算约束档”**——机理解释最干净（取消人为条数配额，统一由字符预算约束），写论文也最站得住。
+2. **现有代码原生支持，零改动视图核心代码**：`context_views.py:811` 和 `chat.py:193` 的现有校验本来就是 `0 <= max_extra_items <= 50`。因此 `context_views.py` 和 `chat.py` **一行都不用改**，也不会影响 `run_xiaorag.py` 的全局默认值 `8`（历史所有实验默认参数不变，可复现性完整保留）。
+3. **结构安全、不挤点名、相对顺序不变、金标覆盖零回退**：
+   - 与基线相比，`pre_delivery_ids` 中**基线已有行的相对先后顺序在 116/116 题上完全不变**；
+   - **110/116 题是严格超集（只多不少）**；其余 6 题合计仅 13 条同页非金标冗余行因其他页的每页首行按 `content_page_cap=1` 优先进入而超出 20k 预算被省略，**没有任何一题的金标页覆盖下降（+0 / −0）**，且审稿点名证据（`priority_ids`）永远最先落位；
+   - `000225` 的分母行在 `max_extra=50` 下位于视图第 23/33 行（位置居中，且全部 33 行总字符 19,942 恰好都在 20,000 预算内，不会被尾部截断）。
+4. **Token 成本增量极小**：`used_chars` 增加只发生在最终回答器**一次**模型调用的 evidence 输入里（平均 +1,987 字符/题，+12.25%）；粗按英文/JSON 约 3.5～4 字符/token 估算，每题多约 **500～570 输入 token**，116 题合计约多 **5.8～6.6 万输入 token**，相对 v7 一轮主跑总 Token **2,965,913** 仅约 **+2.0%～2.2%**（费用增量只占整轮开销的零头）。真正需要留意的是账户余额要够**一整轮全新 116 题主跑 + 官方抽取评分**（量级与 v7 主跑相当），而不是这 2% 的增量。
+
+**诚实风险边界（不吹牛）**：
+- `max_extra=50` 会改变 **53/116** 题的回答视图集合（其中 v7 已满分题 **29/77**，平均每题多 7.4 行；非满分题 **24/39**）。尽管只多给非点名证据、不改点名与相对顺序，模型仍可能因上下文变长产生输出波动，所以**离线回放不能承诺在线分数必涨**，最终要用付费在线 A/B 实测。
+- 对 `000225` 本身，审稿 `reason` 里仍写着 `71%+11%=82%`（`review_handoff=on` 会把该理由转给回答器作参考），P0-1 解决的是“**让模型终于能在视图里看到 `n=1,526` 这个分母**”，配合已有的契约 D 条（百分比换算人数必须乘 `n` 并四舍五入取整），给模型创造了算对 `1251` 的条件，但模型是否听从 D 条完成换算仍需在线实测检验。
+
+#### 3. P0-2 落地实现与影响面核对（数值尾括号注释剥离）
+
+**代码位置**：`src/online/answering.py`
+- 新增纯函数 `_strip_numeric_tail_parentheticals(text)`，在 `EvidenceAnswerer.answer` 的 `_validate_candidate` 中、`_coerce_list_answer_to_text` 之后与 `normalize_chat_answer_citations` / `validate_chat_answer` 之前调用。
+- **严格门控：只在 `self.output_instruction` 非空时启用**（`runner.py:359–362` 证实 `output_instruction` 仅在 `--concise-answers` 开启时非空，日常对话 `output_instruction=""` 完全不执行剥离，保留模型自然解释句，保护所有默认对话行为与旧单测）。
+- **匹配规则（`fullmatch` 整串锚定，宁漏勿错）**：
+  - 开头：数值本体（可带负号、小数点/千分位分隔，可选 `%` 或 `million`/`billion`/`thousand`）；
+  - 中间：一个或多个括号组（支持半角 `(...)` 与全角 `（...）`，括号内不允许换行或嵌套括号）；
+  - 末尾：只能是空白和 `[ev_...]` 引用标签。
+  - 输出：`数值本体 + 原样 [ev_...] 引用集合`（用空格连接各引用标签）。因为 `[ev_...]` 一个不少地保留，`validate_chat_answer` 的“正文引用集合 == `evidence_ids` 数组”严格校验照常通过，无需放宽任何引用规则。
+  - 不动的情况（均有单测）：`1981-82 (EST)`（年份区间非纯数值头）、`["Andheri (Mumbai)", ...]`（列表非数值头）、`400 (approx) to 500`（括号后还有正文）、`155.98 (see (note 2))`（嵌套括号）、`15:04 (UTC)`（时间含冒号不匹配纯数值模式）等。
+  - 审计保真：`self.last_raw_candidate` 在清洗**之前**赋值，仍保存模型返回的原始 JSON 供事后审计。
+
+**0 API 影响面与官方规则双重核对**：
+- **影响面极小、零误伤满分题**：把该函数应用到 v7 落盘的全部 **116 题 `result["answer"]`**，**116 题里只有 `000373` 这 1 题会被改动，其余 115 题（含全部 77 道满分题）输出逐字不变**！`000373` 的变换为：
+  - 改前：`155.98 (proposed dividend for 2002-2003 was lower, not higher, than for 2001-2002) [ev_423fc342399be080efec03cc][ev_e1c3cece305f6a6c66a61d89]`（抽取器误抽为 `Not answerable`，官方 Float 得 0 分）；
+  - 改后：`155.98 [ev_423fc342399be080efec03cc] [ev_e1c3cece305f6a6c66a61d89]`；经 `runner.py` 的 `prediction_without_citations` 去掉引用标签后，交给官方评分器的 `prediction` 就是干干净净的 **`155.98`**。
+- **为什么剥括号绝不损害官方规则分**：直接核查官方 `datasets/MMLongBench-Doc/eval/eval_score.py:62–76` 的 `get_clean_string`，第 71 行本身就是 `s = re.sub(r'\s*\([^)]*\)', '', s).strip()`（注释 `# remove parenthesis`）——官方规则评分本来就无视括号内容！之前扣分的唯一原因是**官方流程先调 LLM 抽取器从长句里抽 `pred`**，LLM 看到括号里的 `not higher` 误判整句在否定答案而吐出 `Not answerable`。把数值尾括号提前剥掉后，`prediction` 变成纯数值，抽取器失去被误导的文本；0 API 实测官方规则函数 `eval_score("155.98", "155.98", "Float") = 1.0`（对照 `eval_score("155.98", "Not answerable", "Float") = 0.0`）。
+
+#### 4. 与契约 E/G 修订的关系：v7.1 是“三项叠加”，写论文注意归因口径
+
+当前源码相对 v7 跑批时（2027-01-01 下午）的代码，累计包含**三项**后处理/装填层变化：
+1. **契约 v3 的 E/G 条修订**（12.6 节末已记录）：E 条要求原文以 `million/billion/thousand` 标注时保留数量级后缀（直接针对 `000418` 金标 `399 million`、模型只写 `399` 得 0 分的案例）；G 条去掉 `The text is` 前缀改为原文短语直写（消除 `000511` 类 ANLS 长度稀释隐患）。
+2. **P0-1**：`answer_view_filter_max_extra` 8 → 50（`--preset v71` 带入）。
+3. **P0-2**：评测精简模式下纯数值尾括号剥离（代码内建，`--concise-answers` 开启时自动生效）。
+
+因此如果直接运行 `--preset v71`，跑出来的是 **v7.1 组合改进版**，它与 v7（70.81%）配对对比的 Δ 是**这三项叠加的合并净效应**，不是 P0-1 或 P0-2 各自的单变量因果效应。论文里建议表述为“在 v7 基础上进一步集成输出契约细化、回答视图非点名证据预算填充与答案尾注清洗三项后处理优化”，不要拆写成单模块独立提升多少分。
+
+#### 5. 代码落地清单、测试与预检结果（0 API）
+
+**改动文件清单**：
+- `src/online/answering.py`：新增 `_strip_numeric_tail_parentheticals` 与 `_TAIL_PAREN_ANSWER_RE`，接入 `_validate_candidate`（仅 `output_instruction` 非空时启用）；
+- `scripts/eval/run_v7_exp116.py`：
+  - `build_v7_run_cmd` 新增 `answer_view_filter_max_extra: int = 8` 参数（校验 `0..50`；非 8 时通过 `extra_args` 在参数列表末尾追加 `--answer-view-filter-max-extra`，覆盖 `run_holdout100.py` 写死的 `8`）；
+  - CLI 新增 `--preset {v7, v71}`（默认 `v7`）与 `--max-extra`（可选显式覆盖）：
+    - `--preset v7`（或不传任何新参数）：`tag=v7-full-exp116`、`max_extra=8`，主跑命令与历史 v7 **逐字一致**（`test_v7_config.py` 与新增单测双重锁定）；
+    - `--preset v71`：自动解析为 **`tag=v71-full-exp116`、`max_extra=50`**，输出到全新独立目录 `outputs/eval/v71-full-exp116-run` 与 `outputs/eval/v71-full-exp116-official-flash`，绝不碰 v7 历史目录（有专门单测断言 `--output-dir` 指向 `v71-full-exp116-run` 且不包含 v7 目录）；
+  - 跑完官方评分后自动做 0 API 逐题配对对比：**先对比 v7（同 116 题 70.81%）**，再附对比 v6.3（对比 `cur_off` 与基线文件相同则自动跳过防自比）；保留内置 402/401 欠费与密钥错误自动止损保护。
+- `tests/test_p0_view_and_answer_clean.py`（新建，**6 个测试函数**）：覆盖括号剥离正例与 8 个保守不动边界样例、引用集合保留与 `validate_chat_answer` 通过、`last_raw_candidate` 原样保留、`output_instruction` 为空时不剥、合成多页上下文验证 `max_extra=50` 能把第 12 位之后的分母行补进模型视图且点名行在前、`run_xiaorag.build_parser()` 真实解析确认 `50` 覆盖生效、`--preset v71` 与默认 dry-run 目录隔离与参数正确性。
+
+**测试与离线验证结果（全部 0 API）**：
+- 新增单测文件 `test_p0_view_and_answer_clean.py` 单独运行：**6 passed（0 失败）**；与 `test_answer_contract.py`、`test_answer_view_filter.py`、`test_context_view_page_cap.py`、`test_v7_config.py` 合跑定向测试亦全部 0 失败通过；
+- `run_xiaorag.build_parser()` 对 v7.1 生成的完整命令行实测解析：`answer_view_filter_max_extra = 50`；
+- 两种 `--dry-run` 预检：`--preset v7 --dry-run` 与 `--preset v71 --dry-run` 均通过（0 API，任务哈希与 `task_set_sha256` 校验一致）；
+- 全量回归测试：**`1268 passed, 1 skipped, 6 xfailed, 42 subtests passed in 433.48s`（0 失败、0 错误）**。该批次启动收集时新增测试文件含前 5 个 P0 测试（总数由历史 1270 项变为 1275 项，与 `1268+1+6=1275` 精确吻合）；第 6 个补充的 v7.1 目录隔离测试随后在同一最终代码树上单独运行通过（`test_p0_view_and_answer_clean.py` 单文件 6/6 全过），所有源码与脚本在该全量跑完后未再做任何改动；
+- **尚未执行任何付费在线跑批**，因此目前没有任何 v7.1 在线 Acc 数字，70.81% 仍是当前唯一已落盘的 v7 系在线官方成绩。
+
+#### 6. 付费在线验证命令（由你在自己的 PowerShell 里执行，我不代跑）
+
+```powershell
+# 0. 确认当前会话有密钥与足够余额（一整轮 116 题主跑 + 官方抽取评分，预算建议按 v7 同量级准备）
+$env:XIAORAG_LLM_API_KEY="你的DeepSeek密钥"
+
+# 1.（可选，0 API）先看一眼将要执行的命令与输出目录：
+.\.venv\Scripts\python.exe scripts\eval\run_v7_exp116.py --preset v71 --dry-run
+
+# 2. 正式跑 v7.1（自动全新目录 v71-full-exp116-*，若中途 Ctrl+C 中断可用同命令续跑）
+.\.venv\Scripts\python.exe scripts\eval\run_v7_exp116.py --preset v71
+
+# 3. 跑完后也可随时用 0 API 重新做 v7.1 vs v7 的配对检验（脚本结尾已自动跑过一次，这条供单独复查看）：
+.\.venv\Scripts\python.exe scripts\eval\compare_two_official.py `
+  --base-a outputs/eval/v7-full-exp116-official-flash/official_scores.jsonl `
+  --base-b outputs/eval/v71-full-exp116-official-flash/official_scores.jsonl `
+  --label-a "v7" --label-b "v7.1"
+```
+
+
+
+### 12.10 非正则 P1 机制落地：`review_condition_gate`（条件槽位核验 + 通用按需开图）与 16 题小诊断集
+
+#### 1. 为什么放弃“颜色正则 / 年份正则”路线：慢不是瓶颈，打地鼠与泛化才是
+
+- **速度实测（本机 0 API）**：现有正则护栏 `review_guard.py` 在 **3.3 万字普通英文文本**上平均耗时 **1.24 毫秒**，在 **4.4 万字塞满触发词的极端文本**上平均 **2.08 毫秒**；20k 证据视图约零点几毫秒到 1 毫秒，相对一次 **3～15 秒**的 LLM 调用占比不到万分之一。因此放弃正则绝不是因为“慢”。
+- **真正原因是架构与学术合理性**：今天为年份幻觉写 `\d{4}`、明天为位置写地名表、后天写颜色表，本质是**对着这 116 道错题答案写规则补丁**——换种问法、换个数据集就失效，规则越堆越难维护，写进毕业论文容易被质疑“面对测试集编程”。项目中 `review_guard.py` 只拦“审稿自白承认改条件”（本次 7 道 UNA 审稿器未自白，护栏 0 触发）、以及 `search_scope`（065f185）在另一批题上负收益 −7.69pp，都是纯经验补丁泛化脆弱的实证。
+- **职责划分原则**（本次落地的核心设计哲学）：
+  - **语义理解交给模型**：判断“题目有哪些显式限定条件（年份/城市/人群/型号/颜色，类型不限）”“需不需要看原图”“哪句原文支持这个条件”由审稿模型完成，代码**不枚举任何名词类型**；
+  - **程序只做与语义无关的通用硬契约核验**：核验模型声明的证据原句片段（`evidence_span`）是否真的逐字出现在当前证据文本里、证据 ID 是否合法、状态是否满足放行约束。这与 P0-2 对齐官方 `get_clean_string` 同属“格式/契约对齐”，不是针对某道错题的语义正则。
+
+#### 2. 源码核查发现：模型主动开图的执行链路在 v7 里已经存在，只是被提示词窄化了
+
+动手前逐行核实源码，确认不需要给 `open_evidence_ids` 发明新通道：
+1. **`open_evidence_ids` 后端本来就对 `ready` / `impossible` / 最后一轮生效**：
+   - `chat.py:925–929`：每轮审稿后都收集 `review["open_evidence_ids"]` 进 `final_open_ids`（不看 `status` 是否为 `ready`）；
+   - `context_views.py:845–846`：`has_vision_assets` 时 `final_open_ids` 自动并入 `selected_ids`（进入 `only_ids` 白名单与优先保留集）；
+   - `chat.py:1218`：`build_final_open_images` 在 `strict_image_citation` 判断之前执行，**即使审稿判了 `impossible` 也会把请求的原图发给最终回答器**。
+2. **真正限制它的两处**：
+   - 提示词把用途窄化了：`planner.py:305` 原文只让审稿器在“`record_type=asset` 资产清单卡片正文为空”时填 `open_evidence_ids`，审稿器遇到“问颜色/图内细节”自然想不到用它要原图；
+   - 非点名的候选页自动补图（`answer_context_page_delivery`）在 `impossible` 且 `promotion_gate=strict_image_citation` 时被跳过（`chat.py:1258`）。
+3. **官方评分器只读 `prediction` 文本，不看运行时 `status`**：
+   - `runner.py:242,253`：`prediction` 始终取回答器答案原文去引用标签，仅当 `run["status"] == "error"` 才记错误跳过；
+   - `official_mmlong.py:227–235`：官方抽取循环只跳过 `run is None` 或 `run["status"] == "error"`，其余（包括 `run["status"] == "impossible"`）一律把 `prediction` 放进官方提示词 `Analysis:` 字段交给抽取模型。
+   - 这意味着：**当审稿器因文本缺视觉细节判 `impossible` 但同时填了 `open_evidence_ids` 时，系统会把原图发给回答器；只要回答器看图写出了正确答案原文，这段文字照样进入 `prediction` 被官方正常评分**（`000393` 之前得 0 分是因为根本没发图、模型自己写了拒答句）。因此非正则开图方案**一行视觉放行门控代码都不用改**。
+
+#### 3. `review_condition_gate` 机制设计与代码实现（全部默认关闭）
+
+借鉴 **MAGE-RAG 的 `Open` 动作与 Final Open**、**SLIDERS 的“证据必须绑定原文 span”** 与 **LongHarness 的“显式未解决缺口/条件状态”** 思想，落地为一个可选开关：
+
+- **开关与默认零污染**：
+  - CLI：`run_xiaorag.py --review-condition-gate {off,on}`，默认 `off`；仿照 `context_view_content_page_cap` 的惯例，**仅当 `on` 时才写入 `_config` 的 config/frozen**——默认运行的 `frozen` 与历史配置逐字节一致（单测已断言 `"review_condition_gate" not in _config(默认参数)`）。
+  - `AdaptiveChatEngine` 新增参数 `review_condition_gate: str = "off"`（非法值抛 `ValueError`）；`runner.py` 在开启时把 `REVIEW_CONDITION_GATE_EXTRA` 追加到审稿器的 `extra_system_rules` 末尾，**`REVIEWER_SYSTEM_PROMPT` 原文一字未改**。
+  - 契约解析：`validate_evidence_review` 的 `allowed` 增加 `"condition_checks"`，与 `ledger_notes` 完全一致地采用**“仅当模型显式输出时保留 + 宽松清洗”**模式（`sanitize_condition_checks` 绝不抛 `ValueError`，避免小格式瑕疵触发 `complete_json` 付费重试；最多保留 10 条）。未输出该键时返回字典与历史逐字节一致。
+- **模型侧新契约（`REVIEW_CONDITION_GATE_EXTRA`）要点**：
+  - `open_evidence_ids` 通用化为“请求查看证据原图”动作（明确优先于前文仅针对空 asset 卡片的描述）：凡答案依赖文本/OCR 未保留的视觉属性（颜色样式、布局、图内细节与计数等，类型不限），可填相关证据 ID（最多 4 个）；**倾向 `impossible` 时若原图可能含答案，判 `impossible` 同时填 `open_evidence_ids`**，让最终回答器看原图后再决定。
+  - 每次复核输出 `condition_checks` 数组：`{"condition": "题面条件原话", "status": "supported"|"missing", "evidence_span": "证据原文照抄或空串"}`。明确：只抽回答本题必须满足的显式条件（一般 1～5 个），**纯位置参照页码不算数据条件**（吸收 V2 补检规则里防页码误伤的经验）；合法等价表述（`FY18`、`2017-2019` 区间涵盖所问年份、明确指代等）算 `supported`；有任一 `missing` 不得判 `ready`（应 `need_more` 补检或 `impossible` 并说明缺口，需要看图同时填 `open_evidence_ids`）。
+- **程序侧通用硬规则（`src/online/condition_gate.py`，无任何名词正则）**：
+  1. **原文 span 核验**：声明 `supported` 的条件，`evidence_span` 忽略空白差异后必须能在当前审稿视图某条证据 `text` 中子串找到，且长度 ≥ 4 字符（防单数字如 `"4"` 乱匹配）。找不到记为 `span_unverified` 并计入未核验通过；`missing` 自然未通过。
+  2. **状态联动**：**只拦 `ready`**——当 `review.status == "ready"` 且存在未核验通过条件时，用 `validate_evidence_review` 构造合法的 `impossible` 审稿结果：清空 `answer_evidence_ids` 与 `new_evidence_groups`，**保留 `open_evidence_ids`**（让请求的原图照样发给回答器），`reason` 换为点名缺失条件、不含替代数值的说明。随后走现有流程：回答器在 `answer_mode="partial"` + `review_handoff` 备注 + 已打开原图下做最终判断（证据/图里真能满足条件就作答，真缺条件就拒答）。`need_more` 不强行改判，保留审稿器补检机会；`condition_checks` 为空或缺字段时不强杀 `ready`（防止模型漏填字段引发全局误拒答）。
+  3. **可审计落盘**：`result["review_condition_gate_events"]` 记录每轮 `triggered`、条件数、核验通过/缺失/span 未过数，以及每个条件的 `declared_status`、匹配到的 `matched_evidence_ids` 等，方便离线复盘“到底是门控误伤还是模型随机波动”。
+- **诚实边界（残余风险）**：程序能严格保证 `evidence_span` 在原文里真实存在，但无法纯程序保证“这段原文语义上对应 condition”——模型理论上仍可能把 `May 2016` 的 span 配给 `May 2018` 条件并勾 `supported`。因此**它必须经在线小样本实测检验**，不能当作离线已证收益。
+
+#### 4. 16 题小诊断切片（`scripts/eval/run_review_gate_probe16.py`）：省钱设计、分组与免费基线
+
+**为什么做这个小切片**：不直接花十几块跑 116 题赌新契约，先花几毛到一两块钱在 16 道“靶心题 + 误伤对照题”上看清新审稿器填 `condition_checks` 和 `open_evidence_ids` 的真实质量。
+
+| 分组 | 题号（短号） | 数量 | 设计目的与入选依据 |
+|---|---|---:|---|
+| **UNA 条件/概念陷阱组** | `000384`、`000374`、`000447`、`000392`、`000520`、`000906` | 6 | 金标全为 `Not answerable`，v7 全 0 分。覆盖改日期（2016→2018）、改年份区间（问 2003）、改对象（car→aircraft）、指不存在页/图、测量工具冒充来源、张冠李戴电话——其中后三题没有简单“年份正则”可写，专门检验模型语义槽位是否真能泛化 |
+| **缺图视觉未开图组** | `000393`、`000412`、`000422` | 3 | 非 UNA（金标分别为红字两短语、商品描述文本、计数 20），v7 发图数全为 0 且全 0 分。检验提示词解封后审稿器会不会主动通过 `open_evidence_ids` 请求原图（同时验证后端把图发给回答器） |
+| **非 UNA 误伤对照组** | `000366`、`000413`、`000414`、`000524`、`000511`、`000730`、`000739` | 7 | **v7 官方分全部满分 1.0**。故意挑带各种易误伤条件的题：`2002 to 2003` 区间、隐式年份条件（“网民数为 330 million 的那一年”）、`2015 compared to 2014`、`2013-2014` 区间、**`Orange box on page 17`（颜色+页码双雷区，测会不会乱判颜色条件或页码条件）**、`logo` 颜色与 `90/120 minutes` 时间窗、`YYYY-MM-DD` 日期格式条件 |
+
+**v7 在同 16 题上的免费历史基线（0 API 已从落盘官方分核算）**：
+- 16 题总均分 = **43.75%**（满分 **7/16**）；其中 **UNA 陷阱组均 0.00%**、**缺图视觉组均 0.00%**、**误伤对照组均 100.00%**。
+- **省钱设计**：切片脚本默认 `max_extra=8`（与 v7 一致），只跑 **1 个开启条件门控的小臂**，直接拿 v7 已落盘的同 16 题官方分做 **0 API 免费基线**对比（脚本跑完自动输出分组对比表、逐题涨跌表、`open请求 / 发图` 审计、门控触发数与对照组误伤统计，也可随时用 `--summarize-only` 0 API 重看）。
+- **归因口径提醒**：当前源码相对 v7 跑批时仍包含已落地的契约 E/G 修订与 P0-2 括号剥离（回答器侧），所以这次小切片对比 v7 历史分是“新审稿契约 + 后处理小改动”的近基线对比；若要看严格同源码单变量对照，可用 `--review-condition-gate off --tag review-gate-probe16-off` 再补跑一臂关闭基线（同样 16 题、便宜）。
+- **预算粗估与止损**：16 题主跑约 **40～50 万 Token**（约 v7 一轮 116 题的 1/7），外加 16 次极短官方抽取评分，合计费用约为跑一次 116 题的零头；脚本内置了与 v7 相同的 **402 欠费 / 401 密钥错误自动止损保护**，且支持断点续跑与独立目录（`outputs/eval/review-gate-probe16-cg-run` 与 `-official-flash`），不碰任何 v7/v7.1 历史目录。
+
+#### 5. 测试与预检记录（0 API，未跑任何付费模型）
+
+- 新增 `tests/test_review_condition_gate.py`（**6 个测试函数**）：覆盖宽松清洗不抛错/旧字段无新增、未知字段仍拒绝、原文 span 空白归一核验、编造 span 与过短 span 判 `span_unverified`、只拦 `ready` 不拦 `need_more`、保留 `open_evidence_ids`、非变异不改入参；引擎端到端集成（默认 off 不触发无事件、on 改判 impossible 后回答器仍以 `partial` 被调用且答案文本保留在 `result["answer"]`）；默认 `_config` 无 `review_condition_gate` 键、真实 `run_xiaorag` 解析器解析切片命令通过；16 题切片哈希与 `validate_eval_tasks` 校验；**合成落盘数据驱动 `print_probe_summary` 零报错并验证误伤计数逻辑**（防跑完花钱后汇总脚本报错）；真实 `EvidenceReviewer` + `complete_json` 模拟响应往返测试。
+- 相关定向回归：`test_review_condition_gate.py` 与 `test_online_chat.py`、`test_v7_config.py`、`test_p0_view_and_answer_clean.py`、`test_answer_contract.py` 合跑 **82 passed（0 失败）**。
+- `--dry-run` 预检（0 API）已通过：16 题切片写入 `outputs/eval/review-gate-probe16-inputs/`（`tasks.jsonl`、`manifest.json`），`task_set_sha256` 按官方 `jsonl_bytes` 哈希生成。
+- 全量回归测试（显式指定 `tests` 目录）：**`1275 passed, 1 skipped, 6 xfailed, 42 subtests passed in 40.89s`（0 失败、0 错误，共收集 1,282 项 = 历史 1,270 + 本次条件门控 6 + P0 6）**。附带查明一个环境坑：仓库根目录没有配置 `pytest.ini` 的 `testpaths`，直接敲 `pytest` 会从根目录递归扫描 `var/`、`outputs/` 等海量数据目录，导致收集阶段耗时数分钟到十几分钟（此前口头说“全量测试要跑 7 分半钟”，实际其中绝大部分时间是目录扫描而非跑测试）。**以后跑全量测试请统一用 `python -m pytest tests -q`**（本次 2.27 秒收集完、40.89 秒跑完全部 1,282 项）。
+- **尚未执行任何付费在线调用**；16 题正式跑由你在自己的 PowerShell 会话中执行：
+
+```powershell
+$env:XIAORAG_LLM_API_KEY="你的DeepSeek密钥"
+
+# 1.（可选，0 API）预检与查看免费基线：
+.\.venv\Scripts\python.exe scripts\eval\run_review_gate_probe16.py --dry-run
+
+# 2. 正式跑 16 题小切片（开启 review_condition_gate，约 40~50 万主跑 Token）：
+.\.venv\Scripts\python.exe scripts\eval\run_review_gate_probe16.py
+
+# 3. 跑完后随时 0 API 重看分组对比与审稿槽位审计报告：
+.\.venv\Scripts\python.exe scripts\eval\run_review_gate_probe16.py --summarize-only
+
+# （可选）若想排除契约 E/G 与 P0-2 干扰、看同源码严格关闭门控的 16 题基线：
+.\.venv\Scripts\python.exe scripts\eval\run_review_gate_probe16.py --review-condition-gate off --tag review-gate-probe16-off
+```
+
+
+
+### 12.11 首轮 16 题条件门控在线实测结果、逐题复盘与 span 匹配修复（2027-01-01）
+
+#### 1. 实测落盘与分组成绩（已跑完，0 报错）
+
+用户自行执行 `scripts/eval/run_review_gate_probe16.py`（开启 `review_condition_gate=on`，`max_extra=8`）完成 16 题切片：
+- 运行状态：`completed` **16/16**，`error_count=0`，官方抽取评分 **16/16 `scored`**；
+- 主跑 Token **416,951**（在预估的 40～50 万区间内），模型调用 **41 次**；
+- 落盘目录：`outputs/eval/review-gate-probe16-cg-run` 与 `outputs/eval/review-gate-probe16-cg-official-flash`。
+
+| 分组 | 题数 | v7 历史均分 | 本次均分 | Δ（pp） | 满分题数变化（v7 → 本次） |
+|---|---:|---:|---:|---:|---:|
+| **UNA 条件/概念陷阱组** | 6 | 0.00% | **50.00%** | **+50.00** | 0 → **3** |
+| **缺图视觉未开图组** | 3 | 0.00% | **31.48%** | **+31.48** | 0 → 0（其中 1 题 0 → 94.44 分） |
+| **非 UNA 误伤对照组** | 7 | 100.00% | **71.43%** | **−28.57** | 7 → 5 |
+| **16 题合计** | 16 | 43.75% | **55.90%** | **+12.15** | 7 → 8 |
+
+> **阅读提醒**：三组考察目标完全不同，不能只看合计 +12.15pp（UNA 和对照组每题权重一样但语义不同）；写结论应分组写“UNA 条件识别改善、按需开图有效、同时暴露出 span 匹配 bug 误伤及审稿偏严问题”。
+
+#### 2. 被证明真实有效的两个机制（非正则路线跑通了）
+
+1. **非正则条件槽位对 UNA 陷阱（含非年份条件）有真实拦截效果（0% → 50%，救回 3/6）**：
+   - 救回的 `000384`（改 May 2018 日期）、`000520`（问 Google 受众数据来源，实际只有 Twitter 表来源/Google Analytics 工具）、`000906`（问 NTU 电话，证据只有 NYU 的 `212.998.4600`），**全部是审稿器自己在 `condition_checks` 里标了 `missing` 并主动放弃 `ready`**（分别走 `impossible` 或两轮 `need_more` 后预算耗尽），并不是我们的代码强翻的！
+   - 尤其是 `000906`（机构主体偷换）和 `000520`（工具 vs 来源偷换）这类**用年份正则根本写不出来的语义条件**，审稿器通过条件槽位对比原文（列出 `Office of Residential Life & Housing Services` 的 span 指出其地址是 `New York` 而非 NTU）成功识别出了条件缺失。
+   - 随后审稿 `reason` 通过 `review_handoff` 交给回答器，回答器写出了清楚的不含替代数值的拒答句，官方抽取器抽成 `Not answerable`，各得 **1.0 分**（对比 v7 这 3 题全 `ready` 硬答得 0 分）。
+2. **`open_evidence_ids` 通用化开图闭环跑通，且与 `impossible` 状态配合良好**：
+   - `000393`（红字 top2 texts）从 **0 → 0.9444（+94.44 分）**：审稿器按新契约判 `impossible` 的同时**主动填了 4 个 `open_evidence_ids`**，后端实际把 **2 张原图**发给回答器，模型读图写出了两个红字短语 `LONG, HEALTHY LIFE` 与 `READINESS FOR EMERGING HEALTH THREATS`！剩下 0.056 分纯粹是金标 `LONG,HEALTHY LIFE` 逗号后无空格、模型输出成了带空格的 `LONG, HEALTHY LIFE`（List 元素 ANLS 微扣），**读图找字本身完全正确**。
+   - 对照组里的 `000413` 也验证了这套机制的非 UNA 保护力：审稿器因文本里没有“网民数 330 million 的年份”（年份在 p8 图表里）自己判了 `impossible` 并填了 3 个 `open_evidence_ids`（实际发 5 张图），**回答器看图读出了 `45` 照样拿了满分 1.0**——印证了官方抽取器只读 `prediction` 文本、审稿 `impossible` 不会抹掉正确读图答案的设计判断。
+
+#### 3. 非 UNA 对照组掉分与“翻转未掉分”逐题复盘（诚实拆解）
+
+7 道对照题中：4 题保持满分且未被误改判（`000366`、`000414`、`000739` 等），其余 4 题情况如下：
+
+- **`000511`（100 → 0）：门控误触发（span bug）叠加官方抽取器小概率乌龙**：
+  - 审稿器其实给 3 个条件**全勾了 `supported`** 并判了 `ready`（`Orange box` 的 span 写了 `'click the orange Start new search button'`）；
+  - 门控却以 `span_unverified=1` 触发改判 `impossible`（根因见第 5 节我们自己的 span 比对 bug）。此时审稿 `open_evidence_ids` 为空、未发图，回答器写出了裸短语 **`Start new search`**（与金标逐字相同！）；
+  - 但官方 DeepSeek 抽取器对 `Analysis: Start new search` 返回了 **`Extracted answer: Fail to answer`**（得 0 分）。核对 v7 全 116 题历史官方抽取，`Fail to answer` 出现次数为 **0**；v7 当时这题的 `prediction` 是带引导句的 `'The text is Start new search'`，抽取器正确抽出了 `Start new search`（顺带说明：**v7 抽取器本来就会把 `The text is` 前缀剥掉，契约 G 条为了去前缀改成裸短语，在这类 `partial/impossible` 语境下反而出现了裸短语被抽取器误判的个案风险，样本仅 1 例需观察**）。
+- **`000730`（100 → 0）：与门控完全无关的视觉读色偏差**：
+  - 门控 `triggered=False`，是审稿器自己判 `need_more` 补检两轮耗尽预算（`replan_budget_exhausted`），系统发了 4 张图且 `promotion_gate` 正常放行（`promoted_by_vision=True`）；但模型把图里颜色读成了 **`yellow and blue`**（金标首项为 `yellow`），且写成了整句而非列表数组，官方抽取成 `['yellow and blue', 'black and white']` → List 规则比对得 0。这属于模型看图读色/格式问题，不是条件门控误伤。
+- **`000524`（仍为 100 分，但门控误翻转了 1 次）**：审稿器把表格 span 照抄为 `'第2列：2013；第3列：2014'`，触发 `span_unverified` 被门控改判 `impossible`；**由于我们保留了文本证据给回答器二次复核，回答器仍正确答出 `2013` 拿到满分**——验证了“门控改判后交回答器复核”的容错缓冲确实能兜住误翻转。
+- **`000413`（仍为 100 分，审稿自行判 impossible）**：如上所述靠主动开图读图保住了满分。
+
+#### 4. 剩余 3 道 UNA 为什么没救回来（机制边界与模型语义难点）
+
+- **`000374`（问 2003 比 2002 股息高多少，金标 NA，得 `262.03`）**：证据表头是**财年截止日 `For the year ended 31.3.2003` / `31.3.2002`（2002-03 财年）**，审稿器把 `31.3.2003` 等同于日历年 `2003`，自己勾了 `supported` 并照抄了含 `31.3.2003` 的 span。虽然门控因 span bug 意外翻转成 `impossible`，但 `answering.py` 的 `handoff_prompt` 在 `review_status == "impossible"` 分支只写了“若确实找不到…写简短拒答句”（不像 `need_more` 分支明写“不得拿替代数据冒充”），回答器看到表里确实有 `1,907.30` 和 `1,645.27` 就直接相减得 `262.03` 硬答。**本质难点是财年 vs 日历年口径语义，外加回答器对拒答提示的服从度有限**。
+- **`000447`（car 改问 aircraft，金标 NA，得 `Boeing 757-300`）**：文档证据里**确实有飞机原文** `The aircraft in the image is a Boeing 757...`，审稿器照抄该 span 勾 `supported` 判 `ready`。同篇论文的 car 版题（`000446`）金标是正常车型答案，而 aircraft 版（`000447`）金标是 `Not answerable`——这属于数据集对特定示例指代的标注边界，不是“证据里没有 aircraft 词”能判定的。
+- **`000392`（问 page 10 图标题，金标 NA，拿别页 SWOT 答）**：审稿器**没有输出 `condition_checks` 字段**（落盘为空数组），并主动采用“第 10 页按印刷页码理解为 PDF 物理第 13 页（Appendix C，恰好是 SWOT 图）”的口径判 `ready`。我们防“漏填字段导致全局误拒”的空槽位不强杀规则按设计放行，暴露了**页码口径换算（印刷页码 vs 物理页）本身会被模型用来给替代页找理由**。
+
+#### 5. 发现并修复我们自身的 span 比对 bug（0 API 离线验证完成）
+
+- **Bug 根因（两层）**：
+  1. **文本层错位**：`EvidenceReviewer` 发给模型的证据文本是 `model_evidence_view` 经 `model_evidence_row` 渲染后的 `text`（`table_row` 渲染为 `表头：值` 或缺表头时默认的 `第{col+1}列：值`；OTSL 表格清洗为竖线分隔文本）；而 `condition_gate.py` 第一版却拿未渲染的 `row["text"]` 去比对 `evidence_span`——审稿器老实照抄渲染后的 `'第2列：2013；第3列：2014'`，程序去原文找当然找不到，造成 `000374`（2 条）和 `000524`（2 条）共 4 条误杀！
+  2. **词形/大小写过严**：纯字符串 `in` 匹配对大小写敏感，且不允许英文词形微变；`000511` 中原文是 `clicking the orange...`，模型 span 写成 `click the orange...` 导致第 5 条误杀。
+- **修复内容（已落码 `src/online/condition_gate.py`）**：
+  1. 比对文本改为直接调用 **`model_evidence_row(row)["text"]`**（与审稿器在 `planner.py:414` 看到的 `model_evidence_view(evidence_view)` 中的 `text` 逐字节同源）；
+  2. 改为**词序列匹配**（`re.findall(r"\w+", ...)` 小写分词后滑动窗口匹配）：忽略大小写、标点与换行空白；非数字单词允许双向词形前缀（如 `click`↔`clicking`，词长 ≥3 防虚词乱配）；**纯数字 token 严格相等**（`2003` 绝不匹配 `20030` 或 `31.3.2002`，有专门单测）；span 至少 **2 个词 token** 且字符数 ≥4（单数字 `"4"` 继续拒绝）。依然**零年份/颜色/地点名词正则**。
+- **0 API 真实 trace 离线重放核验（同一批 16 题最后一轮审稿输入不变）**：
+  - 修复前最后一轮口径：`span_unverified` 共 **5 条**、门控触发翻转 **3 题**（`000374`、`000524`、`000511`）；
+  - 修复后重放：声明 `supported` 的 **24 条真实 span 全部通过（0 误杀）**，`span_unverified = 0`，最后一轮门控触发翻转 **0 题**；
+  - 新增与既有单测验证：**编造的假 span、单数字 span、错年份 span 依然 100% 被拒并正常拦截**。
+- **回归测试**：`pytest tests` 全量 **1276 passed, 1 skipped, 6 xfailed, 42 subtests passed in 37.74s（0 失败）**。
+- **边界与重测提醒（诚实声明）**：
+  - 离线重放只固定了审稿输入做门控局部对比，没有展开“若不改判，后续回答器输出会如何”的在线连锁变化，因此**实际在线误伤是否归零仍需小切片重跑确认**；本次修复未花任何 API 费用，历史已落盘的 v7 与 probe 分数均未改动。
+  - 已跑完的 `outputs/eval/review-gate-probe16-cg-run` 状态为 `completed`，重测请换新的 `--tag`（例如 `--tag review-gate-probe16-cg-v2`）写全新目录，避免 `--resume` 报“已完成不可续跑”或覆盖首轮数据。
+
+#### 6. 下一步可选命令（由你决定是否再花一次小切片的钱）
+
+```powershell
+# 重跑修复后的 16 题（新目录 review-gate-probe16-cg-v2-*，约 40 万 Token ≈ 1~2 元量级）
+$env:XIAORAG_LLM_API_KEY="你的DeepSeek密钥"
+.\.venv\Scripts\python.exe scripts\eval\run_review_gate_probe16.py --tag review-gate-probe16-cg-v2
+
+# 若还想顺手验证“严格同源码关闭门控”的 16 题基线（排除契约 E/G 与 P0-2 影响，可选，非必须）：
+.\.venv\Scripts\python.exe scripts\eval\run_review_gate_probe16.py --review-condition-gate off --tag review-gate-probe16-off
+```
 
 
 
@@ -1280,6 +1575,11 @@ v7 的 +6.90pp 总提升几乎全部来自视觉交付改进带来的视觉标�
 | 本次代码修复与测试 | `src/doc_chunking/validation.py`、`scripts/offline/export_retrieval_units.py`、`tests/test_retrieval_preparation.py` | Counter 资产校验、共享资产噪声剪枝修复与回归测试 |
 | GPU 编码与离线评测脚本 | `var/debug/` 下 `gpu_encode*`、`run_offline_suite*`、`pure_dense*` 等脚本 | 纯 fp32 + 8192 token 预算装箱 + memmap 断点回写编码器与离线评测驱动 |
 | 前期相关分析文档 | `docs/全库扩展融合策略离线验证报告.md`、`docs/金标标注误差实锤分析.md`、`docs/MMLongBench-Doc官方评测与同行水平对比.md` | 87 篇阶段融合验证、4 道错金标原文实锤、官方同行指标口径对比 |
+| v7 / v7.1 116 题在线评测封装 | `scripts/eval/run_v7_exp116.py`（支持 `--preset v71`） | v7 原样复现与 v7.1（`max_extra=50`）独立目录评测、官方评分与自动配对对比 |
+| P0 单测 | `tests/test_p0_view_and_answer_clean.py` | 数值尾括号剥离与引用保留、补位白名单填充分母行、预设隔离单测 |
+| P0 离线回放与核实脚本 | `var/debug/replay_answer_view_cap_sweep.py`、`var/debug/verify_p0_final_numbers.py`、`var/debug/check_max_extra_additivity.py` | 0 API 精确回放 116 题回答视图、扫描 `max_extra_items`、核对 OTSL 清洗与影响面 |
+| 非正则审稿条件门控实现 | `src/online/condition_gate.py`、`src/online/planner.py`（`condition_checks` 契约与 `REVIEW_CONDITION_GATE_EXTRA`） | `condition_checks` 宽松清洗、`evidence_span` 原文子串核验与 `ready` 未满足槽位拦截 |
+| 16 题条件门控小诊断脚本 | `scripts/eval/run_review_gate_probe16.py`、`tests/test_review_condition_gate.py` | 6 UNA 陷阱 + 3 缺图视觉 + 7 满分误伤对照切片，免费历史基线对比与审稿审计汇总 |
 
 ---
 
@@ -1288,4 +1588,228 @@ v7 的 +6.90pp 总提升几乎全部来自视觉交付改进带来的视觉标�
 1. **最简单的分位数归一化线性加权（`quantile_linear`，P5~P95 不截断）赢了复杂的排名倒数与指数衰减**：在 657 道严格零历史新题上找齐数 450→466（净 +16，McNemar p=0.0113），macro 页召回显著提升 +1.59pp，且不增加上下文体积——好写进论文，因为机理讲得通（保留 dense/BM25 原始分差信息 + 分位数抗离群值），数据也够硬。
 2. **重排器与 2025~2026 新文本 Embedding 在本任务上都没有免费午餐**：8 组重排配置无一显著为正且大幅拖慢速度；剥离 BM25 后 5 个向量模型的纯 Dense L1@10 挤在 57.81%~59.82% 且无一显著胜出 bge-m3。敢于用充分对照证明“不加这两个模块反而更好”，比硬堆模块高级得多。
 3. **QL 本身是正向收益，下一步瓶颈在“证据交付给审稿/回答器的方式”与“看图阅读器”**：`new100` 上纯 QL（`cap=0`）相对 RRF 在线均分 +3.01pp、满分率 +4pp、Token −3.53%（离线找齐 p=0.0113 显著）；全局开启 `cap1` 会因同步改动审稿器视图顺序引发拒答翻转、抵消这部分增益（见 11.8～11.9）。后续优化应聚焦审稿视图与回答视图解耦、以及 Chart/Figure 看图阅读能力的提升，逐步把毕设故事讲圆。
+
+
+
+### 12.12 第二轮（cg-v2）16 题复测：span 修复在线零误触发，UNA 稳定复现救回，定位并修正契约 G 条抽取回退（2027-01-01）
+
+#### 1. cg-v2 实测落盘与门控在线行为
+
+用户自行执行 `scripts/eval/run_review_gate_probe16.py --tag review-gate-probe16-cg-v2`（开启修复后的 `review_condition_gate`，`max_extra=8`）完成第二轮 16 题切片：
+- 运行状态：`completed` **16/16**，`error_count=0`，官方抽取评分 **16/16 `scored`**；
+- 主跑 Token **395,970**，模型调用 **39 次**（与首轮 416,951 Token / 41 次调用处于同一量级）；
+- 落盘目录：`outputs/eval/review-gate-probe16-cg-v2-run` 与 `outputs/eval/review-gate-probe16-cg-v2-official-flash`；
+- **门控代码强翻次数：0 次（0/16 题任何一轮 `review_condition_gate_events` 中 `triggered` 均为 False）**，且全部 16 题最后一轮审计 `span_unverified` 均为 **0**。
+
+这说明 12.11 节定位的 **span 子串核验 bug 已彻底修复并在真实在线生效**：`src/online/condition_gate.py` 改为直接对 `model_evidence_row(row)["text"]`（与审稿器实际看到的 `model_evidence_view` 同源文本）做匹配，采用 `\w+` 词元滑动窗口、非数字词允许长度 ≥3 的双向词形前缀匹配（如 `click` ↔ `clicking`）、纯数字严格相等、span ≥4 字符且 ≥2 个词元。像 `第2列：2013；第3列：2014` 这类审稿器按渲染视图照抄的 span（如对照题 `000524`）在本轮全部顺利通过核验，**没有发生一起误改判**。
+
+#### 2. 三轮同切片分组成绩精确对照（均来自各自落盘的 `official_scores.jsonl`）
+
+| 分组 | 题数 | v7 历史基线 | cg-v1（span bug 版） | **cg-v2（span 修复版）** | v7 → cg-v2 Δ | 满分题数（v7 → cg-v2） |
+|---|---:|---:|---:|---:|---:|---:|
+| UNA 条件/概念陷阱组 | 6 | 0.00% | 50.00% | **50.00%** | **+50.00pp** | 0 → **3** |
+| 缺图视觉组 | 3 | 0.00% | 31.48% | **64.81%** | **+64.81pp** | 0 → **1** |
+| 非 UNA 对照组 | 7 | 100.00% | 71.43% | **71.43%** | −28.57pp | 7 → 5 |
+| **16 题合计** | **16** | **43.75%** | **55.90%** | **62.15%** | **+18.40pp** | 7 → **9** |
+
+逐题分数与最终抽取答案对照（`pred` 为官方抽取器输出）：
+
+| 题号尾号 | 分组 | v7 | cg-v1 | cg-v2 | v7 `pred` | cg-v2 `pred` |
+|---|---|---:|---:|---:|---|---|
+| `000374` | UNA | 0.00% | 0.00% | 0.00% | `262.03` | `262.03` |
+| `000384` | UNA | 0.00% | 100.00% | **100.00%** | `Florida Department of Health` | `Not answerable` |
+| `000392` | UNA | 0.00% | 0.00% | 0.00% | `Strengths, Weaknesses, Opportunities and...` | `Strengths, Weaknesses, Opportunities and...` |
+| `000447` | UNA | 0.00% | 0.00% | 0.00% | `757-300` | `757-300` |
+| `000520` | UNA | 0.00% | 100.00% | **100.00%** | `Google Analytics` | `Not answerable` |
+| `000906` | UNA | 0.00% | 100.00% | **100.00%** | `212.998.4600` | `Not answerable` |
+| `000393` | 视觉 | 0.00% | 94.44% | **94.44%** | `Not answerable` | `["LONG, HEALTHY LIFE", "READINESS FOR EMERGING HEALTH THREATS"]` |
+| `000412` | 视觉 | 0.00% | 0.00% | **100.00%** | `Prasad` | `milk giving black young buffalo 20 liter per day` |
+| `000422` | 视觉 | 0.00% | 0.00% | 0.00% | `9` | `9` |
+| `000366` | 对照 | 100.00% | 100.00% | **100.00%** | `2.4` | `2.4` |
+| `000413` | 对照 | 100.00% | 100.00% | **100.00%** | `45` | `45` |
+| `000414` | 对照 | 100.00% | 100.00% | **100.00%** | `91.77` | `91.77` |
+| `000511` | 对照 | 100.00% | 0.00% | 0.00% | `Start new search` | `Not answerable` |
+| `000524` | 对照 | 100.00% | 100.00% | **100.00%** | `2013` | `2013` |
+| `000730` | 对照 | 100.00% | 0.00% | 0.00% | `['yellow', 'black and white']` | `['yellow and blue', 'black and white']` |
+| `000739` | 对照 | 100.00% | 100.00% | **100.00%** | `["2015-03-24", "2015-03-25"]` | `["2015-03-24", "2015-03-25"]` |
+
+#### 3. 可复现的核心收益（两轮独立采样交叉验证）
+
+1. **UNA 条件槽位收益可复现，且完全由审稿器语义判断驱动（非代码强翻）**：
+   - cg-v1 与 cg-v2 两轮独立在线采样，救回的是**完全相同的三道题**：`000384`、`000520`、`000906`，均从 0 → 1.0（抽取为 `Not answerable`）。这排除了单次随机波动，证明 **50.00% 的 UNA 救回率是稳定可复现的**。
+   - 三轮合计看，这三题全部是审稿器自己在 `condition_checks` 中把关键条件标为 `missing`，主动判 `impossible` 或连续 `need_more` 直至预算耗尽，随后回答器写出干净的无替代数值拒答句。**本轮门控代码强翻为 0 次，收益分毫未减**——说明这套非正则方案的核心价值在于**结构化条件槽位契约（`condition_checks`）引导审稿器逐项核对主体/来源/时间等条件**，代码门控只是兜底安全网。
+   - `000906` 的审稿理由明确指出来源机构错位：证据中的地址电话属于 NYU（`726 Broadway...` / `212.998.4600`），而非题目问的 NTU；`000520` 的审稿理由明确区分了测量工具（Google Analytics）与题目要求的数据来源。
+2. **视觉缺图组进一步提升（31.48% → 64.81%）**：
+   - **`000412`（ebay listing 题）：0 → 100.00%**。审稿状态从 `need_more` 推进到 `ready` 的过程中累计申请 `open_req=4`，系统实际向回答器交付 **6 张原图**，模型读图输出 `milk giving black young buffalo 20 liter per day`，与金标完全一致（cg-v1 首轮该题尚未读对）。
+   - **`000393`（红字 top-2 texts）：两轮稳定 94.44%**。审稿判 `impossible` 并填 `open_evidence_ids` 触发开图（cg-v2 发 3 图），模型读出的两个红字短语内容完全正确，仅第一个短语 `LONG, HEALTHY LIFE` 比金标 `LONG,HEALTHY LIFE` 在逗号后多了一个空格，List 元素级 ANLS 微扣约 5.56 分（符合 H 条“原文逗号后无空格不补空格”尚未完全覆盖逗号排版的细节）。
+   - **`000422`（生态玩家计数，金标 20，模型答 9）**：两轮审稿均判 `ready` 且**未输出 `condition_checks`**（`cg_events=0`），也未开图，属于审稿器漏填槽位/未意识到必须看图计数的边界，空槽位不强杀规则按设计未拦截。
+3. **对照组 7 题中 5 题保持满分（`000366`、`000413`、`000414`、`000524`、`000739`）**：`000413` 依然靠审稿主动开 3 张图读出 `45` 保住满分；`000524` 的渲染文本 span 核验全部通过、门控 0 误触发。
+
+#### 4. 对照组剩余 2 题掉分精确归因：均与条件门控无关
+
+- **`000730`（100 → 0）：纯模型视觉读色/品牌色联想偏差，与门控无关**。
+  - cg-v2 门控 `triggered=False`；审稿两轮 `need_more` 耗尽预算，系统发 4 张原图。
+  - 两轮模型都把颜色答成 **`yellow and blue`**（而金标首项是 `yellow`，第二项 `black and white` 答对），官方抽取为 `['yellow and blue', 'black and white']`，List 首项不一致得 0 分。这属于 DeepSeek 视觉端读色不准（可能将黄蓝配色包装整体联想为 yellow and blue）的模型能力边界。
+- **`000511`（100 → 0）：契约 G 条“裸动词短语直写”引发的官方抽取器误判，是我们此前改动引入的回退**。
+  - **cg-v2 门控完全未触发**：审稿器判 `ready`（3 个条件全勾 `supported`）、`triggered=False`、`span_unverified=0`、`open_req=1`、发 2 图，回答器模型原始输出 `prediction` 就是与金标**逐字相同**的 `'Start new search'`。
+  - **同一 `prediction='Start new search'`，官方抽取器在两轮独立评分中抽出了两种不同的拒答标签**：
+    - cg-v1 落盘 `extracted_res = 'Extracted answer: Fail to answer\nAnswer format: String'`（`pred='Fail to answer'`，0 分）；
+    - cg-v2 落盘 `extracted_res = 'Extracted answer: Not answerable\nAnswer format: String'`（`pred='Not answerable'`，0 分）。
+  - **根因链条（结合 git 历史与官方抽取 prompt 实锤）**：
+    1. 官方评分流水线并非直接拿模型 `prediction` 算 ANLS，而是先把 `prediction` 填进官方抽取 prompt 的 `Analysis:` 槽位，由 **LLM 抽取器**抽出 `Extracted answer:`（即 `pred`），再对 `pred` 做规则清洗与 ANLS/F1/EM 计算（`datasets/MMLongBench-Doc/eval/prompt_for_answer_extraction.md`）。该 prompt 的全部 4 个 few-shot 示例里，`Analysis:` 后面**都是完整的英文陈述句/段落**，没有任何一条是孤立动词祈使短语。
+    2. v7 全量跑对应的提交 `fbeef1a` 中，契约 G 条要求动词短语“用 `The text is ...` 句式点明”。v7 里这题实际输出 `'The text is Start new search'`，抽取器顺利剥掉前缀抽出 `pred='Start new search'`，**得满分 1.0**。核查 v7 全 116 题落盘：`prediction` 含 `the text is` 的恰好只有这 1 题，`pred` 中残留 `the text is` 的为 **0 题**——实证 LLM 抽取器会自动剥掉 `The text is` 引导壳，不会让它进入最终 ANLS 比对字符串。
+    3. 提交 `3c83b84` 当时误以为 `The text is` 会按前缀长度扣 ANLS 分（该结论源自直接拿未抽取的 `prediction` 字符串计算 ANLS，得到 0.552，而非官方真实流程），遂把 G 条改成“直接照抄原文核心短语本身，不加任何引导前缀或解释句”。
+    4. 改动后，孤立的动词祈使短语 `'Start new search'` 被原样放进抽取器的 `Analysis:` 槽位。在 few-shot 全部是陈述句的上下文里，抽取模型把这条祈使指令样文本理解成了“非回答内容/无法作答”，于是跨批次分别幻觉出 `Fail to answer`（对应“无法读图/读文档”例外分支）与 `Not answerable`。**金标答案一字不差，却死在了中间的抽取器格式期望上。**
+
+#### 5. 已落盘的契约 G 条回摆修正（0 API 本地改码与测试，尚未做付费重跑）
+
+针对上述根因，我们对 `src/online/answering.py` 的 `EVAL_ANSWER_CONTRACT_V3_EXTRA` 做了**最小范围精准修正**（不动 A～F、H 条，保留 E 条的 `million/billion/thousand` 后缀保留规则不动，日常对话 `ANSWER_SYSTEM_PROMPT` 与 V2 契约完全不动）：
+
+- **新 G 条规则**：
+  - **以动词开头**的英文动作短语、按钮文字、界面操作指令：作为 F 条（答案本体开头）的特例如外，**固定以 `The text is ` 开头紧接原文核心短语本身**，写成简短陈述形式（末尾不加句号、不加其他解释），避免孤立祈使短语被下游抽取环节误解为操作指令；
+  - **非动词开头**的普通名词短语、人名、地名、术语等：仍直接照抄原文核心短语本身，**不加任何引导前缀或解释句**（保留 `000412` 等名词短语直写的满分路径）。
+- **防泄漏与隔离校验**：V3 文本中只含通用句式壳 `The text is `，**不含 `Start new search` 或任何具体金标短语/数字字面**；`The text is ` 壳由下游官方 LLM 抽取器剥除，最终 `pred` 仍是干净的原文短语本体，不影响 ANLS。
+- **测试同步与全量回归**：`tests/test_answer_contract.py` 中 `test_v3_contract_e_g_fixed_for_anls_and_unit_preservation` 已同步更新为新契约断言；执行 `./.venv/Scripts/python.exe -m pytest tests -q -p no:cacheprovider` 结果为 **`1276 passed, 1 skipped, 6 xfailed, 42 subtests passed in 41.11s`**（共 1,283 项，0 失败）。
+- **诚实边界声明**：本次 G 条修正**尚未重跑付费在线验证**，上文 cg-v2 的 62.15% 与逐题分数均为历史落盘原貌，未把预期收益计入已得结果。按 16 题切片体量，重跑一轮主跑约消耗 40 万 Token 量级（外加 16 次极短抽取调用），可用于验证 `000511` 是否恢复满分以及 G 条回摆是否对其他题无副作用。
+
+#### 6. 剩余未救题目的机制边界汇总（供后续非正则方向参考）
+
+| 题号尾号 | 当前卡点 | 机制定性 | 后续非正则候选思路（本轮未改，避免混杂变量） |
+|---|---|---|---|
+| `000374` | 财年截止日 `For the year ended 31.3.2003` 被审稿当成日历年 2003，勾 `supported` 算 `262.03` | 财年 vs 日历年口径语义；且回答器在 `impossible` 分支看到现成数值仍倾向硬算 | 在审稿条件契约中补一句通用口径说明：“表头为财年截止日（fiscal year ended / 财年结束于）时，须核对题面所指期间口径是否一致”，不针对具体年份写代码 |
+| `000392` | 审稿把 page 10 映射为印刷页码对应的物理页 SWOT 图，填 1 个标题 span 勾 `supported` 判 `ready` | 页码口径自选 + 槽位证据颗粒度偏松 | 条件核验中要求“页码条件须区分物理页与印刷页题面原意，不得用邻近页替代对象所在页” |
+| `000447` | 文档确有原文 `The aircraft in the image is a Boeing 757`，模型答 `757-300`，金标却为 NA（同篇 car 版 `000446` 金标正常） | 数据集特定示例指代标注边界，文本证据本身支持 aircraft | 属标注噪声边界，不建议为迎合该标注写特化规则，论文中可作为金标边界案例说明 |
+| `000422` | 审稿判 `ready` 但完全没输出 `condition_checks`，未开图，盲答 `9` | 审稿漏填槽位 + 缺图计数未触发视觉补偿 | 在审稿提示契约中强化“凡涉及计数或视觉定位且文本证据未完整枚举对象时，必须输出 `condition_checks` 并申请 `open_evidence_ids`” |
+
+#### 7. 复测命令（供用户自行决定执行；每次务必使用新的 `--tag`）
+
+```powershell
+# 开启修复后的条件门控 + 新 G 条契约，重跑同一 16 题切片（新目录独立落盘，不覆盖 cg-v2）
+.\.venv\Scripts\python.exe scripts\eval\run_review_gate_probe16.py --tag review-gate-probe16-cg-v3
+
+# 跑完后 0 API 查看分组对比与槽位审计
+.\.venv\Scripts\python.exe scripts\eval\run_review_gate_probe16.py --tag review-gate-probe16-cg-v3 --summarize-only
+```
+
+> 注意：脚本对已存在 `run-manifest.json` 的目录默认自动 `--resume`。若误用旧的 `--tag`（如默认的 `review-gate-probe16-cg` 或已跑完的 `review-gate-probe16-cg-v2`），会直接跳过已完成题目、不会用新契约重跑，因此每次验证新改动都必须更换新的 `--tag`。
+
+
+
+### 12.13 第三轮（cg-v3）复测复盘：UNA 三轮 9/9 次稳定救回；定位 Final Open 开图误吞漏斗并以最小补漏修复（2027-01-01）
+
+#### 1. cg-v3 实测落盘与四臂分组成绩
+
+用户自行执行 `scripts/eval/run_review_gate_probe16.py --tag review-gate-probe16-cg-v3`（开启条件门控 + 12.12 修正后的契约 G 条）完成第三轮 16 题切片：
+- 运行状态：`completed` **16/16**，`error_count=0`，官方抽取评分 **16/16 `scored`**；
+- 主跑 Token（各题 `model_usage.used_tokens` 求和，与前两轮同口径）：**409,686**；模型调用 `used_calls` 合计 **40 次**（对照：cg-v1 为 416,951 Token / 41 次，cg-v2 为 395,970 Token / 39 次）；
+- 门控代码强翻次数：本轮依然为 **0 次**（末轮 `span_unverified` 全为 0，三轮条件门控均未发生任何强翻误伤）；
+- 落盘目录：`outputs/eval/review-gate-probe16-cg-v3-run` 与 `outputs/eval/review-gate-probe16-cg-v3-official-flash`。
+
+| 分组 | 题数 | v7 历史 | cg-v1 | cg-v2 | **cg-v3** |
+|---|---:|---:|---:|---:|---:|
+| UNA 条件/概念陷阱组 | 6 | 0.00% | 50.00% | 50.00% | **50.00%** |
+| 缺图视觉组 | 3 | 0.00% | 31.48% | 64.81% | **0.00%** |
+| 非 UNA 对照组 | 7 | 100.00% | 71.43% | 71.43% | **71.43%** |
+| **16 题合计** | **16** | **43.75%** | **55.90%** | **62.15%** | **50.00%** |
+
+逐题官方分数与 `pred` 对照：
+
+| 题号尾号 | 分组 | v7 | cg-v1 | cg-v2 | **cg-v3** | cg-v3 `pred`（最终抽取答案） |
+|---|---|---:|---:|---:|---:|---|
+| `000374` | UNA | 0.00% | 0.00% | 0.00% | 0.00% | `262.03` |
+| `000384` | UNA | 0.00% | 100.00% | 100.00% | **100.00%** | `Not answerable` |
+| `000392` | UNA | 0.00% | 0.00% | 0.00% | 0.00% | `Strengths, Weaknesses, Opportunities and Threats` |
+| `000447` | UNA | 0.00% | 0.00% | 0.00% | 0.00% | `757-300` |
+| `000520` | UNA | 0.00% | 100.00% | 100.00% | **100.00%** | `Not answerable` |
+| `000906` | UNA | 0.00% | 100.00% | 100.00% | **100.00%** | `Not answerable` |
+| `000393` | 视觉 | 0.00% | 94.44% | 94.44% | 0.00% | `Not answerable` |
+| `000412` | 视觉 | 0.00% | 0.00% | 100.00% | 0.00% | `Offer Prasad to Lord Ram on Vivaah Panchmi` |
+| `000422` | 视觉 | 0.00% | 0.00% | 0.00% | 0.00% | `9` |
+| `000366` | 对照 | 100.00% | 100.00% | 100.00% | **100.00%** | `2.4` |
+| `000413` | 对照 | 100.00% | 100.00% | 100.00% | **100.00%** | `45` |
+| `000414` | 对照 | 100.00% | 100.00% | 100.00% | **100.00%** | `91.77` |
+| `000511` | 对照 | 100.00% | 0.00% | 0.00% | 0.00% | `Fail to answer` |
+| `000524` | 对照 | 100.00% | 100.00% | 100.00% | **100.00%** | `2013` |
+| `000730` | 对照 | 100.00% | 0.00% | 0.00% | 0.00% | `['yellow and blue', 'black and white']` |
+| `000739` | 对照 | 100.00% | 100.00% | 100.00% | **100.00%** | `["2015-03-24", "2015-03-25"]` |
+
+#### 2. 最稳健的结论：UNA 条件识别收益跨三轮独立采样 9/9 次复现
+
+三轮独立在线采样中，`000384`、`000520`、`000906` 三道 UNA 陷阱题**每一轮都拿到满分 1.0（3 题 × 3 轮 = 9/9 次全部稳定拒答正确）**，全部经官方抽取器抽成干净的 `Not answerable`。其中本轮 `000906` 还体现了审稿自证冲突护栏的协同：审稿理由明确记录「先前审稿理由自认将题面明确给出的年份、人群或机构等限定条件当作笔误并替换为文档中的其他条件」，拦下了把 NYU 地址电话（`212.998.4600`）偷换为 NTU 答案的行为。
+
+对照之下，视觉组和对照组个别题在不同批次间出现了明显波动（合计分 55.90% → 62.15% → 50.00%）。**16 题小切片上，视觉题的「审稿选页/选 ID」随机波动幅度远大于局部提示词改动的效应**，继续在 16 题上反复付费重测容易被抽样方差误导（三轮主跑已累计消耗 416,951 + 395,970 + 409,686 = **1,222,607 Token**）。
+
+#### 3. 视觉组回落与 `000511` 掉分的逐题根因（均与门控无关，逐层实证）
+
+1. **`000393`（红字，94.44% → 0.00%）：审稿本轮猜错页码 + 文本行 ID 只映射出 1 张错页整页**。
+   - 本轮 `visible_ids` 过滤吞掉的 ID 数为 **0**（4 个请求 ID 全部传给了 Final Open 解析器），所以跟 `visible_ids` 过滤无关。
+   - 审稿判 `impossible` 并点了 4 个 `open_evidence_ids`，但这 4 个全部是 `record_type="text"`、`page_numbers=[4]` 的文本行（其中 `ev_bd0b...` 的 `unit_id` 虽位于 `p00005`，但跨页块 `page_numbers` 字段标为 `[4]`）。审稿理由明确写「最可能包含候选红色标题的是第4页（印刷页1）执行摘要、使命、愿景等标题区域」——它这轮把红字猜在了第 4 页。
+   - `build_final_open_images` 对这 4 个文本行解析：它们均不关联视觉 block crop（`crop_count=0`），`source_refs` 里的整页图全是 p4 同一张（按 `sha256` 去重后只剩 1 张），最终**只发了 1 张第 4 页整页**。而 cg-v2 高分轮之所以发了 3 张图，是因为多点了 `ev_827e...`（第 5 页单元，关联出红字所在的 `crop:p5(p0005_b0000)` 精准裁块）。
+   - 回答器只看第 4 页整页，看到高亮是青/蓝色、没有红字，诚实回答「未看到红字」→ 官方抽取为 `Not answerable` 得 0。这是「图没开全导致的有答案题诚实拒答」，不是模型读错图。
+2. **`000412`（ebay 水牛，100% → 0.00%）：最后一轮点名的 p4 文本行被 `visible_ids` 过滤吞掉，只发了 p2/p3 两张整页**。
+   - 本轮 Final Open 只发了 `['page:p3', 'page:p2']` 两张整页（`crop_count=0`），ebay 商品所在的**第 4 页原图一张都没发**（满分轮 cg-v2 发了 6 张图，含 `crop:p4(b0000)`、`crop:p4(b0001)` 两个精准 ebay 裁块）。
+   - 审稿第 2 轮（最后一轮）明明点名了第 4 页文本行 `ev_bf12f...`（`page_numbers=[4]`），但它不在最终回答文本视图里，被 `if item in visible_ids` 静默过滤掉（跨轮累计点名 7 个 ID，实际只传入 4 个，吞了 3 个）。
+   - 同时审稿在 `reason` 中把第 3 页文字提到的幻灯片标题 `Offer Prasad to Lord Ram on Vivaah Panchmi` 误当成 ebay 刊登截图内容，判 `ready`；回答器只拿到 p2/p3 整页，跟着抄了这个幻灯片标题，得 0 分。
+3. **`000422`（计数 9 vs 金标 20）与 `000730`（颜色 `yellow and blue`）**：属于稳定型错误而非随机波动。`000422` 三轮都判 `ready` 且 `condition_checks` 为空、不开图盲答 `9`；`000730` 三轮都稳定输出 `['yellow and blue', 'black and white']`，是模型对颜色的稳定视觉联想偏差。
+4. **`000511`（`Start new search`，0.00%）：裸祈使短语导致官方抽取器三连误判，证明提示词软约束不可靠，决定停止在此题上继续投入**。
+   - 核查本轮 `run-manifest.json` 的 `frozen` 配置：`eval_contract_v3=True`、`concise_answers=True`，修正后的 G 条确实已注入 system prompt；`src/online/answering.py` 中也确认没有任何剥除 `The text is` 的后处理代码。
+   - 但模型最终 `answer` 依然原样输出 `'Start new search [ev_...]'`，**没有写 `The text is`**。原因是提示词内部存在多重竞争约束：基础契约第 3 条明写「不加‘答案是’等解释性前缀」、B 条写「短标签只写原文核心短语本身」、F 条写「答案第一个词必须是答案本体」，而题面恰好问的是 **`What is the Word written in Orange box on page 17?`（问原文里的字词是什么）**——模型把它归类为「照抄原文标签（label）」，压过了 G 条的动词短语陈述壳要求。
+   - 官方抽取器对这个裸短语 `'Start new search'` 的三次独立抽取结果为：**cg-v1 `Fail to answer` → cg-v2 `Not answerable` → cg-v3 `Fail to answer`，0 次抽出正确答案**；而 v7 唯一一次带陈述壳的 `'The text is Start new search'` 则准确抽出 `'Start new search'` 拿满分。
+   - **决策**：不再继续堆叠提示词措辞去赌模型对单条格式规则的服从率，也不为它篡改 `prediction` 落盘文本去迎合抽取器（保持 `prediction` 为模型真实输出，评测诚信红线不动）。契约 G 条维持当前版本不再改动，把这一现象作为「评测精简输出契约与下游 LLM 抽取器 few-shot 陈述句期望之间的真实张力」写入失败案例分析。
+
+#### 4. 本轮核心工程产出：定位并修复 Final Open 的 `visible_ids` 开图误吞漏斗
+
+##### 4.1 根因与「为什么不能简单删掉过滤」
+
+`src/online/chat.py` 在调用 `build_final_open_images` 前的原逻辑为：
+```python
+visible_ids = {row["evidence_id"] for row in evidence_view["evidence"]}
+vision_images, vision_trace = build_final_open_images(
+    contexts, [item for item in final_open_ids if item in visible_ids], ...
+)
+```
+- **问题 1（误杀最新点名）**：`final_open_ids` 在收集时已按全部授权上下文 `contexts` 校验过权限，`build_final_open_images` 内部也会再做一次授权校验并把不在授权集的 ID 记入 `rejected`。外层再用 `visible_ids`（被 `answer_view_filter`、字符预算、锁页守卫裁剪后的**文本视图** ID 集合）过滤一遍，会把「审稿最后一轮明确点名要看图、但因文本视图装不下而被挤掉的合法证据 ID」静默吞掉——既不传进图片解析器，也不写进 `rejected` 审计（落盘 `rejected=[]` 掩盖了丢图）。
+- **问题 2（为什么保留部分过滤仍有必要）**：`final_open_ids` 是跨轮**正序累积**的（`need_more` 早期猜测 ID 排在前面，最后一轮纠正后的 ID 排在后面），而 `build_final_open_images` 按传入列表顺序先到先得占用 `max_crops=4`、`max_pages=2` 配额。0 API 离线回放实证：如果对 cg-v2 `000412`（满分轮）**一刀切删掉 `visible_ids` 过滤**，第 1 轮审稿猜错的 p3/p18/p19 共 4 个旧 ID 会把 `max_crops` 和 `max_pages` 名额全部抢光，导致第 2 轮纠正点名的 **p4 ebay 关键裁块全部被挤掉**，满分轮发图反而崩掉！这说明原 `visible_ids` 过滤在「挡住早期已被否定的猜测 ID」上有其作用，**必须最小修补而非暴力删除**。
+
+##### 4.2 最小补漏排序方案 `order_open_ids_for_image_delivery`
+
+在 `src/online/vision.py` 新增纯函数 `order_open_ids_for_image_delivery(final_open_ids, reviews, *, visible_ids, authorized_ids)`，并接入 `src/online/chat.py` 的 Final Open 调用处（内建通用修复，无额外模型调用，不新增开关）：
+1. **`base_requested`**：原 `final_open_ids` 中属于 `visible_ids` 的 ID，**保持原相对顺序不变**（完整继承旧机制屏蔽早期无关猜测 ID 的能力）；
+2. **`latest_swallowed`**：最后一轮（`reviews[-1]`）审稿点名、通过 `authorized_ids`（全部已授权 `contexts` 证据）校验、但未进 `base_requested` 的 ID，**放到列表最前**（最新一轮审稿判断优先占用 crop/page 配额）；
+3. **`older_swallowed`**：更早轮次（按轮次从新到旧）点名、通过授权校验、但未进前两者的 ID，**追加在列表末尾**（只填补剩余配额空位，绝不挤占原有图片名额）；
+4. **爆炸半径严格控制**：只改变传给 `build_final_open_images` 的 ID 列表，**`final_open_ids` 原列表与 `evidence_view` 文本视图逐字节不动**；补回的 ID 显式记录到审计新字段 `vision_final_open.open_id_filter_restore`（含 `restored_latest_open_ids` 与 `restored_older_open_ids`），消除静默丢图黑洞。
+
+##### 4.3 离线回放精确验证（0 API，生产函数直接核验真实落盘）
+
+- **回放器自证**：先用旧逻辑（原 `requested_evidence_ids`）调用 `build_final_open_images` 回放线上图片解析，3 臂共 48 个 turn 中参与比对的所有 turn 产出的图片 `sha256` 列表与线上落盘 **100% 逐字节一致**（证明本地索引 `units.jsonl`、`task_contexts`、图片资产路径与配额参数完全还原线上环境）。
+- **生产函数核验结果（直接调用新写入代码库的 `order_open_ids_for_image_delivery`）**：在 **cg-v1、cg-v2、cg-v3 三臂共 48 个真实 turn** 上：
+  - **45/48 个 turn 产出的图片列表（含顺序）完全不变**；其中 cg-v2 满分轮 **16/16 全部不变**；
+  - **仅顺序变化 = 0 个**（没有任何一个 turn 出现「图没变但顺序被打乱」）；
+  - 图片列表发生变化的恰好是 **3 个漏图 turn，且全部为正向补图**：
+
+| 臂 | 题号 | 原发图 | 修复后生产函数发图 | 补回来源（审计字段实测） |
+|---|---|---|---|---|
+| cg-v1 | `000412` | 4 图：`page:p3`, `crop:p18`, `crop:p19`, `page:p18` | 6 图：**`crop:p4(b0000)`, `crop:p4(b0001)`**, `page:p4`, `page:p3`, `crop:p18`, `crop:p19` | 最新轮被吞 ID 置顶 + 早期轮被吞资产垫后，把 ebay p4 两个精准裁块顶到最前 |
+| cg-v3 | `000412` | 2 图：`page:p3`, `page:p2`（0 crop，无 ebay 页） | 6 图：**`crop:p4(b0000)`, `crop:p4(b0001)`**, `page:p4`, `page:p3`, `crop:p3`, `crop:p18` | 最新轮被吞 p4 文本行 `ev_bf12f`（其 catalog 块元数据解析出 p4 裁块）置顶，补回 ebay 原图 |
+| cg-v3 | `000392` | 1 图：`page:p10` | 3 图：`page:p10`（保持最前）, **`crop:p13(b0002)`**, `page:p13` | 早期轮被吞 p13 资产 `ev_9174a` 垫后捡漏，原有图一张不少 |
+
+- **下游图片不会被覆盖**：核查 `chat.py` 后续流程与落盘 `vision_cascade`：如 `000412` 这类文字读取题，`vision_cascade` 判定 `not_applicable`（`no_count_pattern`，`final_answer_source="original_answerer"`）直接交回答器；`answer_context_page_delivery` 在 `ready`（`not_applicable`）与 `impossible`（`promotion_gate_impossible_no_delivery`）下均原样保留 `vision_images` 不覆盖。因此 Final Open 补回的裁块会真实送达回答器。
+
+##### 4.4 代码与测试落盘（0 API）
+
+- 修改文件：`src/online/vision.py`（新增 `order_open_ids_for_image_delivery` 纯函数）、`src/online/chat.py`（接入新排序并写入 `open_id_filter_restore` 审计字段）。
+- 新增测试：`tests/test_vision_open_restore.py` 共 **6 个测试**（覆盖无补漏时与旧逻辑完全一致、最新轮置顶与早期轮垫后、跨轮去重与输入不可变、未授权 ID 绝不补入、空/异常审稿兼容，以及引擎集成测试验证补图 ID 顺序正确且 `answer_view_evidence_ids` 文本视图完全不变）。
+- 全量回归：`./.venv/Scripts/python.exe -m pytest tests -q -p no:cacheprovider` → **`1282 passed, 1 skipped, 6 xfailed, 42 subtests passed in 26.17s`**（共 1,289 项，0 失败）。
+- **诚实边界声明**：本开图补漏修复已通过离线精确回放与本地单测验证，但**尚未做付费在线重跑验证**——补回 ebay 精准裁块后模型在线是否一定改答满分，仍需后续在线评测确认。
+
+#### 5. 下一步评测策略建议
+
+1. **不再为 16 题小切片单独反复烧 API**：三轮 16 题主跑已花约 122 万 Token，视觉组在 16 题上的随机波动（0% ↔ 64.81%）足以淹没单点修复的真实效应。
+2. **开图补漏是内建通用代码逻辑，适合并入下一次正式 116 题评测一并验证**：它对所有题生效、离线回放对既有图集零干扰（45/48 完全不变、0 个顺序扰动），不需要单独占用一轮小切片预算。后续完成其他通用模块改动（如上下文管理、审稿条件槽位提示优化等）后，直接跑 116 题全量版本迭代（如 v7.2/v8）对比 v7 历史基线（70.81%）即可同时检验其真实贡献。
+
+若确需立即单独在线验证本轮开图修复，命令如下（内建修复无开关，换一个新 `--tag` 即可）：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\eval\run_review_gate_probe16.py --tag review-gate-probe16-openfix
+```
 

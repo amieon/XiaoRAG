@@ -167,8 +167,9 @@ EVAL_ANSWER_CONTRACT_V3_EXTRA = (
     "F）答案本体开头、禁止否定头：只要你能给出数值或短语答案，答案第一个词就必须是答案本体（数字或原文短语），"
     "严禁在答案本体前写 It was not...、It is not...、No — 等否定或转折头；若计算出的差值方向与题面措辞相反，"
     "直接写差值数字本身，方向说明放在数字之后或省略。只有确实给不出答案数值的诚实拒答句才允许说明缺少哪项数据，且不附带替代数值。"
-    "G）动作短语与界面原文直写：当答案本身是英文动作短语、按钮文字或界面操作指令（以动词开头）时，"
-    "与普通名词短语、地名、人名一样直接照抄原文核心短语本身，不加任何引导前缀或解释句。"
+    "G）动作短语与界面原文表述：当答案本身是以动词开头的英文动作短语、按钮文字或界面操作指令时，"
+    "本款作为 F 条的特例如外：固定以“The text is ”开头紧接原文核心短语本身，写成简短陈述形式（末尾不加句号、不加其他解释），"
+    "避免孤立祈使短语被下游抽取环节误解为操作指令；非动词开头的普通名词短语、人名、地名、术语等仍直接照抄原文核心短语本身，不加任何引导前缀或解释句。"
     "H）原文排版照抄：照抄原文名称、标题、人名、地址或长句时保留原文标点与空格原貌"
     "（原文逗号或缩写点后无空格就不补空格），不自行增删标点或空格。"
 )
@@ -194,6 +195,30 @@ def _coerce_list_answer_to_text(value: Any) -> Any:
             return value
         lines.append(text)
     return {**value, "answer": "\n".join(lines)}
+
+
+# 评测精简模式下，数值答案后紧跟的括号辩解/方向说明（如 "... (lower, not higher, ...)"）会让官方
+# LLM 抽取器把已算对的数值误抽成 Not answerable。官方规则清洗 get_clean_string 本就会删除 (...)，
+# 故在校验前把“纯数值开头 + 纯括号尾 + 可选 [ev_...] 引用”收敛为数值本体与原样引用，绝不触碰其他句式。
+_NUMERIC_HEAD_PATTERN = r"-?\d+(?:[.,]\d+)*(?:\s*%|\s*(?:million|billion|thousand))?"
+_TAIL_PAREN_ANSWER_RE = re.compile(
+    r"(?P<head>" + _NUMERIC_HEAD_PATTERN + r")"
+    r"(?:[ \t]*(?:\([^()\n]*\)|（[^（）\n]*）))+"
+    r"(?P<cites>(?:\s*\[ev_[A-Za-z0-9_-]+\])*)",
+    flags=re.IGNORECASE,
+)
+
+
+def _strip_numeric_tail_parentheticals(text: Any) -> Any:
+    """剥除纯数值答案末尾的括号注释，保留数值本体与全部 [ev_...] 引用标签集合不变。"""
+    if not isinstance(text, str) or ("(" not in text and "（" not in text):
+        return text
+    m = _TAIL_PAREN_ANSWER_RE.fullmatch(text.strip())
+    if m is None:
+        return text
+    head = m.group("head").strip()
+    cites = " ".join(re.findall(r"\[ev_[A-Za-z0-9_-]+\]", m.group("cites")))
+    return head + (" " + cites if cites else "")
 
 
 def validate_chat_answer(value: Any, *, allowed_evidence_ids: set[str]) -> dict[str, Any]:
@@ -326,6 +351,12 @@ class EvidenceAnswerer:
         def _validate_candidate(value: Any) -> dict[str, Any]:
             self.last_raw_candidate = deepcopy(value) if isinstance(value, Mapping) else value
             prepared = _coerce_list_answer_to_text(value)
+            # 仅在评测精简契约（output_instruction 非空）启用时剥离纯数值尾部括号注释；
+            # 日常对话（output_instruction=""）完全保持模型原句，不删用户场景的解释信息。
+            if self.output_instruction and isinstance(prepared, Mapping):
+                cleaned_answer = _strip_numeric_tail_parentheticals(prepared.get("answer"))
+                if cleaned_answer != prepared.get("answer"):
+                    prepared = {**prepared, "answer": cleaned_answer}
             candidate = (
                 normalize_chat_answer_citations(prepared, allowed_evidence_ids=allowed_ids)
                 if self.citation_repair == "id_sync" else prepared

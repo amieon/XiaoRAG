@@ -218,7 +218,9 @@ def test_empty_or_invalid_array_answer_still_rejected():
 
 def test_v3_contract_e_g_fixed_for_anls_and_unit_preservation():
     """契约 v3 的 E/G 修订回归测试（0 API）：
-    - G：动作短语/按钮文字直接写原文短语，严禁再加 The text is 等引导前缀（ANLS 会扣前缀长度分）；
+    - G：动词开头的动作短语/界面指令用 The text is <原文短语> 简短陈述壳包裹（避免裸祈使句被官方抽取器误判为
+      Fail to answer / Not answerable，抽取器剥掉引导壳后答案本体仍为原文短语，不影响 ANLS）；
+      非动词开头的普通名词短语仍直写原文短语、不加引导前缀；
     - E：保留 million/billion 等数量级后缀，同时不破坏 D 条百分比换算写整数与 0 计数规则；
     - 日常对话 ANSWER_SYSTEM_PROMPT 红线与历史 V2 契约完全不动，且不写入任何具体金标数字/短语字面。
     """
@@ -226,11 +228,13 @@ def test_v3_contract_e_g_fixed_for_anls_and_unit_preservation():
     from evaluation.runner import _answer_output_instruction
 
     v3 = EVAL_ANSWER_CONTRACT_V3_EXTRA
-    # G 旧前缀句式已移除，新规则明确要求直接写原文短语、不加前缀
-    assert "The text is" not in v3
-    assert "句式为" not in v3
-    assert "G）动作短语与界面原文直写" in v3
-    assert "不加任何引导前缀或解释句" in v3
+    # G：动词短语用 The text is 陈述壳包裹（F 条特例如外），非动词短语仍不加引导前缀
+    assert "The text is " in v3
+    assert "G）动作短语与界面原文表述" in v3
+    assert "以动词开头" in v3
+    assert "F 条的特例如外" in v3
+    assert "末尾不加句号" in v3
+    assert "非动词开头" in v3 and "不加任何引导前缀或解释句" in v3
 
     # E 新规则保留数量级后缀，且明确区分 D 条换算整数与 0 计数
     assert "million" in v3 and "billion" in v3
@@ -239,7 +243,7 @@ def test_v3_contract_e_g_fixed_for_anls_and_unit_preservation():
     assert "按 D 条由百分比换算所得的人数仍写整数" in v3
     assert "直接写纯数字 0" in v3
 
-    # 禁止具体金标字面泄漏（含本次复盘题的数字 399）
+    # 禁止具体金标字面泄漏（含本次复盘题的数字与短语）
     for gold_literal in ("Start new search", "399", "155.98", "4087", "1251"):
         assert gold_literal not in v3
 
@@ -249,4 +253,4 @@ def test_v3_contract_e_g_fixed_for_anls_and_unit_preservation():
     assert "只写整数本身" in EVAL_ANSWER_CONTRACT_V2_EXTRA
 
     inst = _answer_output_instruction({}, eval_contract_v3=True)
-    assert v3 in inst and "The text is" not in inst
+    assert v3 in inst and "The text is " in inst

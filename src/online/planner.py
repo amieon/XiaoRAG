@@ -223,6 +223,31 @@ def _review_ids(value: Any, name: str, limit: int = 64) -> list[str]:
     return result
 
 
+def sanitize_condition_checks(value: Any, *, limit: int = 10) -> list[dict[str, str]]:
+    """宽松清洗 condition_checks：格式瑕疵静默归一，绝不抛 ValueError 触发额外纠错调用。"""
+    if not isinstance(value, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in value:
+        if len(out) >= limit:
+            break
+        if not isinstance(item, Mapping):
+            continue
+        cond = item.get("condition")
+        if not isinstance(cond, str) or not cond.strip():
+            continue
+        raw_status = str(item.get("status") or "").strip().lower()
+        status = "supported" if raw_status == "supported" else "missing"
+        raw_span = item.get("evidence_span")
+        span = raw_span.strip()[:400] if isinstance(raw_span, str) else ""
+        out.append({
+            "condition": cond.strip()[:200],
+            "status": status,
+            "evidence_span": span if status == "supported" else "",
+        })
+    return out
+
+
 def validate_evidence_review(value: Any) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError("evidence_review_requires_object")
@@ -230,6 +255,7 @@ def validate_evidence_review(value: Any) -> dict[str, Any]:
         "schema_version", "status", "reason", "clarification", "query", "task_type",
         "document_ids", "new_evidence_groups", "limits",
         "answer_evidence_ids", "open_evidence_ids", "ledger_notes",
+        "condition_checks",
     }
     unknown = sorted(set(value) - allowed)
     if unknown:
@@ -284,6 +310,9 @@ def validate_evidence_review(value: Any) -> dict[str, Any]:
     # 宽松清洗绝不抛 ValueError，避免笔记本笔记格式小瑕疵触发 complete_json 额外纠错调用。
     if "ledger_notes" in value:
         result["ledger_notes"] = sanitize_ledger_notes(value.get("ledger_notes"))
+    # 可选条件槽位字段：与 ledger_notes 同样仅在模型显式输出时保留并宽松清洗，未输出不新增键。
+    if "condition_checks" in value:
+        result["condition_checks"] = sanitize_condition_checks(value.get("condition_checks"))
     return result
 
 
@@ -376,6 +405,37 @@ REVIEWER_REFILL_QUERY_V2_EXTRA = (
     "是对当前文档索引内全部资产的完整枚举，其 text 中的 page N 与 page_numbers 均为 PDF 物理页码；"
     "目录（Table of Contents）里的页码数字常是原书印刷页码。节选/分册 PDF 的物理页数可能远小于目录印刷页码，"
     "判“清单缺页”前须先核对是否混用了两套页码口径，不得仅因目录印刷页码大于资产清单最大物理页码就认定清单缺页而判 need_more。"
+)
+
+
+REVIEW_CONDITION_GATE_EXTRA = (
+    "补充审稿契约（条件槽位核验与按需开图；仅在本补充段存在时生效，且优先于前文冲突表述）："
+    "1）open_evidence_ids 通用化为「请求查看证据原图」动作（不限于 record_type=asset 的空卡片）："
+    "当题目答案依赖文本/OCR 未完整保留的视觉信息（如颜色与字体样式、图形内细节与计数、空间布局、"
+    "界面或图片外观等，类型不限），而当前文本证据不足以确认时，把证据视图里最相关的 evidence_id"
+    "（可以是该页的文本行、表格行或资产卡片 ID）填进 open_evidence_ids（最多 4 个）。"
+    "特别注意：当你因文本缺少视觉细节而准备判 impossible 时，若原图可能含有答案，仍要判 impossible"
+    "（answer_evidence_ids 按规则留空数组），同时把这些相关证据 ID 填进 open_evidence_ids——"
+    "系统会把这些原图交给最终回答器查看后再决定作答还是拒答；确实无需看图时才留空 open_evidence_ids。"
+    "2）每次复核在原有 JSON 字段之外必须额外输出顶层字段 condition_checks（JSON 数组；"
+    "所有 status 都输出，确实没有显式限定条件时输出 []；不改动 schema_version 与其他原有字段规则）。"
+    "从题面提取回答本题必须满足的显式限定条件（时间/年份/日期、人群/对象/机构/产品型号、地点区域、"
+    "指标口径、颜色样式等，类型不限），一般 1~5 个最关键条件（最多 8 个，不要罗列无关背景信息）。"
+    "注意：题面中的页码/图号若只是告诉你在哪里找图或找表的位置参照，不是数据取值条件，不得因跨页找到"
+    "对应图表内容就把它判 missing；只有题目明确要求在该条件下的事实数据或内容时才列为条件槽位。"
+    "每项格式严格为：{\"condition\": \"题面条件原话短句\", \"status\": \"supported\" 或 \"missing\", "
+    "\"evidence_span\": \"证据原文片段或空字符串\"}："
+    "a) supported：当前文本证据中有直接满足该条件的事实数据，evidence_span 必须逐字照抄某条 evidence 的 "
+    "text 字段里的一段连续原文（含足够上下文、总长至少 4 个字符以上，约 5~40 个英文词；不得翻译、改写、"
+    "拼接两句或加省略号，也不要只写一个孤零零的单数字）；"
+    "b) missing：证据里没有该条件本身的数据，只有相邻年份、其他对象、其他人群或其他指标等替代数据，"
+    "evidence_span 写 \"\"；"
+    "c) 合法等价表述算 supported（如 FY18 对应 2018 财年、表头 2017-2019 区间明确涵盖所问年份、"
+    "上下文明确指代该年的表述、同义称谓），此时照抄包含该等价表述的原句作为 evidence_span。"
+    "3）状态联动规则：只要 condition_checks 中存在任一 missing 条件，不得判 ready："
+    "若仍有补检机会且缺失的是文本可检索的数据，判 need_more 并给出针对该缺失条件本身的补检 query 与 "
+    "new_evidence_groups；若补检后仍无或确认当前范围不含该条件，判 impossible 并在 reason 写明缺少哪项条件"
+    "（若需核对原图同时填 open_evidence_ids）。若所有条件均 supported，再按原有证据充分性规则判断 status。"
 )
 
 
