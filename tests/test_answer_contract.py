@@ -213,3 +213,40 @@ def test_empty_or_invalid_array_answer_still_rejected():
     view = {"evidence": [{"evidence_id": "ev_a", "text": "x"}]}
     with pytest.raises(Exception):
         answerer.answer("Q", view, answer_mode="answered", gaps=[], budget=ModelCallBudget())
+
+
+
+def test_v3_contract_e_g_fixed_for_anls_and_unit_preservation():
+    """契约 v3 的 E/G 修订回归测试（0 API）：
+    - G：动作短语/按钮文字直接写原文短语，严禁再加 The text is 等引导前缀（ANLS 会扣前缀长度分）；
+    - E：保留 million/billion 等数量级后缀，同时不破坏 D 条百分比换算写整数与 0 计数规则；
+    - 日常对话 ANSWER_SYSTEM_PROMPT 红线与历史 V2 契约完全不动，且不写入任何具体金标数字/短语字面。
+    """
+    from online.answering import EVAL_ANSWER_CONTRACT_V3_EXTRA, EVAL_ANSWER_CONTRACT_V2_EXTRA
+    from evaluation.runner import _answer_output_instruction
+
+    v3 = EVAL_ANSWER_CONTRACT_V3_EXTRA
+    # G 旧前缀句式已移除，新规则明确要求直接写原文短语、不加前缀
+    assert "The text is" not in v3
+    assert "句式为" not in v3
+    assert "G）动作短语与界面原文直写" in v3
+    assert "不加任何引导前缀或解释句" in v3
+
+    # E 新规则保留数量级后缀，且明确区分 D 条换算整数与 0 计数
+    assert "million" in v3 and "billion" in v3
+    assert "保留该数量级后缀" in v3
+    assert "不得省略单位只写裸数字" in v3
+    assert "按 D 条由百分比换算所得的人数仍写整数" in v3
+    assert "直接写纯数字 0" in v3
+
+    # 禁止具体金标字面泄漏（含本次复盘题的数字 399）
+    for gold_literal in ("Start new search", "399", "155.98", "4087", "1251"):
+        assert gold_literal not in v3
+
+    # 日常对话红线与 V2 历史冻结契约不动
+    assert "million" not in ANSWER_SYSTEM_PROMPT
+    assert "补充契约 v3" not in ANSWER_SYSTEM_PROMPT
+    assert "只写整数本身" in EVAL_ANSWER_CONTRACT_V2_EXTRA
+
+    inst = _answer_output_instruction({}, eval_contract_v3=True)
+    assert v3 in inst and "The text is" not in inst
