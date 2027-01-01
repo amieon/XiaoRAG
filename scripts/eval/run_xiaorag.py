@@ -38,6 +38,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rrf-k", type=int, default=60, help="仅 local_hybrid 生效")
     parser.add_argument("--dense-weight", type=float, default=1.0, help="仅 local_hybrid 生效")
     parser.add_argument("--bm25-weight", type=float, default=1.0, help="仅 local_hybrid 生效")
+    parser.add_argument("--fusion-kernel", choices=("rrf", "exp_decay", "quantile_linear"), default="rrf",
+                        help="仅 local_hybrid 生效；默认 rrf 保持原行为，exp_decay 为指数衰减排名核，quantile_linear 为分位数线性分数核")
+    parser.add_argument("--exp-tau-bm25", type=float, default=5.0, help="exp_decay 下 BM25 衰减常数 tau_b")
+    parser.add_argument("--exp-tau-dense", type=float, default=30.0, help="exp_decay 下 dense 衰减常数 tau_d")
+    parser.add_argument("--quantile-lo", type=float, default=5.0, help="quantile_linear 下分位数下锚点百分位（默认 5.0）")
+    parser.add_argument("--quantile-hi", type=float, default=95.0, help="quantile_linear 下分位数上锚点百分位（默认 95.0）")
+    parser.add_argument("--context-view-content-page-cap", type=int, default=0,
+                        help="非点名正文回答视图两轮页级多样性装填上限（0=关闭保持原行为，1=首轮每页先装最多1块正文）")
+    parser.add_argument("--search-scope-boost", choices=("on", "off"), default="on",
+                        help="off 时关闭内建 search_scope 范围分类交付，回退 ac04524（v68view-scope 70.51%）原生枚举分支；默认 on 保持现状")
+    parser.add_argument("--visual-answer-crop-delivery", choices=("on", "off"), default="on",
+                        help="on（默认）时把审稿 answer_evidence_ids 点名图表行漏发的局部 crop 追加交付给回答器（0 额外 LLM 调用）")
     parser.add_argument("--embedding-device", default="cpu", help="仅 local_hybrid 生效")
     parser.add_argument("--embedding-batch-size", type=int, default=16, help="仅 local_hybrid 生效")
     parser.add_argument("--base-url", default=os.environ.get("XIAORAG_LLM_BASE_URL"))
@@ -232,7 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _config(args: argparse.Namespace) -> dict:
-    return {
+    cfg = {
         "base_url": args.base_url, "model": args.model,
         "response_format": not args.without_response_format,
         "disable_thinking": args.disable_thinking, "timeout": args.timeout,
@@ -285,6 +297,11 @@ def _config(args: argparse.Namespace) -> dict:
         "retrieval_rrf_k": args.rrf_k,
         "retrieval_dense_weight": args.dense_weight,
         "retrieval_bm25_weight": args.bm25_weight,
+        "retrieval_fusion_kernel": args.fusion_kernel,
+        "retrieval_exp_tau_bm25": args.exp_tau_bm25,
+        "retrieval_exp_tau_dense": args.exp_tau_dense,
+        "retrieval_quantile_lo": args.quantile_lo,
+        "retrieval_quantile_hi": args.quantile_hi,
         "retrieval_device": args.embedding_device,
         "retrieval_embed_batch_size": args.embedding_batch_size,
         "guardrails": {
@@ -301,6 +318,15 @@ def _config(args: argparse.Namespace) -> dict:
             "evidence_view_chars": args.evidence_view_chars,
         },
     }
+    # 默认 0 时不写入 config，保证默认运行产出的 frozen 与历史配置逐字节一致。
+    if args.context_view_content_page_cap > 0:
+        cfg["context_view_content_page_cap"] = int(args.context_view_content_page_cap)
+    # 同理，两个新开关仅在显式关闭（非默认）时写入 frozen，保持历史默认配置逐字节一致。
+    if args.search_scope_boost != "on":
+        cfg["search_scope_boost"] = False
+    if args.visual_answer_crop_delivery != "on":
+        cfg["visual_answer_crop_delivery"] = False
+    return cfg
 
 
 def validate_vision_cascade_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -324,6 +350,8 @@ def main() -> int:
         parser.error("--model_or_XIAORAG_LLM_MODEL_required")
     if args.vision_page_root and not args.vision_final_open:
         parser.error("--vision-page-root_requires_--vision-final-open")
+    if args.context_view_content_page_cap < 0:
+        parser.error("--context-view-content-page-cap_must_be_nonnegative")
     validate_vision_cascade_args(args, parser)
     try:
         tasks = validate_eval_tasks(read_jsonl(args.tasks))

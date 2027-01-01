@@ -149,7 +149,15 @@ def validate_result(result, ir, native=None):
             if chunk.get("content_kinds") != expected_kinds:
                 issues.append("content_kinds_differ_from_ir")
             expected_assets = [asset for block in selected for asset in _expected_assets(block)]
-            if chunk.get("asset_refs") != expected_assets:
+            got_assets = chunk.get("asset_refs") or []
+            # asset_refs 表示一组资产引用集合：引擎按 selected_blocks 顺序生成、这里按 source_block_ids
+            # 顺序重建，遇到标题在 context_prefix 或块重排时元素顺序可能不同；资产多重集合一致即可，
+            # 仍严格校验漏资产、多资产、错 block/path/source_field。
+            def _asset_key(item):
+                if not isinstance(item, dict):
+                    return ("__invalid__", repr(item))
+                return (item.get("block_id"), item.get("kind"), item.get("path"), item.get("source_field"))
+            if Counter(map(_asset_key, got_assets)) != Counter(map(_asset_key, expected_assets)):
                 issues.append("asset_refs_differ_from_ir")
 
             entries = chunk["metadata"].get("block_metadata")

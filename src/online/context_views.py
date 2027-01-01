@@ -133,6 +133,33 @@ def _validate_pool_options(
         raise ValueError("asset_card_char_ratio_invalid")
 
 
+def _validate_content_page_cap(content_page_cap: int) -> None:
+    if type(content_page_cap) is not int or content_page_cap < 0 or content_page_cap > 50:
+        raise ValueError("content_page_cap_must_be_int_0_to_50")
+
+
+def _interleave_by_page(rows: Sequence[Mapping[str, Any]], cap: int) -> list[Mapping[str, Any]]:
+    """按“两轮页级多样性”重排非点名正文装填顺序：第一轮每页最多取 cap 块，第二轮接回剩余块。
+
+    只做顺序重排、不增删任何候选行（第二轮完整保留全部未进首轮的行，剩余字符预算仍可继续装入）。
+    cap <= 0 时原样返回列表副本（与历史装填顺序完全一致）。
+    """
+    if cap <= 0:
+        return list(rows)
+    counts: dict[int, int] = {}
+    first_pass: list[Mapping[str, Any]] = []
+    later_pass: list[Mapping[str, Any]] = []
+    for row in rows:
+        pages = sorted({int(p) for p in (row.get("page_numbers") or []) if type(p) is int})
+        primary_page = pages[0] if pages else -1
+        if counts.get(primary_page, 0) < cap:
+            first_pass.append(row)
+            counts[primary_page] = counts.get(primary_page, 0) + 1
+        else:
+            later_pass.append(row)
+    return [*first_pass, *later_pass]
+
+
 def _candidate_row(row: Mapping[str, Any], page_offset: int | None = None) -> dict[str, Any]:
     text = row.get("body_text") or row.get("search_text") or ""
     prefix = row.get("context_prefix") or ""
@@ -183,10 +210,12 @@ def evidence_prompt_view(
     asset_card_char_ratio: float = 0.25,
     page_offsets: Mapping[str, int] | None = None,
     protect_full_scan_inventory: bool = False,
+    content_page_cap: int = 0,
 ) -> dict[str, Any]:
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError("evidence_view_max_chars_must_be_positive_integer")
     _validate_pool_options(pool_mode, asset_card_max_items, asset_card_char_ratio, protect_full_scan_inventory)
+    _validate_content_page_cap(content_page_cap)
     if only_ids is None:
         wanted: set[str] | None = None
     else:
@@ -345,7 +374,7 @@ def evidence_prompt_view(
                 if try_add(r, max_chars):
                     inv_used += cost
             # 非卡片正文优先吃剩余空间，普通非点名卡片最后只填真正的剩余预算。
-            for r in content_rest:
+            for r in _interleave_by_page(content_rest, content_page_cap):
                 try_add(r, max_chars)
             for r in cards_rest:
                 try_add(r, max_chars)
@@ -355,14 +384,15 @@ def evidence_prompt_view(
             content_limit = max(1, max_chars - card_quota) if card_quota > 0 else max_chars
             card_stage_limit = min(max_chars, content_limit + card_quota) if card_quota > 0 else max_chars
             # 2) 其余正文先用“正文保底额度”填充，给清单池留出配额。
-            for r in content_rest:
+            ordered_content = _interleave_by_page(content_rest, content_page_cap)
+            for r in ordered_content:
                 try_add(r, content_limit)
             # 3) 去重限额后的清单卡片在清单配额内补入。
             if card_quota > 0:
                 for r in cards_rest:
                     try_add(r, card_stage_limit)
             # 4) 溢出回填：清单池没用完的预留空间，继续给还没进视图的正文使用（绝不浪费预算）。
-            for r in content_rest:
+            for r in ordered_content:
                 if r["evidence_id"] not in selected:
                     try_add(r, max_chars)
         omitted.update(eid for eid in rows_by_id if eid not in selected)
@@ -763,6 +793,7 @@ def build_reviewer_answer_view(
     page_offsets: Mapping[str, int] | None = None,
     extra_priority_ids: Iterable[str] | None = None,
     protect_full_scan_inventory: bool = False,
+    content_page_cap: int = 0,
 ) -> tuple[dict[str, Any], list[str] | None, int, dict[str, Any] | None, dict[str, Any]]:
     """构造最终回答器的证据视图（线上 chat.py 与离线回放共用同一实现）。
 
@@ -771,6 +802,8 @@ def build_reviewer_answer_view(
       当前基础视图里未点名的证据按原顺序补入剩余字符预算，避免“只点 1 条就只给看 1 条”。
     - pool_mode="content_first"：正文/表格行与清单卡片分池，非点名卡片按文本去重并限额，
       有图时不再把文本视图预算砍半，确保图片 evidence_id 与点名证据保留在视图内。
+    - content_page_cap：非点名正文两轮页级多样性装填上限（默认 0 关闭保持原行为；1 表示第一轮
+      每个页码先装最多 1 个非点名正文块，剩余预算第二轮再补装同页其余块）。
     返回 (evidence_view, answer_only_ids, final_view_chars, vision_trace, filter_trace)。
     """
     if filter_mode not in ANSWER_VIEW_FILTER_MODES:
@@ -778,6 +811,7 @@ def build_reviewer_answer_view(
     if type(max_extra_items) is not int or not 0 <= max_extra_items <= 50:
         raise ValueError("answer_view_filter_max_extra_invalid")
     _validate_pool_options(pool_mode, asset_card_max_items, asset_card_char_ratio, protect_full_scan_inventory)
+    _validate_content_page_cap(content_page_cap)
 
     pool_kwargs = {
         "pool_mode": pool_mode,
@@ -785,6 +819,7 @@ def build_reviewer_answer_view(
         "asset_card_char_ratio": asset_card_char_ratio,
         "page_offsets": page_offsets,
         "protect_full_scan_inventory": protect_full_scan_inventory,
+        "content_page_cap": content_page_cap,
     }
     # 额外优先证据（如题面显式页范围内的资产卡片）：排在点名与 Final Open 之后，
     # 进入 priority 集合从而豁免非点名卡片按文本去重与条数上限，但仍受 only_ids 白名单约束。

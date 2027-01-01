@@ -447,3 +447,74 @@ def test_export_allows_asset_manifest_difference_only_from_visual_noise_children
     assert not exporter._asset_manifest_without_visual_noise(
         input_manifest, asset_manifest, self_check, chunks_for_check,
     )
+
+
+
+def test_shared_asset_noise_provenance_pruning_is_allowed_and_verified():
+    import importlib.util
+
+    from hybrid_retrieval.assets import _asset_manifest
+
+    spec = importlib.util.spec_from_file_location(
+        "noise_export_shared", ROOT / "scripts" / "offline" / "export_retrieval_units.py",
+    )
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+
+    shared_file = {
+        "schema_version": "asset-file.v1",
+        "path": "assets/ab/" + "ab" * 32 + ".png",
+        "sha256": "ab" * 32, "size_bytes": 128, "mime_type": "image/png",
+    }
+    noise_file = {
+        "schema_version": "asset-file.v1",
+        "path": "assets/cd/" + "cd" * 32 + ".png",
+        "sha256": "cd" * 32, "size_bytes": 64, "mime_type": "image/png",
+    }
+    noise_child = {
+        "chunk_id": "doc1:p00001:c0002", "level": "child", "source_block_ids": ["b1", "b1n"],
+        "asset_refs": [
+            {"block_id": "b1", "path": "pages/1/assets/shared.png", "file": deepcopy(shared_file)},
+            {"block_id": "b1n", "path": "pages/1/assets/noise.png", "file": deepcopy(noise_file)},
+        ],
+    }
+    kept_child = {
+        "chunk_id": "doc1:p00001:c0001", "level": "child", "source_block_ids": ["b0"],
+        "asset_refs": [
+            {"block_id": "b0", "path": "pages/2/assets/shared.png", "file": deepcopy(shared_file)},
+        ],
+    }
+    chunks_for_check = [kept_child, noise_child]
+    self_check = {"excluded_visual_noise_child_ids": [noise_child["chunk_id"]]}
+    input_manifest = _asset_manifest(chunks_for_check)
+    good_manifest = _asset_manifest([kept_child])
+
+    # 共享图片保留且噪声来源引用被剪掉、纯噪声图片被丢弃：应当放行
+    assert exporter._asset_manifest_without_visual_noise(
+        input_manifest, good_manifest, self_check, chunks_for_check,
+    )
+
+    # 负向 1：把仍被 b0 正常块引用的共享图片整体删掉 -> 拒绝
+    assert not exporter._asset_manifest_without_visual_noise(
+        input_manifest, {"schema_version": "asset-manifest.v1", "asset_file_count": 0, "files": []},
+        self_check, chunks_for_check,
+    )
+
+    # 负向 2：导出清单没剔除纯噪声文件（多保留了噪声专属资产） -> 拒绝
+    assert not exporter._asset_manifest_without_visual_noise(
+        input_manifest, input_manifest, self_check, chunks_for_check,
+    )
+
+    # 负向 3：篡改保留文件的 sha256 -> 拒绝
+    bad_hash = deepcopy(good_manifest)
+    bad_hash["files"][0]["sha256"] = "ef" * 32
+    assert not exporter._asset_manifest_without_visual_noise(
+        input_manifest, bad_hash, self_check, chunks_for_check,
+    )
+
+    # 负向 4：把正常块引用也一并抹掉（source_block_ids 变空） -> 拒绝
+    bad_blocks = deepcopy(good_manifest)
+    bad_blocks["files"][0]["source_block_ids"] = []
+    assert not exporter._asset_manifest_without_visual_noise(
+        input_manifest, bad_blocks, self_check, chunks_for_check,
+    )

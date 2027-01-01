@@ -308,3 +308,33 @@ def test_integrity_validation_rejects_lost_modal_asset_and_page_information():
     lost_page["children"][0]["metadata"]["page_contexts"][0]["image_ref"] = None
     with pytest.raises(ValueError, match="chunk_integrity_source_location_differs_from_ir"):
         validate_result(lost_page, ir)
+
+
+def test_asset_refs_order_does_not_trigger_false_integrity_failure():
+    """同一批资产引用仅元素顺序不同应通过校验，漏项仍必须报错。"""
+    from copy import deepcopy
+    import pytest
+
+    ir = ir_with_texts([
+        ("b0", "标题段", {"asset_path": "assets/a0.png"}),
+        ("b1", "正文段", {"asset_path": "assets/a1.png"}),
+    ])
+    config = deepcopy(load_config())
+    config["sizing"].update(min_chars=100, target_chars=1000)
+    result = chunk_document(ir, config=config)
+    multi = [c for c in result["children"] if len(c.get("asset_refs") or []) >= 2]
+    assert multi, "测试构造应产生至少一个含 >=2 个资产引用的块"
+    target = multi[0]
+
+    swapped = deepcopy(result)
+    for c in swapped["children"]:
+        if c["chunk_id"] == target["chunk_id"]:
+            c["asset_refs"] = list(reversed(c["asset_refs"]))
+    assert validate_result(swapped, ir)["status"] == "passed"
+
+    missing = deepcopy(swapped)
+    for c in missing["children"]:
+        if c["chunk_id"] == target["chunk_id"]:
+            c["asset_refs"] = c["asset_refs"][:1]
+    with pytest.raises(ValueError, match="chunk_integrity_asset_refs_differ_from_ir"):
+        validate_result(missing, ir)

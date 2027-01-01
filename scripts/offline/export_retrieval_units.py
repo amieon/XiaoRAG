@@ -14,7 +14,11 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from doc_chunking.engine import read_source_snapshot
 from hybrid_retrieval.adapter import PRODUCERS, adapt_structural_chunks
-from hybrid_retrieval.assets import copy_materialized_assets, materialize_assets
+from hybrid_retrieval.assets import (
+    _asset_manifest,
+    copy_materialized_assets,
+    materialize_assets,
+)
 from hybrid_retrieval.embedding import SentenceTransformerEmbedder
 from hybrid_retrieval.merge import merge_retrieval_exports
 from hybrid_retrieval.search_corpus import (
@@ -54,37 +58,56 @@ def _read_chunks(path: Path) -> tuple[bytes, list[dict]]:
 def _asset_manifest_without_visual_noise(
     input_manifest: dict, asset_manifest: dict, self_check: dict, chunks: list[dict],
 ) -> bool:
-    """导出清单允许比上游少，但只能少「被视觉噪声规则剔除的 child」名下的资产。
+    """复核导出清单相对上游清单的差异只能来自「剔除视觉噪声 child」。
 
-    噪声 child 的块如果同时被正常 child 引用（同图多块），不做部分删减，直接判失败，
-    避免把仍被检索单元引用的资产从清单里悄悄抹掉。
+    与 adapter 行为严格对齐：适配器对非噪声 child 的 ``asset_refs`` 原样保留（深拷贝），
+    因此剔除噪声 child 后由保留 child 重新生成的 ``_asset_manifest`` 必须与实际导出清单完全一致。
+    共享图片（同一文件被噪声块与正常块同时引用）会被正常保留，仅其 ``source_block_ids``
+    中的噪声块引用被剪掉；同时保留以下针对上游清单的硬性安全校验：
+    - 导出文件必须在上游清单中存在，且 sha256/size/mime 等文件元数据完全一致；
+    - 导出保留的块引用必须是上游引用子集，被剪掉的块引用全部属于噪声块；
+    - 若某文件整体未进入导出清单，其上游全部块引用必须都属于噪声块（绝不允许删掉仍被正常块引用的文件）。
     """
     excluded_child_ids = set(self_check.get("excluded_visual_noise_child_ids") or [])
-    if not excluded_child_ids:
+    if not excluded_child_ids or not chunks:
         return False
     noise_block_ids = {
         block_id
         for chunk in chunks
-        if chunk.get("chunk_id") in excluded_child_ids
+        if chunk.get("level") == "child" and chunk.get("chunk_id") in excluded_child_ids
         for block_id in chunk.get("source_block_ids") or []
     }
     if not noise_block_ids:
         return False
-    kept_files = []
-    for item in input_manifest.get("files", []):
-        block_ids = item.get("source_block_ids", [])
-        remaining = [block_id for block_id in block_ids if block_id not in noise_block_ids]
-        if not remaining:
-            continue
-        if len(remaining) != len(block_ids):
+    kept_children = [
+        chunk for chunk in chunks
+        if chunk.get("level") == "child" and chunk.get("chunk_id") not in excluded_child_ids
+    ]
+    expected = _asset_manifest(kept_children)
+    if expected != asset_manifest:
+        return False
+
+    in_by_path = {item["path"]: item for item in input_manifest.get("files", [])}
+    out_by_path = {item["path"]: item for item in asset_manifest.get("files", [])}
+    for path, out_item in out_by_path.items():
+        in_item = in_by_path.get(path)
+        if in_item is None:
             return False
-        kept_files.append(item)
-    expected = {
-        "schema_version": input_manifest.get("schema_version"),
-        "asset_file_count": len(kept_files),
-        "files": kept_files,
-    }
-    return expected == asset_manifest
+        for key in ("schema_version", "path", "sha256", "size_bytes", "mime_type"):
+            if out_item.get(key) != in_item.get(key):
+                return False
+        in_blocks = set(in_item.get("source_block_ids", []))
+        out_blocks = set(out_item.get("source_block_ids", []))
+        if not out_blocks or not out_blocks.issubset(in_blocks):
+            return False
+        if not (in_blocks - out_blocks).issubset(noise_block_ids):
+            return False
+    for path, in_item in in_by_path.items():
+        if path not in out_by_path:
+            in_blocks = set(in_item.get("source_block_ids", []))
+            if not in_blocks or not in_blocks.issubset(noise_block_ids):
+                return False
+    return True
 
 
 def _export_chunks(

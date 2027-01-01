@@ -306,6 +306,12 @@ class EvidenceTaskService:
         if not isinstance(enum_page_boost, bool):
             raise ValueError("routing_enum_page_boost_must_be_bool")
         self.enum_page_boost = enum_page_boost
+        # search_scope（AdaNav 式范围分类交付，065f185 引入）默认保持开启以兼容现状；
+        # 传 False 时严格回退 ac04524（v68view-scope 70.51%）原生枚举整页分支。
+        search_scope_boost = config.get("search_scope_boost", True)
+        if not isinstance(search_scope_boost, bool):
+            raise ValueError("routing_search_scope_boost_must_be_bool")
+        self.search_scope_boost = search_scope_boost
         enum_page_view_chars = config.get("enum_page_view_chars", 40000)
         if type(enum_page_view_chars) is not int or enum_page_view_chars < 1000:
             raise ValueError("routing_enum_page_view_chars_invalid")
@@ -1545,9 +1551,25 @@ class EvidenceTaskService:
         question_for_scope = (
             question if isinstance(question, str) and question.strip() else str(plan.get("query") or "")
         )
-        self._apply_search_scope_to_context(
-            ctx, plan, groups, states, caller, question_for_scope,
-        )
+        if self.search_scope_boost:
+            self._apply_search_scope_to_context(
+                ctx, plan, groups, states, caller, question_for_scope,
+            )
+        else:
+            # 回退 ac04524（v68view-scope 70.51%）原生枚举整页分支；不写 expansion["search_scope"]，
+            # 使 chat.py 中所有 search_scope 读取点自然全部为空操作。
+            enum_page_active = bool(
+                self.enum_page_boost
+                and caller
+                and ctx.get("status") != "forbidden"
+                and enum_page_question_intent(question_for_scope) is not None
+            )
+            if enum_page_active:
+                payload = self._build_enum_page_payload(
+                    plan, groups, states, caller, question=question_for_scope,
+                )
+                if payload["pages"]:
+                    ctx.setdefault("expansion", {})["enum_page_boost"] = payload
         return ctx
 
     def _doc_main_units(self, source: str, doc_id: str) -> list[dict[str, Any]]:

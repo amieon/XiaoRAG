@@ -7,8 +7,11 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from hybrid_retrieval.hybrid import (
+    FUSION_KERNELS,
     LocalBm25Session,
     LocalDenseHybridSession,
+    fuse_exp_decay,
+    fuse_quantile_linear,
     fuse_rrf,
 )
 from online import (
@@ -112,14 +115,32 @@ class LocalHybridTaskSession(LocalDenseHybridSession):
     def __init__(
         self, index_dir: str | Path, *, rrf_k: int = 60, dense_weight: float = 1.0,
         bm25_weight: float = 1.0, device: str = "cpu", batch_size: int = 16,
+        fusion_kernel: str = "rrf",
+        exp_tau_bm25: float = 5.0, exp_tau_dense: float = 30.0,
+        quantile_lo: float = 5.0, quantile_hi: float = 95.0,
     ) -> None:
         super().__init__(index_dir, device=device, batch_size=batch_size)
+        if fusion_kernel not in FUSION_KERNELS:
+            raise ValueError(f"unsupported_fusion_kernel:{fusion_kernel}")
         # 用融合函数自身校验参数，构造期就失败关闭，而不是跑完第一题才报错。
         fuse_rrf([], [], top_k=1, candidate_k=1, rrf_k=rrf_k,
                  dense_weight=dense_weight, bm25_weight=bm25_weight)
+        if fusion_kernel == "exp_decay":
+            fuse_exp_decay([], [], top_k=1, candidate_k=1,
+                           tau_bm25=exp_tau_bm25, tau_dense=exp_tau_dense,
+                           dense_weight=dense_weight, bm25_weight=bm25_weight)
+        if fusion_kernel == "quantile_linear":
+            fuse_quantile_linear([], [], top_k=1, candidate_k=1,
+                                 quantile_lo=quantile_lo, quantile_hi=quantile_hi,
+                                 dense_weight=dense_weight, bm25_weight=bm25_weight)
         self.frozen_rrf_k = rrf_k
         self.frozen_dense_weight = dense_weight
         self.frozen_bm25_weight = bm25_weight
+        self.fusion_kernel = fusion_kernel
+        self.exp_tau_bm25 = exp_tau_bm25
+        self.exp_tau_dense = exp_tau_dense
+        self.quantile_lo = quantile_lo
+        self.quantile_hi = quantile_hi
         self.observations: list[dict[str, Any]] = []
         # 本次检索观测的起点；服务层 observe_final_hits 只覆盖这一段，不清掉此前各次检索。
         self._observation_mark = 0
@@ -149,6 +170,9 @@ class LocalHybridTaskSession(LocalDenseHybridSession):
             query, top_k=top_k, candidate_k=candidate_k,
             rrf_k=self.frozen_rrf_k, dense_weight=self.frozen_dense_weight,
             bm25_weight=self.frozen_bm25_weight, allowed_unit_ids=allowed_unit_ids,
+            fusion_kernel=self.fusion_kernel,
+            exp_tau_bm25=self.exp_tau_bm25, exp_tau_dense=self.exp_tau_dense,
+            quantile_lo=self.quantile_lo, quantile_hi=self.quantile_hi,
         )
         _record_observations(self.observations, hits)
         return hits
@@ -367,6 +391,8 @@ def _engine_for_task(
         protect_full_scan_inventory=config.get("protect_full_scan_inventory", False),
         candidate_ledger=config.get("candidate_ledger", "off"),
         reviewer_disable_thinking=config.get("reviewer_disable_thinking", False),
+        context_view_content_page_cap=int(config.get("context_view_content_page_cap", 0)),
+        visual_answer_crop_delivery=bool(config.get("visual_answer_crop_delivery", True)),
     )
 
 
@@ -409,14 +435,22 @@ def run_xiaorag_evaluation(
     }
     device = settings.pop("retrieval_device", "cpu")
     embed_batch_size = settings.pop("retrieval_embed_batch_size", 16)
+    fusion_kernel = settings.pop("retrieval_fusion_kernel", "rrf")
+    exp_tau_bm25 = settings.pop("retrieval_exp_tau_bm25", 5.0)
+    exp_tau_dense = settings.pop("retrieval_exp_tau_dense", 30.0)
+    quantile_lo = settings.pop("retrieval_quantile_lo", 5.0)
+    quantile_hi = settings.pop("retrieval_quantile_hi", 95.0)
     if backend == "local_bm25":
-        if fusion != {"rrf_k": 60, "dense_weight": 1.0, "bm25_weight": 1.0}:
+        if fusion != {"rrf_k": 60, "dense_weight": 1.0, "bm25_weight": 1.0} or fusion_kernel != "rrf":
             raise ValueError("eval_local_bm25_backend_ignores_fusion_weights")
         session = LocalBm25TaskSession(index_dir)
         backend_frozen: dict[str, Any] = {}
     elif backend == "local_hybrid":
         session = LocalHybridTaskSession(
             index_dir, device=device, batch_size=embed_batch_size, **fusion,
+            fusion_kernel=fusion_kernel,
+            exp_tau_bm25=exp_tau_bm25, exp_tau_dense=exp_tau_dense,
+            quantile_lo=quantile_lo, quantile_hi=quantile_hi,
         )
         backend_frozen = {
             "embedding_model": session.model_id,
@@ -425,6 +459,11 @@ def run_xiaorag_evaluation(
             "retrieval_rrf_k": fusion["rrf_k"],
             "retrieval_dense_weight": fusion["dense_weight"],
             "retrieval_bm25_weight": fusion["bm25_weight"],
+            "retrieval_fusion_kernel": fusion_kernel,
+            "retrieval_exp_tau_bm25": exp_tau_bm25,
+            "retrieval_exp_tau_dense": exp_tau_dense,
+            "retrieval_quantile_lo": quantile_lo,
+            "retrieval_quantile_hi": quantile_hi,
         }
     else:
         raise ValueError(f"eval_unsupported_retrieval_backend:{backend}")
@@ -451,6 +490,7 @@ def run_xiaorag_evaluation(
             "v68_aligned_page_images": bool(config.get("v68_aligned_page_images", False)),
             "v68_ledger_discipline": bool(config.get("v68_ledger_discipline", False)),
             "v68_image_max_pages": int(config.get("v68_image_max_pages", 10)),
+            "search_scope_boost": bool(config.get("search_scope_boost", True)),
         },
     )
     frozen = {

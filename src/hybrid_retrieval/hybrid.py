@@ -21,6 +21,7 @@ from .pgvector_store import (
 
 DEFAULT_CANDIDATE_K = 50
 DEFAULT_RRF_K = 60
+FUSION_KERNELS = ("rrf", "exp_decay", "quantile_linear")
 
 
 def _positive_int(value: int, name: str) -> int:
@@ -114,6 +115,196 @@ def fuse_rrf(
     for rank, row in enumerate(ranked, 1):
         result.append({
             "mode": "hybrid_rrf", **row,
+            "rrf_score": row["dense_contribution"] + row["bm25_contribution"],
+            "rank": rank,
+        })
+    return result
+
+
+def fuse_exp_decay(
+    dense_hits: Sequence[dict[str, Any]],
+    bm25_hits: Sequence[dict[str, Any]],
+    *, top_k: int = 10, candidate_k: int = DEFAULT_CANDIDATE_K,
+    tau_bm25: float = 5.0, tau_dense: float = 30.0,
+    dense_weight: float = 1.0, bm25_weight: float = 1.0,
+) -> list[dict[str, Any]]:
+    """指数衰减排名核融合：第 r 名贡献 weight * exp(-(r-1)/tau)，峰值在 r=1 处自然为 1。
+
+    默认 tau_bm25=5.0、tau_dense=30.0（BM25 快衰减只让头部精确词补位，dense 慢衰减保语义前排），
+    排序与并列决胜规则与 fuse_rrf 完全一致；rrf_score 字段记录该核下的加和分。
+    """
+    _positive_int(top_k, "top_k")
+    _positive_int(candidate_k, "candidate_k")
+    if candidate_k < top_k:
+        raise ValueError("candidate_k_must_be_at_least_top_k")
+    try:
+        tau_bm25 = float(tau_bm25)
+        tau_dense = float(tau_dense)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("exp_tau_must_be_finite_positive") from exc
+    if not math.isfinite(tau_bm25) or tau_bm25 <= 0 or not math.isfinite(tau_dense) or tau_dense <= 0:
+        raise ValueError("exp_tau_must_be_finite_positive")
+    dense_weight = _weight(dense_weight, "dense_weight")
+    bm25_weight = _weight(bm25_weight, "bm25_weight")
+    if dense_weight == 0 and bm25_weight == 0:
+        raise ValueError("hybrid_requires_at_least_one_positive_weight")
+
+    merged: dict[str, dict[str, Any]] = {}
+    sources = (
+        ("dense", dense_hits, dense_weight, tau_dense),
+        ("bm25", bm25_hits, bm25_weight, tau_bm25),
+    )
+    for source_name, hits, weight, tau in sources:
+        seen = set()
+        for rank, hit in enumerate(hits[:candidate_k], 1):
+            unit_id = hit.get("unit_id")
+            if not isinstance(unit_id, str) or not unit_id:
+                raise ValueError("hybrid_hit_requires_unit_id")
+            if unit_id in seen:
+                raise ValueError(f"hybrid_duplicate_{source_name}_unit_id")
+            seen.add(unit_id)
+            row = merged.setdefault(unit_id, {
+                "unit_id": unit_id, "dense_rank": None, "bm25_rank": None,
+                "dense_score": None, "bm25_score": None,
+                "dense_contribution": 0.0, "bm25_contribution": 0.0,
+                "matched_tokens": [],
+            })
+            for key in ("document_id", "parent_id"):
+                old, new = row.get(key), hit.get(key)
+                if old is not None and new is not None and old != new:
+                    raise ValueError("hybrid_hit_version_mismatch")
+                if new is not None:
+                    row[key] = new
+            row[f"{source_name}_rank"] = rank
+            row[f"{source_name}_score"] = float(hit.get("score", 0.0))
+            row[f"{source_name}_contribution"] = weight * math.exp(-(rank - 1) / tau)
+            if source_name == "bm25":
+                row["matched_tokens"] = list(hit.get("matched_tokens") or [])
+            for key in (
+                "text", "body_text", "title_path", "clause_path", "source_refs",
+                "page_numbers", "security", "record_type", "asset_unit_id",
+                "source_unit_id", "asset_refs", "content_kinds", "search_text",
+                "search_text_origin", "search_text_sources", "quality_status",
+                "table_row", "derivation",
+            ):
+                if key in hit:
+                    row[key] = hit[key]
+
+    ranked = sorted(
+        merged.values(),
+        key=lambda row: (
+            -(row["dense_contribution"] + row["bm25_contribution"]),
+            min(row["dense_rank"] or 10**12, row["bm25_rank"] or 10**12),
+            row["unit_id"],
+        ),
+    )[:top_k]
+    result = []
+    for rank, row in enumerate(ranked, 1):
+        result.append({
+            "mode": "hybrid_exp_decay", **row,
+            "rrf_score": row["dense_contribution"] + row["bm25_contribution"],
+            "rank": rank,
+        })
+    return result
+
+
+def fuse_quantile_linear(
+    dense_hits: Sequence[dict[str, Any]],
+    bm25_hits: Sequence[dict[str, Any]],
+    *, top_k: int = 10, candidate_k: int = DEFAULT_CANDIDATE_K,
+    quantile_lo: float = 5.0, quantile_hi: float = 95.0,
+    dense_weight: float = 1.0, bm25_weight: float = 1.0,
+) -> list[dict[str, Any]]:
+    """分位数尺度线性分数融合（quantile_linear）：各路按 [P_lo, P_hi] 锚点线性归一且不外加上下限截断。
+
+    归一化公式 u(s) = (s - q_lo) / (q_hi - q_lo)（span 过小时记 1.0），未被该路召回的单元该路记 0：
+    分位数锚点使单个离群分数不会撑大分母压扁正常值间距，同时允许 >1 的线性外推保留头部强信号边际奖励。
+    默认 quantile_lo=5.0、quantile_hi=95.0、两路等权（dense_weight=1.0、bm25_weight=1.0）。
+    排序与并列决胜规则与 fuse_rrf 一致；rrf_score 字段记录该核下的加和分（数值范围不局限在 [0, 1]）。
+    """
+    _positive_int(top_k, "top_k")
+    _positive_int(candidate_k, "candidate_k")
+    if candidate_k < top_k:
+        raise ValueError("candidate_k_must_be_at_least_top_k")
+    try:
+        quantile_lo = float(quantile_lo)
+        quantile_hi = float(quantile_hi)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("quantile_bounds_invalid") from exc
+    if (
+        not math.isfinite(quantile_lo) or not math.isfinite(quantile_hi)
+        or quantile_lo < 0.0 or quantile_hi > 100.0 or quantile_lo >= quantile_hi
+    ):
+        raise ValueError("quantile_bounds_invalid")
+    dense_weight = _weight(dense_weight, "dense_weight")
+    bm25_weight = _weight(bm25_weight, "bm25_weight")
+    if dense_weight == 0 and bm25_weight == 0:
+        raise ValueError("hybrid_requires_at_least_one_positive_weight")
+
+    def _quantile_bounds(hits: Sequence[dict[str, Any]]) -> tuple[float, float]:
+        vals = np.asarray([float(h.get("score", 0.0)) for h in hits[:candidate_k]], dtype=np.float64)
+        if vals.size == 0:
+            return 0.0, 1.0
+        return float(np.percentile(vals, quantile_lo)), float(np.percentile(vals, quantile_hi))
+
+    bounds = {"dense": _quantile_bounds(dense_hits), "bm25": _quantile_bounds(bm25_hits)}
+    merged: dict[str, dict[str, Any]] = {}
+    sources = (
+        ("dense", dense_hits, dense_weight),
+        ("bm25", bm25_hits, bm25_weight),
+    )
+    for source_name, hits, weight in sources:
+        seen = set()
+        qlo, qhi = bounds[source_name]
+        span = qhi - qlo
+        for rank, hit in enumerate(hits[:candidate_k], 1):
+            unit_id = hit.get("unit_id")
+            if not isinstance(unit_id, str) or not unit_id:
+                raise ValueError("hybrid_hit_requires_unit_id")
+            if unit_id in seen:
+                raise ValueError(f"hybrid_duplicate_{source_name}_unit_id")
+            seen.add(unit_id)
+            row = merged.setdefault(unit_id, {
+                "unit_id": unit_id, "dense_rank": None, "bm25_rank": None,
+                "dense_score": None, "bm25_score": None,
+                "dense_contribution": 0.0, "bm25_contribution": 0.0,
+                "matched_tokens": [],
+            })
+            for key in ("document_id", "parent_id"):
+                old, new = row.get(key), hit.get(key)
+                if old is not None and new is not None and old != new:
+                    raise ValueError("hybrid_hit_version_mismatch")
+                if new is not None:
+                    row[key] = new
+            raw_score = float(hit.get("score", 0.0))
+            row[f"{source_name}_rank"] = rank
+            row[f"{source_name}_score"] = raw_score
+            u = (raw_score - qlo) / span if span > 1e-12 else 1.0
+            row[f"{source_name}_contribution"] = weight * u
+            if source_name == "bm25":
+                row["matched_tokens"] = list(hit.get("matched_tokens") or [])
+            for key in (
+                "text", "body_text", "title_path", "clause_path", "source_refs",
+                "page_numbers", "security", "record_type", "asset_unit_id",
+                "source_unit_id", "asset_refs", "content_kinds", "search_text",
+                "search_text_origin", "search_text_sources", "quality_status",
+                "table_row", "derivation",
+            ):
+                if key in hit:
+                    row[key] = hit[key]
+
+    ranked = sorted(
+        merged.values(),
+        key=lambda row: (
+            -(row["dense_contribution"] + row["bm25_contribution"]),
+            min(row["dense_rank"] or 10**12, row["bm25_rank"] or 10**12),
+            row["unit_id"],
+        ),
+    )[:top_k]
+    result = []
+    for rank, row in enumerate(ranked, 1):
+        result.append({
+            "mode": "hybrid_quantile_linear", **row,
             "rrf_score": row["dense_contribution"] + row["bm25_contribution"],
             "rank": rank,
         })
@@ -265,6 +456,9 @@ class LocalDenseHybridSession(LocalBm25Session):
         candidate_k: int = DEFAULT_CANDIDATE_K, rrf_k: int = DEFAULT_RRF_K,
         dense_weight: float = 1.0, bm25_weight: float = 1.0,
         allowed_unit_ids: Collection[str] | None = None,
+        fusion_kernel: str = "rrf",
+        exp_tau_bm25: float = 5.0, exp_tau_dense: float = 30.0,
+        quantile_lo: float = 5.0, quantile_hi: float = 95.0,
     ) -> list[dict[str, Any]]:
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query_must_be_nonempty")
@@ -277,6 +471,22 @@ class LocalDenseHybridSession(LocalBm25Session):
         bm25_hits = super().search(
             query.strip(), top_k=candidate_k, allowed_unit_ids=allowed_unit_ids,
         )
+        if fusion_kernel == "exp_decay":
+            return fuse_exp_decay(
+                [self._materialize(hit, mode="dense") for hit in dense_hits],
+                bm25_hits, top_k=top_k, candidate_k=candidate_k,
+                tau_bm25=exp_tau_bm25, tau_dense=exp_tau_dense,
+                dense_weight=dense_weight, bm25_weight=bm25_weight,
+            )
+        if fusion_kernel == "quantile_linear":
+            return fuse_quantile_linear(
+                [self._materialize(hit, mode="dense") for hit in dense_hits],
+                bm25_hits, top_k=top_k, candidate_k=candidate_k,
+                quantile_lo=quantile_lo, quantile_hi=quantile_hi,
+                dense_weight=dense_weight, bm25_weight=bm25_weight,
+            )
+        if fusion_kernel != "rrf":
+            raise ValueError(f"unsupported_fusion_kernel:{fusion_kernel}")
         return fuse_rrf(
             [self._materialize(hit, mode="dense") for hit in dense_hits],
             bm25_hits, top_k=top_k, candidate_k=candidate_k, rrf_k=rrf_k,

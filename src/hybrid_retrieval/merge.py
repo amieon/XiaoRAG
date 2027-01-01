@@ -4,6 +4,8 @@ from __future__ import annotations
 import filecmp
 import json
 from pathlib import Path
+
+import numpy as np
 import shutil
 from typing import Any, Sequence
 
@@ -169,8 +171,14 @@ def merge_retrieval_exports(
                 if not source.is_file():
                     raise ValueError("merge_vector_file_missing")
                 previous = vector_sources.get(vector_id)
-                if previous is not None and not filecmp.cmp(previous[1], source, shallow=False):
-                    raise ValueError("merge_conflicting_vector_content")
+                if previous is not None:
+                    # vector_id 是 embedding_text 的内容寻址哈希；相同文本在不同批次独立编码时，
+                    # GEMM 批次对齐会产生约 1e-7 的浮点尾差，按数值容差视为同一向量并保留首份。
+                    prev_arr = np.load(previous[1])
+                    cur_arr = np.load(source)
+                    if not np.allclose(prev_arr, cur_arr, rtol=1e-5, atol=1e-5):
+                        raise ValueError("merge_conflicting_vector_content")
+                    continue
                 vector_sources[vector_id] = (ref, source)
         units.extend(current_units)
         parents.extend(current_parents)

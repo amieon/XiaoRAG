@@ -125,6 +125,8 @@ class AdaptiveChatEngine:
         review_handoff: str = "off", review_self_consistency_gate: str = "off",
         ready_list_count_delivery: str = "off", protect_full_scan_inventory: bool = False,
         candidate_ledger: str = "off", reviewer_disable_thinking: bool = False,
+        context_view_content_page_cap: int = 0,
+        visual_answer_crop_delivery: bool = True,
     ) -> None:
         if not principals:
             # 仍允许构造后返回 forbidden 的底层服务；对话层不提供无身份检索。
@@ -224,6 +226,15 @@ class AdaptiveChatEngine:
         if not isinstance(reviewer_disable_thinking, bool):
             raise ValueError("reviewer_disable_thinking_must_be_bool")
         self.reviewer_disable_thinking = reviewer_disable_thinking
+        if (
+            type(context_view_content_page_cap) is not int
+            or not 0 <= context_view_content_page_cap <= 50
+        ):
+            raise ValueError("context_view_content_page_cap_must_be_int_0_to_50")
+        self.context_view_content_page_cap = context_view_content_page_cap
+        if not isinstance(visual_answer_crop_delivery, bool):
+            raise ValueError("visual_answer_crop_delivery_must_be_bool")
+        self.visual_answer_crop_delivery = visual_answer_crop_delivery
         self.evidence_pool_mode = evidence_pool_mode
         self.asset_card_max_items = asset_card_max_items
         self.asset_card_char_ratio = float(asset_card_char_ratio)
@@ -248,6 +259,7 @@ class AdaptiveChatEngine:
             "asset_card_char_ratio": self.asset_card_char_ratio,
             "page_offsets": self._page_offsets(),
             "protect_full_scan_inventory": self.protect_full_scan_inventory,
+            "content_page_cap": self.context_view_content_page_cap,
         }
 
     @staticmethod
@@ -1518,7 +1530,7 @@ class AdaptiveChatEngine:
         # vision_final_open 只按 open_evidence_ids 发图，纯文本审稿器判 ready 时 answer_evidence_ids 里的图表常漏发；
         # 这里只把审稿最后一轮 answer_evidence_ids 行中尚未交付的视觉 crop 追加给回答器（不追加纯文本行整页图）。
         # 所有追加图的 evidence_id 均已在 evidence_view 内，文本视图、检索上下文、审稿输入全部 0 改动。
-        if self.vision_asset_root is not None:
+        if getattr(self, "visual_answer_crop_delivery", True) and self.vision_asset_root is not None:
             answer_ids = latest_review.get("answer_evidence_ids") if isinstance(latest_review, Mapping) else None
             vision_images, ans_vis_trace = append_answer_evidence_crops(
                 contexts=contexts, answer_evidence_ids=answer_ids,
