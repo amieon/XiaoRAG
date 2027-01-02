@@ -1334,7 +1334,7 @@ class AdaptiveChatEngine:
             vision_trace["open_id_filter_restore"] = restore_trace
             result["vision_final_open"] = vision_trace
         cascade_trace: dict[str, Any] | None = None
-        # 首轮快速通道未实际尝试过的级联 B 才在这里补跑一次（例如首轮 open_ids 为空被跳过）。
+        # 首轮未产生有效级联交付（cascade_attempted 为 False，如首轮 open_ids 为空跳过或提前未应用）时才在这里补试一次。
         # 回答器走 use_reserved=True，不依赖预留额度；进入级联前释放预留避免挤压非预留额度。
         if self.vision_cascade_mode == "b" and not cascade_attempted:
             if budget.reserved_tokens:

@@ -1,6 +1,6 @@
 # XiaoRAG 检索融合、重排器与向量模型全库实验总结
 
-> 生成时间：2027-01-02 20:12:53
+> 生成时间：2027-01-03 00:27:25
 > 数据状态：**114/114 篇计划新文档全部完成解析、导出与终版索引构建**，所有离线融合、消融、重排器与 Embedding 代际实验均已跑完并落盘。
 > 费用说明：本总结中的新增离线实验（全库 14 策略融合、A 方案消融、4 个重排器 8 组复测、5 个 Embedding 模型混合检索与纯 Dense 对比）全部为**本地离线运行，0 API 费用**。文中最后给出在线付费主实验的预检与执行命令模板，由你自行决定何时付费执行。
 
@@ -2689,4 +2689,85 @@ v7 全量 116 题总均分 **70.81%**（满分 **77** 题、0 分 **33** 题、�
 - 新增 `tests/test_online_audit_bugfixes.py`（5 个复现测试）：**修复前 5/5 全部按预期失败复现 bug，修复后 5/5 全部通过**。
 - 全量回归：`pytest tests -q -p no:cacheprovider` 结果 **1304 passed, 1 skipped, 6 xfailed, 42 subtests passed**（0 失败）。
 - 正常单轮零差异铁证：用离线引擎回放器跑 v8 全量 **116 题**完整回放，与修复前 G3+G4 基线回放捕获对比，**不一致题数 = 0（116/116 题完全一致）**——图片 SHA、补图页、文本视图 ID、审稿状态、停止原因全部不变，证明上述修复对正常单轮管线严格零副作用。
+
+### 12.24 外部代码三司会审报告交叉核验：逐项对账、事实勘误与零模型输入影响修补（2027-01-03，0 API）
+
+背景：用户将本仓库大纲与代码交给外部 AI 做独立审查，外部报告提出架构描述、基线归属与代码缺陷三类质疑。本节逐条回查源码、`git show` 历史提交、线上落盘 `turns`/`manifest` 与单测合同，给出客观对账：**我方讲错或写错的认账勘误；外部把不同实验批次读串的拿数据对齐；真实代码缺陷做最小修补；被误读或属有意设计的明确证伪、不盲目改动。**
+
+#### 1. 我方此前口述/流程图中被核实的真实错误（勘误，论文禁用旧表述）
+
+1. **「三维正交（搜索范围 × 输出形式 × 证据模态）」蓝图未落地，绝不能写成已实现机制**
+   - 来源核查：该说法来自早期提交 `065f185` 的 commit message 设想蓝图。实测 `git show 065f185 --stat` 仅新增 `search_scope.py`（及 service/chat/tests 接线）；`output_form` / `modality`（忽略大小写）在 `src/online` 全目录 **0 命中**；`ledger_question_intent` 仍只有 list/count 正则。
+   - 现状：代码只实现了「搜索范围」一维软偏置，且 v8/v9 终版配置 `search_scope_boost=False`（关闭）。所谓「输出形式 5 类、证据模态 4 类」从未写进代码。
+   - 正确口径：毕设正文只写「检索范围软偏置模块（可选开关，终版配置关闭）」；意图分类只提现有的六类/规则分发或实际存在的模块，严禁写「搜索范围 × 输出形式 × 证据模态三维正交分解已实现」。
+
+2. **首轮规划为纯代码 `direct_plan=True`，不经过 LLM 规划器**
+   - `src/evaluation/runner.py:300` 的 `DirectQueryPlanner`：纯代码构建单组 `semantic` 计划，`task_type` 固定，0 规划 LLM 调用、不拆证据组、`planner_max_tokens=2400` 在 `direct_plan=True` 下为死配置、`document_ids` 直接取 `task["documents"]`。已在 12.23 节更正，此处再次固化为正式口径。
+
+3. **流程图三处细节修正**
+   - 回答后处理顺序：第一步是 `_coerce_list_answer_to_text`（`answering.py:370` 数组转文本），之后才做尾括号清洗、裸 higher/lower 清洗、`id_sync`、`validate_chat_answer`。
+   - 契约 v3 完整条款为 **A / B / C / C2 / D / E / F / G / H 共九条**，此前速查表只列 4 条，属不完整摘要而非契约只有 4 条。
+   - 账本 `reconcile` 触发条件是 `ledger_store.has_items() or coverage_check_needed`（**「或」不是「且」**，见 `chat.py` 约 1750 行）；且审稿判 `reviewer_impossible` 时跳过核对并记 `respect_reviewer_impossible`。此前流程图误写成「且」，予以更正。
+
+#### 2. 外部报告把「v8 基线」与「切片实验」状态读串的 3 条（两边数字都对，运行对象不同）
+
+| 题号 | 我方举例所述现象 | 实际所属批次与落盘依据 | v8 基线真实状态 |
+|---|---|---|---|
+| `000527` / `000738` | 模型未按审稿意见改数，答 62 / 4 拿满分 | **12.20 G4 切片实跑**（主因 G4 补图/视图后模型仍按原视觉读数作答） | 两题均 0 分：分别答 32 / 3，`vision_final_open` 为 0 图（仅 4 张 `answer_visual_crops` 裁块；`000738` 另有 `candidate_pages` 补图页 12、11） |
+| `000394` | 答非拒答，从 1.0 掉到 0.0 | **12.21–12.22 拆掉 `impossible` 禁图补图的 17 题切片**，证伪后代码已回退（外部报告自身引用 doc:2581-2593 亦承认掉分在 A/B 切片） | 保留 `promotion_gate_impossible_no_delivery` 门禁，v8 基线该题为 **1.0 满分** |
+| `000377` | 审稿第 2 轮 `ready` 且把 `1981-82` 标 `supported` | **G4 切片实跑末轮审稿状态**（12.20 节） | v8 基线两轮审稿均为 `need_more`，答 `["1981-82","2001-02"]` 得 0 分 |
+
+- 根因与规范：数据双方均未造假，是我把切片战果穿插进 online 主线机制讲解，被单独摘成「v8 工作大纲」后产生了基线归属歧义。后续文档与论文引用案例必须显式标注运行批次（`v8 基线` / `G4 切片` / `cg-v*` 等），不得跨批次混写。
+
+#### 3. 代码问题逐条核实与处置
+
+##### 3.1 已修复（纯审计字段与注释，严格零模型输入变化）
+
+1. **`open_evidence_ids` 未出图证据静默丢弃、无审计记录（属实，已补审计）**
+   - 核实：`src/online/vision.py` `build_final_open_images` 的 `rejected` 原本只记录「证据不在上下文」「裁块空白/纯色」「文件读取异常」三类；**配额满截断**（`crop_count >= max_crops` 跳出、`page_count >= max_pages` 跳过）与 **SHA-256 重复去重**（`accept` 返回 `False`）以及**纯文本行无图可发**均不写 `rejected`。
+   - v8 落盘统计：带 `requested_evidence_ids` 的请求共 143 个，实际出图证据 ID 84 个，`rejected` 仅 2 条；**33 题存在「被点名、既未出图也未进 rejected」的证据 ID**（如 `000423` 请求 7 个静默丢 6 个；`000391` 在 `crop_count=1`、`page_count=1` 配额远未满时仍静默丢 1 个）。
+   - 修补：`trace` 新增独立字段 `unattached_open_evidence_ids` 与 `unattached_reasons`，将「点名但最终一张图都没发出去」的证据分为三类原因：
+     - `quota_cap_reached`：被裁块/整页配额截断（注意：仅当该行确有 `page_refs` 时才因整页满额计入 `cap_blocked`，避免纯裁块行被误标为页配额问题）；
+     - `rejected_candidates_only`：有候选尝试但全部进入原有 `rejected`（如纯色块）；
+     - `no_unique_image_attached`：行本身无可发图引用，或候选图与已收图 SHA-256 重复被去重。
+   - 边界：**配额上限（`max_crops=4`、`max_pages=2`）、`images`、`accepted`、`rejected` 与返回图片列表完全不变**，只加审计新键。
+
+2. **级联 `cascade_attempted` 注释与逻辑语义不一致（注释属实，已改注释）**
+   - `chat.py:1337` 原注释写「首轮快速通道未实际尝试过的级联 B 才在这里补跑一次」，但代码 `cascade_attempted` 在级联 `early_trace["applied"]` 为真（含 `keep_original` 下 `decision="fallback"` 的 `applied=True`）时即置 True。已将注释修正为「首轮未产生有效级联交付（`cascade_attempted` 为 False，如首轮 open_ids 为空跳过或提前未应用）时才在这里补试一次」，不改任何执行逻辑。
+
+##### 3.2 核实为误读、被落盘证伪或属有意设计（不改代码，理由如下）
+
+1. **「`post_review` 多烧 113 次 API」——被落盘数据证伪，实际只多调 1 次**
+   - v8 落盘中 `fast_path == "post_review"` 的 trace 虽有 114 题，但真正调用 LLM（记录含 `strategy`）的只有 **1 题**（首轮因 `open_ids` 为空在本地早退、终审补图后合理补试）；其余 **113 题全部在 `visual_cascade.py:121-149` 的本地正则/范围判断阶段早退**（`not open_ids`、`not intent["supported"]`、`target_page_not_explicitly_scoped`），**0 额外 LLM 调用、0 额外 Token 消耗**。
+
+2. **「`frozen` 不记录 `visual_answer_crop_delivery` 与 `visual_multichart_fullpage_delivery`」——误读稀疏默认配置合同，强行「修复」反而会弄坏 `--resume`**
+   - `run_xiaorag.py:329-339` 明确注释「默认时不写入 config/frozen，保持默认运行产出的 frozen 与历史配置逐字节一致」，且有专门单测 `tests/test_v7_config.py:55` `test_default_cli_config_omits_all_new_keys` 断言 `"visual_answer_crop_delivery" not in cfg` 锁死该约定。
+   - `frozen` 由 `canonical_config(config)` 展开生成，是**稀疏默认值记录**：默认 True 时键缺省、显式关闭时 `frozen["visual_answer_crop_delivery"] = False`。由于 `_validate_resume` 比较的是两个字典严格相等（`previous.get("frozen") != frozen`），True 与 False 的 `frozen` 必然不同，**续跑配置翻转防护完全有效，不存在漏检**。
+   - 若按外部建议无条件往 `frozen` 注入这两个默认键，会导致所有历史 v6.8/v7/v8 运行目录 `--resume` 直接抛 `eval_resume_frozen_config_mismatch` 并挂掉现有单测。此外 `visual_multichart_fullpage_delivery` 在评测 CLI 与 `config` 中根本无对应开关（恒为引擎默认 `True`），不存在可漂移的评测配置值。故 `runner.py` 保持原样、一行未改（也无需任何「勿 resume 旧目录」的特殊警告）。
+
+3. **「`enum_page_max_pages=80` 配 `enum_page_view_chars=40000` 是 80×40k 空转」——误读参数语义**
+   - 80 是候选页池上限；`enum_page_view_chars` 传给 `build_enum_page_view(..., max_chars=40000)` 是**整个枚举视图的总字符预算**（性质同 `evidence_view_chars=20000`），从 80 个候选页里按优先级装满 40,000 字符，并非每页 40k。
+
+4. **「`_normalize_footer_label` 无边界」——夸大风险，实际有四重护栏 + 全页命中才写入**
+   - `page_labels.py:165-224` 已限制：底部位置（strict 要求 `block_type=="number"`、`y1>=height*0.85`、`bheight<=height*0.08`；loose 要求 `y1>=height*0.92`、`bheight<=height*0.05`）、格式（1~4 位数字 / `P.` / `page` / 罗马数字，长度 ≤16）、同页多候选歧义返回 `None`。
+   - `apply_footer_page_labels_to_view`（`page_labels.py:299-334`）进一步要求视图行的**全部页码都命中真实页脚标签**才写入 `printed_page_numbers`，否则主动清除线性偏移估算值（宁可不给也不误导）。`exp-116` 仅 2/9 篇产出标签恰是保守生效的体现。
+
+5. **其他不改项**：`chat.py` 的 `int(getattr(self.service, "v68_image_max_pages", 10) or 10)` 属无害防御兜底；条件门控补「span 存在但语义错位」用例属后续测试扩充建议而非代码 bug。
+
+##### 3.3 现象属实、但属于行为变更，留待 random120 干净基线落盘后再做
+
+- **小写图注正则覆盖不足**：`page_labels.py:361-363` `_CAPTION_LINE_RE` 前缀只含 `Figure|Fig\.|FIGURE`，且强制捕获正文首字母大写 `[A-Z]`，确实漏抓小写 `figure`/`fig` 和小写开头的图注说明。因修改后会改变图注相关题的视图与补图行为，**本次刻意不改**，列为 random120 基线跑出后的下一轮通用性实验候选（先在多文档上离线统计图注匹配率，再上小切片验证，最后全量）。
+
+#### 4. 账本核对（candidate ledger）在 v8 的真实净收益：≈0（采纳外部实测结论）
+
+基于 v8 `turns` 落盘的精确统计：账本共在 **54 题**激活（count 41 题、list 13 题）；共 **6 题**触发 `reconcile`——其中 2 题因 `reviewer_impossible` 按规则跳过，4 题实际执行（3 accepted / 1 rejected）。但最终改变答案文本的**只有 `000396` 一题**（`[22, 14]` → `["22", "14"]`，评分仍为 0）；`000399` 与 `000726` 虽 `accepted` 但答案文本未变（均 1.0 分），`000418` 为 `rejected` 保留原答案 `399 million`（1.0 分）。结论：**账本核对模块在 v8 上的最终分数净贡献约为 0**，属于后续消融实验（关闭 `candidate_ledger` 对比）的优质候选，当前基线保持不变。
+
+#### 5. 本次修补验证结果与 random120 防过拟合基线执行原则
+
+- 新增单测 `tests/test_final_open_unattached_audit.py`（2 个用例）：① 配额截断下未附出 ID 记录准确且 `rejected`/`images` 不变、配额放宽后全部交付且 `unattached` 为空；② 纯文本行、SHA-256 重复图、纯色被拒裁块三类原因精确归类且原有 `rejected` 行为逐字不变。
+- 全量测试：`PYTHONPATH=src pytest tests -q -p no:cacheprovider` → **1306 passed, 1 skipped, 6 xfailed, 42 subtests passed**（0 失败，较 12.23 净增 2 个新测试）。
+- 离线回放零差异铁证：`g4_engine_replay.py --all --tag peeraudit-verify` 产出的 `captures` 与修补前的 `g4_replay_auditfix-verify.json`、G3+G4 基线 `g4_replay_g4v3.json` 对比，**116/116 题完全一致（0 差异）**。说明本次改动对模型收到的图片、文本视图、审稿输入与 prompt 严格零影响。（回放器控制台打印的 4 条 `[diff]` 是该脚本内部拿离线 stub 模拟结果对比线上历史真实 LLM 落盘 `sr` 的固有路径分叉提示，在此前基线回放中即原样存在，与本次改动无关。）
+- random120 执行原则：
+  1. 当前代码对模型输入与线上行为严格零变化，且未改动 `frozen` 结构，**可直接运行 `./.venv/Scripts/python.exe scripts/eval/run_random120_eval.py` 跑出干净的防过拟合基线**（120 题、76 篇全新文档，预计 6～8 元）；
+  2. 图注正则扩展、`candidate_ledger` 消融、条件门控增强等任何**行为变更实验，一律等 random120 基线落盘并用 `--summarize-only` 汇总后再开**，且使用独立输出目录，保证归因干净。
 

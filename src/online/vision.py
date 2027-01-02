@@ -216,6 +216,7 @@ def build_final_open_images(
     seen_sha: set[str] = set()
     crop_count = 0
     page_count = 0
+    cap_blocked_eids: set[str] = set()
     page_roots = _page_roots(page_root)
 
     def accept(image: dict[str, Any], audit: dict[str, Any], kind: str) -> bool:
@@ -253,6 +254,7 @@ def build_final_open_images(
         }
         for entry in visual_asset_entries(merged):
             if crop_count >= max_crops:
+                cap_blocked_eids.add(evidence_id)
                 break
             block_id = entry["block_id"]
             ref = ref_by_block.get(block_id, {})
@@ -277,8 +279,6 @@ def build_final_open_images(
                     **_audit(row, block_id=block_id, page_number=entry.get("page_number"), source_type="crop"),
                     "reason": str(exc),
                 })
-        if page_count >= max_pages:
-            continue
         page_refs: dict[tuple[int | None, str], None] = {}
         for ref in row.get("source_refs") or []:
             if not isinstance(ref, Mapping):
@@ -287,8 +287,13 @@ def build_final_open_images(
             if isinstance(relative, str) and relative:
                 page = ref.get("page_number") if type(ref.get("page_number")) is int else None
                 page_refs[(page, relative)] = None
+        if page_count >= max_pages:
+            if page_refs:
+                cap_blocked_eids.add(evidence_id)
+            continue
         for (page, relative) in page_refs:
             if page_count >= max_pages:
+                cap_blocked_eids.add(evidence_id)
                 break
             try:
                 document_id = row.get("document_id")
@@ -306,11 +311,26 @@ def build_final_open_images(
                     **_audit(row, block_id=None, page_number=page, source_type="page"),
                     "reason": str(exc),
                 })
+    # 纯审计补充：审稿器点名但最终一张图都没发出去的证据，原逻辑对配额满/纯文本行/sha 去重均静默跳过。
+    # 只写入 trace 新键，绝不改变 images / accepted / rejected 或配额行为。
+    delivered_eids = {item.get("evidence_id") for item in accepted}
+    rejected_eids = {item.get("evidence_id") for item in rejected}
+    unattached = [eid for eid in wanted if eid not in delivered_eids]
+    unattached_reasons: dict[str, str] = {}
+    for eid in unattached:
+        if eid in cap_blocked_eids:
+            unattached_reasons[eid] = "quota_cap_reached"
+        elif eid in rejected_eids:
+            unattached_reasons[eid] = "rejected_candidates_only"
+        else:
+            unattached_reasons[eid] = "no_unique_image_attached"
     trace = {
         "schema_version": "vision-final-open.v1",
         "requested_evidence_ids": wanted,
         "images": accepted,
         "rejected": rejected,
+        "unattached_open_evidence_ids": unattached,
+        "unattached_reasons": unattached_reasons,
         "image_count": len(images),
         "crop_count": crop_count,
         "page_count": page_count,
