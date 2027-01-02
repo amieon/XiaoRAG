@@ -42,12 +42,16 @@ def append_answer_evidence_crops(
     latest_review: Mapping[str, Any] | None = None,
     max_extra_crops: int = DEFAULT_MAX_EXTRA_CROPS,
     max_total_images: int = DEFAULT_MAX_TOTAL_IMAGES,
+    append_multichart_full_pages: bool = False,
+    page_root: Any = None,
+    max_extra_pages: int = 2,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """把审稿 answer_evidence_ids 行中漏发的视觉 crop 追加到图片列表末尾。"""
     base_images: list[dict[str, Any]] = [dict(im) for im in (existing_images or [])]
     trace: dict[str, Any] = {
         "applied": False, "checked_answer_rows": 0, "added_crops": 0,
         "added": [], "skipped_reason": "",
+        "added_full_pages": 0, "full_page_details": [],
     }
     if asset_root is None or not isinstance(latest_review, Mapping):
         trace["skipped_reason"] = "no_asset_root_or_review"
@@ -145,5 +149,60 @@ def append_answer_evidence_crops(
             })
 
     trace["added_crops"] = len(added_images)
-    trace["applied"] = trace["added_crops"] > 0
-    return [*base_images, *added_images], trace
+    extra_page_imgs: list[dict[str, Any]] = []
+    if append_multichart_full_pages and page_root is not None and max_extra_pages > 0:
+        # 碎片裁块保不全「数值-标签」空间归属时（单页 ≥4 个视觉碎片块），在保留裁块基础上补整页原图。
+        images_so_far = [*base_images, *added_images]
+        have_page_keys = {
+            ((im.get("audit") or {}).get("document_id"), (im.get("audit") or {}).get("page_number"))
+            for im in images_so_far
+            if isinstance(im, Mapping) and (im.get("audit") or {}).get("source_type") == "page"
+        }
+        blocks_by_page: dict[tuple[Any, int], set[str]] = {}
+        anchor_by_page: dict[tuple[Any, int], str] = {}
+        page_order: list[tuple[Any, int]] = []
+        for eid in ordered_eids:
+            if eid not in visible_ids:
+                continue
+            row = rows_by_eid.get(eid)
+            if row is None or not isinstance(row.get("document_id"), str):
+                continue
+            catalog = _catalog_row(service, row)
+            merged_row = {**catalog, **row} if isinstance(catalog, Mapping) else dict(row)
+            entries = visual_asset_entries(merged_row)
+            for entry in entries:
+                bid = entry.get("block_id")
+                pn = entry.get("page_number")
+                if pn is None and isinstance(row.get("page_numbers"), list) and row["page_numbers"] and type(row["page_numbers"][0]) is int:
+                    pn = row["page_numbers"][0]
+                if not isinstance(bid, str) or type(pn) is not int:
+                    continue
+                key = (row["document_id"], pn)
+                if key not in blocks_by_page:
+                    blocks_by_page[key] = set()
+                    page_order.append(key)
+                    anchor_by_page[key] = eid  # eid 已在 visible_ids 内，视图零改动
+                blocks_by_page[key].add(bid)
+
+        from .vision import build_direct_page_image
+        for key in page_order:
+            if len(extra_page_imgs) >= max_extra_pages or len(images_so_far) + len(extra_page_imgs) >= max_total_images:
+                break
+            if key in have_page_keys or len(blocks_by_page.get(key) or ()) < 4:
+                continue
+            doc_id, pn = key
+            img, _err = build_direct_page_image(
+                list(contexts), doc_id, pn, anchor_by_page[key],
+                service=service, asset_root=asset_root, page_root=page_root,
+            )
+            if img is not None:
+                extra_page_imgs.append(img)
+                have_page_keys.add(key)
+                trace["full_page_details"].append({
+                    "document_id": doc_id, "page_number": pn,
+                    "evidence_id": anchor_by_page[key],
+                    "visual_block_count": len(blocks_by_page[key]),
+                })
+    trace["added_full_pages"] = len(extra_page_imgs)
+    trace["applied"] = (trace["added_crops"] + len(extra_page_imgs)) > 0
+    return [*base_images, *added_images, *extra_page_imgs], trace

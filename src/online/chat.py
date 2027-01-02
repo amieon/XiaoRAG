@@ -127,6 +127,7 @@ class AdaptiveChatEngine:
         candidate_ledger: str = "off", reviewer_disable_thinking: bool = False,
         context_view_content_page_cap: int = 0,
         visual_answer_crop_delivery: bool = True,
+        visual_multichart_fullpage_delivery: bool = True,
         review_condition_gate: str = "off",
     ) -> None:
         if not principals:
@@ -236,6 +237,9 @@ class AdaptiveChatEngine:
         if not isinstance(visual_answer_crop_delivery, bool):
             raise ValueError("visual_answer_crop_delivery_must_be_bool")
         self.visual_answer_crop_delivery = visual_answer_crop_delivery
+        if not isinstance(visual_multichart_fullpage_delivery, bool):
+            raise ValueError("visual_multichart_fullpage_delivery_must_be_bool")
+        self.visual_multichart_fullpage_delivery = visual_multichart_fullpage_delivery
         if review_condition_gate not in ("off", "on"):
             raise ValueError("review_condition_gate_invalid")
         self.review_condition_gate = review_condition_gate
@@ -1560,8 +1564,11 @@ class AdaptiveChatEngine:
                 evidence_view=evidence_view, service=self.service,
                 asset_root=self.vision_asset_root, existing_images=vision_images,
                 latest_review=latest_review,
+                append_multichart_full_pages=getattr(self, "visual_multichart_fullpage_delivery", True),
+                page_root=self.vision_page_root,
             )
-            if ans_vis_trace.get("checked_answer_rows") or ans_vis_trace.get("added_crops"):
+            if (ans_vis_trace.get("checked_answer_rows") or ans_vis_trace.get("added_crops")
+                    or ans_vis_trace.get("added_full_pages")):
                 filter_trace["answer_visual_crops"] = ans_vis_trace
 
         # 最终发给回答器前兜底：所有随消息发出的图片 evidence_id 必须在模型可见 evidence 中（合法引用前提）。

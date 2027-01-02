@@ -299,6 +299,7 @@ def plan_candidate_delivery_pages(
     reviews: Sequence[Mapping[str, Any]], question: str,
     current_images: Sequence[Mapping[str, Any]],
     page_offsets: Mapping[str, int] | None = None,
+    review_answer_pages_first: bool = False,
 ) -> list[dict[str, Any]]:
     """candidate_pages 模式选页计划（纯函数，不读文件/不调模型）。
 
@@ -478,6 +479,18 @@ def plan_candidate_delivery_pages(
     if hints and is_explicit_range:
         return ordered
 
+    # 通用优先级补丁（可选开关，底层默认关闭不改变旧调用行为）：
+    # M1：ready 零图计数补图名额有限时，审稿人最新点名 answer_evidence_ids 所在页优先于泛词匹配页；
+    if review_answer_pages_first:
+        seen_rev_ans: set[str] = set()
+        for review in reversed(reviews):
+            for eid in review.get("answer_evidence_ids") or []:
+                if not isinstance(eid, str) or eid in seen_rev_ans:
+                    continue
+                seen_rev_ans.add(eid)
+                for key in id_pages.get(eid) or []:
+                    push(key, best_page_anchor(key, [eid]), False)
+
     # 第 1 梯队：非卡片正文/表格行的实体、短语、章节匹配
     q = question or ""
     phrases: list[str] = []
@@ -627,6 +640,120 @@ def _build_single_eid_pages(
     return result
 
 
+def section_sandwich_extra_pages(
+    contexts: Sequence[Mapping[str, Any]],
+    current_images: Sequence[Mapping[str, Any]],
+    reviews: Sequence[Mapping[str, Any]],
+    max_extra: int = 1,
+) -> list[tuple[tuple[str | None, int], str]]:
+    """纯追加式夹心漏页补齐：当 current_images 已含同一文档 P 与 P+2 两页整页图，
+    且中间页 P+1 在上下文中与 P 或 P+2 共享专指叶子标题（非根标题、长度≥10、跨页数≤8），
+    同时 P+1 未被审稿 open_evidence_ids 显式点名时，返回中间页及其锚点 evidence_id（最多 max_extra 个）。
+    只用于在原有补图之后追加，绝不替换或挤占任何原有图片。
+    """
+    if max_extra <= 0:
+        return []
+    id_pages: dict[str, list[tuple[str | None, int]]] = {}
+    row_by_eid: dict[str, Mapping[str, Any]] = {}
+    page_anchors: dict[tuple[str | None, int], list[str]] = {}
+    for context in contexts:
+        for row in context.get("evidence") or []:
+            if not isinstance(row, Mapping):
+                continue
+            eid = row.get("evidence_id")
+            doc = row.get("document_id")
+            if not isinstance(eid, str) or not eid or doc is None:
+                continue
+            row_by_eid.setdefault(eid, row)
+            keys: list[tuple[str | None, int]] = []
+            for ref in row.get("source_refs") or []:
+                if not isinstance(ref, Mapping):
+                    continue
+                pno = ref.get("page_number")
+                if type(pno) is not int:
+                    continue
+                rp = row.get("page_numbers")
+                if isinstance(rp, list) and rp and pno not in rp:
+                    continue
+                if (doc, pno) not in keys:
+                    keys.append((doc, pno))
+            if not keys:
+                for pno in row.get("page_numbers") or []:
+                    if type(pno) is int and (doc, pno) not in keys:
+                        keys.append((doc, pno))
+            id_pages[eid] = keys
+            for k in keys:
+                page_anchors.setdefault(k, []).append(eid)
+
+    have_pages = {
+        (
+            (im.get("audit") or {}).get("document_id"),
+            (im.get("audit") or {}).get("page_number"),
+        )
+        for im in current_images
+        if isinstance(im, Mapping)
+        and (im.get("audit") or {}).get("source_type") == "page"
+        and type((im.get("audit") or {}).get("page_number")) is int
+        and (im.get("audit") or {}).get("document_id")
+    }
+
+    def _leaf_title(row_obj: Mapping[str, Any]) -> str:
+        tp = row_obj.get("title_path")
+        if isinstance(tp, list) and tp and isinstance(tp[-1], str):
+            cand = " ".join(tp[-1].split())
+            if len(tp) >= 2 and isinstance(tp[0], str) and cand == " ".join(tp[0].split()):
+                return ""
+            return cand if len(cand) >= 10 else ""
+        return ""
+
+    page_titles: dict[tuple[str | None, int], set[str]] = {}
+    for row in row_by_eid.values():
+        lt = _leaf_title(row)
+        if not lt:
+            continue
+        for k in id_pages.get(row.get("evidence_id") or "", []):
+            page_titles.setdefault(k, set()).add(lt)
+    title_freq: dict[str, int] = {}
+    for ts in page_titles.values():
+        for t in ts:
+            title_freq[t] = title_freq.get(t, 0) + 1
+
+    open_keys_all: set[tuple[str | None, int]] = set()
+    for review in reviews:
+        for eid in review.get("open_evidence_ids") or []:
+            for k in id_pages.get(eid, []):
+                open_keys_all.add(k)
+
+    out: list[tuple[tuple[str | None, int], str]] = []
+    seen_mid: set[tuple[str | None, int]] = set()
+    docs = sorted({k[0] for k in have_pages if k[0] is not None})
+    for doc in docs:
+        ps = sorted(p for (d, p) in have_pages if d == doc)
+        for pno in ps:
+            mid = pno + 1
+            right = pno + 2
+            if (doc, right) not in have_pages:
+                continue
+            mid_key = (doc, mid)
+            if mid_key in have_pages or mid_key in open_keys_all or mid_key in seen_mid:
+                continue
+            ts_mid = page_titles.get(mid_key) or set()
+            if not ts_mid:
+                continue
+            flank_ts = (page_titles.get((doc, pno)) or set()) | (page_titles.get((doc, right)) or set())
+            shared = [t for t in (ts_mid & flank_ts) if title_freq.get(t, 0) <= 8]
+            if not shared:
+                continue
+            eids_on_mid = page_anchors.get(mid_key) or []
+            if not eids_on_mid:
+                continue
+            seen_mid.add(mid_key)
+            out.append((mid_key, eids_on_mid[0]))
+            if len(out) >= max_extra:
+                return out
+    return out
+
+
 def _apply_conservative_append(
     *, contexts: Sequence[Mapping[str, Any]], evidence_view: Mapping[str, Any],
     reviews: Sequence[Mapping[str, Any]], current_images: Sequence[Mapping[str, Any]],
@@ -658,6 +785,7 @@ def _apply_conservative_append(
         plan = plan_candidate_delivery_pages(
             contexts, evidence_view, reviews, question, current_images,
             page_offsets=_service_page_offsets(service),
+            review_answer_pages_first=bool(page_cap_override is not None),
         )
         trace["selection_mode"] = selection_mode
         trace["target_pages"] = [
@@ -724,11 +852,33 @@ def _apply_conservative_append(
                     collected.append(image)
                     break
 
+    extra_sandwich_info: list[dict[str, Any]] = []
+    if selection_mode == "candidate_pages":
+        for mid_key, anchor_eid in section_sandwich_extra_pages(
+            contexts, current_images, reviews, max_extra=1,
+        ):
+            image = None
+            if anchor_eid not in eid_cache:
+                eid_cache[anchor_eid] = _build_single_eid_pages(
+                    contexts, anchor_eid, service=service, asset_root=asset_root, page_root=page_root,
+                )
+            image = eid_cache[anchor_eid].get(mid_key)
+            if image is None:
+                image, _err = build_direct_page_image(
+                    contexts, mid_key[0], mid_key[1], anchor_eid,
+                    service=service, asset_root=asset_root, page_root=page_root,
+                )
+            if image is not None:
+                collected.append(image)
+                extra_sandwich_info.append({"page_number": mid_key[1], "evidence_id": anchor_eid})
+    effective_page_cap = page_cap + len(extra_sandwich_info)
     if not collected:
         trace.update({"status": "fallback", "reason": "no_new_delivery_pages_built"})
         return list(current_images), trace, None
+    if extra_sandwich_info:
+        trace["section_sandwich_extra_pages"] = extra_sandwich_info
 
-    merged, merge_info = merge_append_only_pages(collected, current_images, page_cap=page_cap)
+    merged, merge_info = merge_append_only_pages(collected, current_images, page_cap=effective_page_cap)
     trace.update(merge_info)
     before_sha = {(image.get("audit") or {}).get("sha256") for image in current_images}
     after_sha = {(image.get("audit") or {}).get("sha256") for image in merged}

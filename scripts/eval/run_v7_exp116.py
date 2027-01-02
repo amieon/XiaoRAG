@@ -23,6 +23,9 @@ v7 默认配方（只叠加有正收益证据的组件，剔除实测负优化�
   # v7.1（P0-1 视图非点名补位 max_extra=50 纯预算填充 + P0-2 数值尾括号剥离）：
   .\\.venv\\Scripts\\python.exe scripts\\eval\\run_v7_exp116.py --preset v71 --dry-run
   .\\.venv\\Scripts\\python.exe scripts\\eval\\run_v7_exp116.py --preset v71
+  # v8（在 v7 基础上开启审稿条件门控 review_condition_gate=on，叠加内建 Final Open 开图误吞补漏修复与 E 条 million 后缀保留，G 条回滚 v7 原版）：
+  .\\.venv\\Scripts\\python.exe scripts\\eval\\run_v7_exp116.py --preset v8 --dry-run
+  .\\.venv\\Scripts\\python.exe scripts\\eval\\run_v7_exp116.py --preset v8
 """
 from __future__ import annotations
 
@@ -67,6 +70,7 @@ def build_v7_run_cmd(
     fusion_kernel: str = "quantile_linear", content_page_cap: int = 1,
     search_scope_boost: bool = False, visual_answer_crop_delivery: bool = True,
     answer_view_filter_max_extra: int = 8,
+    review_condition_gate: bool = False,
     resume: bool = False,
 ) -> list[str]:
     if type(answer_view_filter_max_extra) is not int or not 0 <= answer_view_filter_max_extra <= 50:
@@ -83,6 +87,8 @@ def build_v7_run_cmd(
     if answer_view_filter_max_extra != 8:
         # hrun 基础参数里写死了 8，extra_args 追加在末尾，argparse 同名参数取最后一次出现值，故精确覆盖为指定值。
         extra += ["--answer-view-filter-max-extra", str(answer_view_filter_max_extra)]
+    if review_condition_gate:
+        extra += ["--review-condition-gate", "on"]
     raw = hrun.build_holdout_run_args(
         tasks=tasks, task_manifest=task_manifest, index_dir=index_dir, run_dir=run_dir,
         vision_page_root=vision_page_root, arm="improved", model=model, base_url=base_url,
@@ -99,11 +105,14 @@ def main() -> int:
     ap.add_argument("--task-manifest", type=Path, default=p["manifest"])
     ap.add_argument("--index", type=Path, default=p["index"])
     ap.add_argument("--vision-page-root", type=Path, default=p["vision_page_root"])
-    ap.add_argument("--preset", choices=("v7", "v71"), default="v7",
+    ap.add_argument("--preset", choices=("v7", "v71", "v8"), default="v7",
                     help="v7=历史 v7 原样复现（max_extra=8，默认 tag v7-full-exp116）；"
-                         "v71=v7 + 非点名补位纯预算填充 max_extra=50（默认 tag v71-full-exp116，独立新目录）")
+                         "v71=v7 + 非点名补位纯预算填充 max_extra=50（默认 tag v71-full-exp116）；"
+                         "v8=v7 + 条件门控 review_condition_gate=on + 内建开图误吞补漏与 E 条 million（默认 tag v8-full-exp116）")
     ap.add_argument("--tag", default=None,
-                    help="运行标识（决定输出目录名与续跑身份）；默认随 --preset 取 v7-full-exp116 或 v71-full-exp116")
+                    help="运行标识（决定输出目录名与续跑身份）；默认随 --preset 取 v7-full-exp116 / v71-full-exp116 / v8-full-exp116")
+    ap.add_argument("--review-condition-gate", choices=("off", "on"), default=None,
+                    help="审稿条件门控开关；默认随 --preset（v8 默认 on，v7/v71 默认 off），可显式覆盖做消融")
     ap.add_argument("--max-extra", type=int, default=None,
                     help="conservative_append 非点名补位条数上限（0~50），默认随 --preset 取 8 或 50")
     ap.add_argument("--fusion-kernel", choices=KERNEL_CHOICES, default="quantile_linear")
@@ -126,8 +135,10 @@ def main() -> int:
 
     if args.content_page_cap < 0:
         raise SystemExit("--content-page-cap 必须是非负整数")
-    tag = args.tag or ("v71-full-exp116" if args.preset == "v71" else "v7-full-exp116")
+    default_tags = {"v7": "v7-full-exp116", "v71": "v71-full-exp116", "v8": "v8-full-exp116"}
+    tag = args.tag or default_tags[args.preset]
     max_extra = args.max_extra if args.max_extra is not None else (50 if args.preset == "v71" else 8)
+    cg_enabled = (args.preset == "v8") if args.review_condition_gate is None else (args.review_condition_gate == "on")
     if not 0 <= max_extra <= 50:
         raise SystemExit("--max-extra 必须在 0~50 之间")
 
@@ -174,6 +185,7 @@ def main() -> int:
         search_scope_boost=(args.search_scope_boost == "on"),
         visual_answer_crop_delivery=(args.visual_answer_crop_delivery == "on"),
         answer_view_filter_max_extra=max_extra,
+        review_condition_gate=cg_enabled,
         resume=do_resume,
     )
     score_cmd = [
@@ -186,6 +198,7 @@ def main() -> int:
 
     print(f"=== {tag}（preset={args.preset}，题数 {len(t_objs)}，fusion={args.fusion_kernel}，"
           f"content_page_cap={args.content_page_cap}，max_extra={max_extra}，"
+          f"review_condition_gate={'on' if cg_enabled else 'off'}，"
           f"search_scope={args.search_scope_boost}，visual_crop_delivery={args.visual_answer_crop_delivery}） ===")
     print("[主跑]", subprocess.list2cmdline(run_cmd))
     if not args.skip_official:

@@ -176,3 +176,38 @@ def test_run_v7_exp116_preset_v71_uses_separate_dirs_and_dry_run(monkeypatch, ca
     assert "max_extra=8" in out7
     assert "--answer-view-filter-max-extra 50" not in out7
     assert "v71-full-exp116" not in out7
+
+
+def test_run_v7_exp116_preset_v8_enables_condition_gate_and_keeps_v7_max_extra(monkeypatch, capsys):
+    import run_v7_exp116 as r7
+
+    monkeypatch.setattr(sys, "argv", ["run_v7_exp116.py", "--preset", "v8", "--dry-run"])
+    assert r7.main() == 0
+    out8 = capsys.readouterr().out
+    assert "v8-full-exp116-run" in out8 and "v8-full-exp116-official-flash" in out8
+    assert "review_condition_gate=on" in out8
+    main_lines = [l for l in out8.splitlines() if l.startswith("[主跑]")]
+    assert len(main_lines) == 1
+    assert "--review-condition-gate on" in main_lines[0]
+    assert "--context-view-content-page-cap 1" in main_lines[0]
+    assert "--fusion-kernel quantile_linear" in main_lines[0]
+    # max_extra 保持 v7 的 8（不启用 v71 的 50 覆盖参数）
+    assert "--answer-view-filter-max-extra 50" not in main_lines[0]
+
+    # v8 显式 --review-condition-gate off 可做单臂消融
+    monkeypatch.setattr(sys, "argv", ["run_v7_exp116.py", "--preset", "v8", "--review-condition-gate", "off", "--dry-run"])
+    assert r7.main() == 0
+    out8_off = capsys.readouterr().out
+    assert "review_condition_gate=off" in out8_off
+    assert "--review-condition-gate on" not in [
+        l for l in out8_off.splitlines() if l.startswith("[主跑]")
+    ][0]
+
+    # 原 v7 默认仍不开启条件门控
+    monkeypatch.setattr(sys, "argv", ["run_v7_exp116.py", "--preset", "v7", "--dry-run"])
+    assert r7.main() == 0
+    out7 = capsys.readouterr().out
+    assert "review_condition_gate=off" in out7
+    assert "--review-condition-gate on" not in [
+        l for l in out7.splitlines() if l.startswith("[主跑]")
+    ][0]
