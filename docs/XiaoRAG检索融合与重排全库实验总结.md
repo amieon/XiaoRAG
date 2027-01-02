@@ -1,6 +1,6 @@
 # XiaoRAG 检索融合、重排器与向量模型全库实验总结
 
-> 生成时间：2027-01-02 15:06:04
+> 生成时间：2027-01-02 20:12:53
 > 数据状态：**114/114 篇计划新文档全部完成解析、导出与终版索引构建**，所有离线融合、消融、重排器与 Embedding 代际实验均已跑完并落盘。
 > 费用说明：本总结中的新增离线实验（全库 14 策略融合、A 方案消融、4 个重排器 8 组复测、5 个 Embedding 模型混合检索与纯 Dense 对比）全部为**本地离线运行，0 API 费用**。文中最后给出在线付费主实验的预检与执行命令模板，由你自行决定何时付费执行。
 
@@ -2614,4 +2614,79 @@ v7 全量 116 题总均分 **70.81%**（满分 **77** 题、0 分 **33** 题、�
   3. 全量回归 `pytest tests -q -p no:cacheprovider` 结果：**1299 passed, 1 skipped, 6 xfailed, 42 subtests passed**（0 失败）。
   4. 防误跑保护：`scripts/eval/run_impossible_delivery_slice.py` 已加硬拦截——保留 `--dry-run` 与 `--summarize-only`（可随时 0 API 重看本次落盘报告），禁止重新执行主跑（避免在当前已回退代码上重复测量基线浪费 API 费用）。
 - **写进毕设的方法论价值**：这是一个教科书式的完整小成本证伪闭环——基于源码与离线回放提出「去掉过时门禁可提升视觉纠错」的合理假设，只花约 1 元做 17 题定向对照；面对表面 +5.88pp 的正向汇总指标，不盲目报喜，而是深入审计 raw 原文、引用 ID 与重试 trace，识别出「抽取器方差制造的假涨」与「思考预算耗尽重试制造的真跌」两类混杂因素，最终基于机制证据果断回退。这种严谨的自我证伪过程本身就是高质量毕设实验章节的重要素材。
+
+
+### 12.23 防过拟合随机 120 题留出验证集（76 篇文档）与 online 全链路代码审计修复
+
+#### 1. 随机 120 题防过拟合验证集（0 API 抽取完成，尚未跑付费评测）
+
+为避免老 116 题（仅来自 **9 篇文档**）被多轮迭代调参造成过拟合，新增抽样脚本 `scripts/eval/sample_random120_full_index.py`，从覆盖全部终版索引文档的候选池中做**均匀无放回随机抽样**（固定随机种子 `--seed 20270102`，可复现；允许与老 116 重合，不人为筛选）：
+
+- 文档对齐要点：`document_id` 按源 PDF 规范化绝对路径哈希生成，终版 114 篇索引建索引时的源 PDF 目录为 `var/mmlong-full-offline/source_pdfs`（而非 `datasets/.../documents`）。抽样脚本以 `source_pdfs` 为 `documents_root`、以该目录 114 个 PDF 名为 `selected_doc_ids` 调用官方 `adapt_mmlongbench_doc`，使生成任务的 `document_id` 与终版索引完全一致（若误用官方目录导入，`document_id` 与终版索引交集为 0，无法直接检索）。
+- 抽样池：共 **866 题**可运行（题目全部 `document_id` 均同时存在于终版 114 篇索引 `units.jsonl` 与 `ready_parsed` 原图页目录中）。
+- 本次抽样结果（目录 `outputs/eval/random120-seed20270102/`，含 `tasks.jsonl`、`manifest.json`、`documents.jsonl`、`sampling-report.json`）：
+  - 题数 **120**，覆盖 **76 篇不同文档**（对比老 116 仅 9 篇，文档多样性大幅提升）；
+  - 与老 116 题重合题数：**0**（连老 116 那 9 篇文档都重合 0 篇）；与 `new100` 重合 16 题，即 **104 题为从未在线评测过的题目**；
+  - 题型（`answer_spec.type`）分布：`unanswerable` **31** 题（25.8%，贴近官方 UNA 自然比例）、`integer` 34、`text` 30、`number` 15、`list` 10；
+  - 硬断言全部通过：120 题涉及的每篇文档均在终版索引有检索单元、在 `ready_parsed` 有受管原图目录，无需重新离线建索引或解析 PDF。
+
+配套评测脚本 `scripts/eval/run_random120_eval.py`（已就绪，**尚未运行任何付费 API**）：
+- 索引使用终版 114 篇完整索引（`var/mmlong-full-offline/indices/final_complete_114_20261231_170756`），原图根为 `ready_parsed`；
+- `--dry-run` 已通过：除路径参数外，所有非路径命令行 flag 与 v8 标准 frozen 配方 **100% 一致**（`deepseek-flash`、`quantile_linear`、`cap1`、条件门控 on、契约 v3 等），业务代码为当前 G3+G4 + 本节审计修复版；
+- 预算粗估：120 题跨 76 篇文档，主跑预计约 **6～8 元**量级（含 120 次官方抽取评分）。带 HTTP 402/401 自动止损、`--resume` 断点续跑、`--summarize-only` 0 元汇总（含按 unanswerable/integer/text/number/list 分类型均分与满分率）。
+- 使用纪律：该集定位为**留出泛化检验集**，用于检验跨文档真实泛化表现，**不再针对这 120 题逐题调参或写特化规则**。
+
+运行命令（用户自行决定时机，PowerShell）：
+
+```powershell
+# 0 元预检
+./.venv/Scripts/python.exe scripts/eval/run_random120_eval.py --dry-run
+
+# 正式运行 120 题并官方评分（确认余额充足后执行；中断加 --resume）
+./.venv/Scripts/python.exe scripts/eval/run_random120_eval.py
+
+# 0 元查看评分汇总
+./.venv/Scripts/python.exe scripts/eval/run_random120_eval.py --summarize-only
+```
+
+#### 2. 按 online 全流程清单逐项源码审计结果（含排除项）
+
+审计方式：按「清洗与账本 → 规划 → 检索-审稿循环 → 审稿后护栏 → 最终视图装填 → 备图流水线 → 回答器与引用校验 → 晋升与账本核对 → 多轮会话入口」逐段读源码，并用线上落盘 JSON 与 0 API 单测交叉验证。补充精确细节：当前 `direct_plan=True` 下首轮规划走 `DirectQueryPlanner`，**纯代码构建单组计划、0 规划 LLM 调用**（直接使用本题 `question` 作为检索 query，锁定 `allowed_document_ids` 为本题文档）；只有第 2 轮审稿判 `need_more` 时才由审稿 LLM 给出补检 query 和 `new_evidence_groups`。
+
+经核实为**真实通用 bug / 缺陷并已修复**的共 4 类（5 个复现测试）：
+
+1. **补检计划对审稿附加参数零容错，脏参数直接报废第 2 轮检索（`replan_contract_error`）**
+   - 位置：`src/online/chat.py` 循环补检计划构建、`src/online/planner.py` `PlanGuardrails.constrain`。
+   - 证据：`validate_evidence_review` 只检查 `limits` 是 `Mapping`（不校验内部键值），`EvidenceReviewer.review` 的 `need_more` 处理只覆盖 `top_k`/`candidate_k`/`context_budget_chars` 三个键。若审稿多写未知 limit 键（如 `unknown_extra_limit`）或非法 `max_refill_rounds: 5`，`plan_from_review` 内 `validate_query_plan` 抛 `ValueError`；若审稿在 `document_ids` 填了不在 `allowed_document_ids` 内的幻觉文档 ID，`constrain` 抛 `query_plan_document_scope_escapes_runtime_scope`。外层捕获后**第 2 轮一次检索都没执行就 break 并写入 `error`**。老 116 未触发仅因审稿输出恰好规矩，陌生文档集存在暴露风险。
+   - 修复：新增纯函数 `_build_safe_replan_plan`——先走原标准路径 `guardrails.constrain(plan_from_review(...))`（合法输入 100% 原结果）；仅捕获到契约异常时回退到「保留审稿补检查询文本、文档范围交 `guardrails` 收敛到本题合法 `allowed_document_ids`、limits 使用护栏允许值」的安全补检计划，保证补检执行且不跨文档乱搜。
+
+2. **审稿器非 length 重试把 `view_chars` 减半，泄漏污染最终回答器视图预算**
+   - 位置：`src/online/chat.py` 审稿重试分支与循环后 `build_reviewer_answer_view`。
+   - 证据：审稿首次遇到 `chat_model_response_content_empty`（非 length）重试时执行 `view_chars = max(1, view_chars // 2)`（20000→10000），该变量在循环后被 `build_reviewer_answer_view(..., view_chars=view_chars)` 沿用。单测纯净复现：放开白名单与 24 条长证据下，审稿重试后回答器实际视图 `used_chars=9834`（被砍在 10000 预算内），而非正常的约 19000 字符。
+   - 修复：审稿重试改用局部变量 `review_retry_chars`，不再修改外层回答视图预算 `view_chars`。审稿重试自身仍按原策略减半视图（重试策略不变），只消除对最终回答视图的污染。
+
+3. **多轮对话 `history` 断链：审稿器与回答器完全收不到对话历史**
+   - 位置：`src/online/chat.py` 主流程与 `src/online/planner.py` `EvidenceReviewer.review`。
+   - 证据：`run_session_turn` 维护 `ConversationSession`（含 `summary`、`recent_turns`）并传入 `run_turn(question, history)`，但 `history` 全链路只传给 `planner.plan`；`reviewer.review` 和 `answerer.answer` 收到的均为未改写的孤立 `question`（`DirectQueryPlanner` 首轮检索也未用 `history`）。多轮追问（如「那它的资本支出呢？」）时审稿与回答无法理解指代，易误判 `impossible` 或 `clarify`。
+   - 修复（0 额外模型调用，单轮严格零改动）：新增 `_conversation_context_text(history)` 提取对话摘要与近期问答文本；仅当其非空时：① 经 `_call_with_supported_extras` 传给 `reviewer.review` 新增的可选参数 `conversation_context`（写入 `payload["conversation_context"]` 并附「仅用于理解指代、非文档证据」提示）；② 拼入回答器的 `extra_instruction`。单轮 `history={}` 时 `conversation_context` 为空字符串，`_call_with_supported_extras` 不注入、回答 `extra_instruction` 不变，**单轮 prompt 与参数完全不变**。遗留提示：多轮首轮检索在 `DirectQueryPlanner` 下仍用原始问句作 query，后续正式开发多轮检索模块时可再增加 standalone query 改写步骤。
+
+4. **跨文档页级多样性计数 `_interleave_by_page` 未按 `document_id` 隔离**
+   - 位置：`src/online/context_views.py` `_interleave_by_page`。
+   - 证据：`counts` 键原为整数 `primary_page`，文档 A 第 1 页与文档 B 第 1 页被当成同一页争抢 `content_page_cap` 首轮名额（单测中 `a1, a2(docA)` 在前导致 `b1(docB 第1页)` 被排到第二轮）。
+   - 修复：计数键改为 `(row.get("document_id"), primary_page)`。单文档下 `document_id` 相同，重排结果与旧版完全一致。
+
+#### 3. 审计中排查并排除嫌疑（确认无需改动）
+
+- `merge_append_only_pages`：循环内 `have_pages`/`seen_sha`/`pages` 同步更新，去重与页数上限正确；
+- `_page_direct_unit_ids` 页码软注入：仅在已按本题文档过滤的 `allowed` 集合内查找，偏移按单元所属文档自身 `offset` 换算，无跨文档注入；
+- `plan_from_review` 空 `new_evidence_groups`：`validate_evidence_review` 已强制 `need_more` 必须有非空 `query` 与 `groups`，该路径不可达；
+- 金标泄漏检查：`DirectQueryPlanner` 仅用 `question` 与 `task["documents"]`；`_answer_output_instruction` 显式 `_ = task` 不读 `answer_spec` 金标内容，无答案泄漏；
+- `answer_error` 固定中文兜底模板：统计全部历史 `*-run` 共 26 次触发，绝大多数为思考烧光 `length` 或预算耗尽导致 `raw=None`（模型未产出文本）；少数 `raw` 非空案例属早期老版本的 status 强匹配/list 限制（当前版本已改）或 `'dry-run'` 测试假数据，故保持现有兜底不动；
+- 晋升门禁与账本 `reconcile` 替换条件（防非拒答变拒答、防列表一致性变差）逻辑自洽，无 bug。
+
+#### 4. 测试与零回归验证（全部 0 API）
+
+- 新增 `tests/test_online_audit_bugfixes.py`（5 个复现测试）：**修复前 5/5 全部按预期失败复现 bug，修复后 5/5 全部通过**。
+- 全量回归：`pytest tests -q -p no:cacheprovider` 结果 **1304 passed, 1 skipped, 6 xfailed, 42 subtests passed**（0 失败）。
+- 正常单轮零差异铁证：用离线引擎回放器跑 v8 全量 **116 题**完整回放，与修复前 G3+G4 基线回放捕获对比，**不一致题数 = 0（116/116 题完全一致）**——图片 SHA、补图页、文本视图 ID、审稿状态、停止原因全部不变，证明上述修复对正常单轮管线严格零副作用。
 

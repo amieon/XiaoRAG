@@ -59,6 +59,84 @@ CHAT_TURN_RESULT_SCHEMA = "chat-turn-result.v1"
 PROMOTION_GATE_MODES = ("baseline", "strict_image_citation")
 
 
+def _conversation_context_text(history: Any, *, max_chars: int = 4000) -> str:
+    """从多轮会话 history_view 提取纯文本对话背景；无有效历史时返回空字符串（单轮零注入）。"""
+    if not isinstance(history, Mapping):
+        return ""
+    parts: list[str] = []
+    summary = history.get("summary")
+    if isinstance(summary, str) and summary.strip():
+        parts.append("历史摘要：" + summary.strip())
+    recent = history.get("recent_turns")
+    if isinstance(recent, list):
+        lines: list[str] = []
+        for turn in recent:
+            if not isinstance(turn, Mapping):
+                continue
+            user = turn.get("user") or turn.get("user_text") or ""
+            assistant = turn.get("assistant") or turn.get("assistant_text") or ""
+            if isinstance(user, str) and user.strip():
+                lines.append("用户：" + user.strip())
+            if isinstance(assistant, str) and assistant.strip():
+                lines.append("助手：" + assistant.strip())
+        if lines:
+            parts.append("近期问答：\n" + "\n".join(lines))
+    text = "\n\n".join(parts)
+    if len(text) > max_chars > 0:
+        text = text[-max_chars:]
+    return text
+
+
+def _build_safe_replan_plan(review: Mapping[str, Any], question: str, guardrails: Any) -> dict[str, Any]:
+    """优先走标准补检计划构建；仅在审稿附加参数触发契约异常时回退到受护栏约束的安全补检计划。
+
+    正常合法审稿输入走第一行原路径返回结果完全一致；回退路径只取审稿的补检查询意图，
+    文档范围交给 guardrails（本题合法文档），limits 使用护栏允许值，避免审稿多写非法 limit 键、
+    非法 max_refill_rounds 或幻觉 document_ids 导致整轮补检以 replan_contract_error 中断。
+    """
+    try:
+        return guardrails.constrain(plan_from_review(review, question))
+    except (ValueError, RuntimeError):
+        pass
+
+    from .planning import build_query_plan
+
+    raw_groups = review.get("new_evidence_groups") if isinstance(review, Mapping) else None
+    clean_groups: list[dict[str, Any]] = []
+    if isinstance(raw_groups, list):
+        for raw in raw_groups:
+            if not isinstance(raw, Mapping):
+                continue
+            q = raw.get("query")
+            if isinstance(q, str) and q.strip():
+                clean_groups.append({
+                    "group_id": f"g{len(clean_groups) + 1}",
+                    "query": q.strip(),
+                    "required": bool(raw.get("required", True)) if isinstance(raw.get("required", True), bool) else True,
+                })
+    raw_q = review.get("query") if isinstance(review, Mapping) else None
+    main_query = raw_q.strip() if isinstance(raw_q, str) and raw_q.strip() else question
+
+    top_k = max(1, int(getattr(guardrails, "max_top_k", 10) or 10))
+    max_cand = max(top_k, int(getattr(guardrails, "max_candidate_k", 50) or 50))
+    cand_k = min(max(top_k, min(50, max_cand)), max_cand)
+    ctx_chars = max(1, int(getattr(guardrails, "max_context_budget_chars", 20000) or 20000))
+    max_refill = min(2, max(0, int(getattr(guardrails, "max_refill_rounds", 2) or 0)))
+    limits = {
+        "top_k": top_k,
+        "candidate_k": cand_k,
+        "context_budget_chars": ctx_chars,
+        "max_refill_rounds": max_refill,
+    }
+    fallback = build_query_plan(
+        main_query, task_type="semantic",
+        evidence_groups=clean_groups or None,
+        document_ids=[],
+        limits=limits,
+    )
+    return guardrails.constrain(fallback)
+
+
 def _view_evidence_ids(evidence_view: Mapping[str, Any]) -> list[str]:
     """提取本次实际送入回答器/级联器视图中的证据 ID（纯观测元数据，不参与模型输入）。"""
     return [
@@ -700,6 +778,7 @@ class AdaptiveChatEngine:
         question = cleaning["normalized"]
         result["question"] = question
         result["query_cleaning"] = cleaning
+        conversation_context = _conversation_context_text(history)
         ledger_intent = ledger_question_intent(question) if self.candidate_ledger == "on" else None
         ledger_store = (
             LedgerStore(question=question, intent=ledger_intent) if ledger_intent else None
@@ -751,9 +830,7 @@ class AdaptiveChatEngine:
         for outer_round in range(self.max_replan_rounds + 1):
             try:
                 if latest_review is not None:
-                    next_plan = self.guardrails.constrain(
-                        plan_from_review(latest_review, question)
-                    )
+                    next_plan = _build_safe_replan_plan(latest_review, question, self.guardrails)
             except (ValueError, RuntimeError) as exc:
                 stop_reason = "replan_contract_error"
                 degraded_from = stop_reason
@@ -872,6 +949,10 @@ class AdaptiveChatEngine:
                         self.reviewer.review, {"budget": budget}, _ledger_review_extras(),
                     )
                 )
+                review_kwargs = self._call_with_supported_extras(
+                    self.reviewer.review, review_kwargs,
+                    {"conversation_context": conversation_context},
+                )
                 review = self.reviewer.review(
                     question, contexts, evidence_view, reviews, **review_kwargs,
                 )
@@ -884,9 +965,8 @@ class AdaptiveChatEngine:
                 # length 空正文多为思考耗尽 max_tokens：关思考且保留完整视图重试；
                 # 非 length 空正文：关思考并减半视图后重试一次。
                 is_length = self._is_length_empty_error(exc)
-                if not is_length:
-                    view_chars = max(1, view_chars // 2)
-                retry_view = evidence_prompt_view(contexts, max_chars=view_chars, **self._pool_kwargs())
+                review_retry_chars = view_chars if is_length else max(1, view_chars // 2)
+                retry_view = evidence_prompt_view(contexts, max_chars=review_retry_chars, **self._pool_kwargs())
                 result["reviewer_retry_count"] = 1
                 result["reviewer_retry_strategy"] = (
                     "disable_thinking_keep_view" if is_length else "disable_thinking_shrink_view"
@@ -896,6 +976,10 @@ class AdaptiveChatEngine:
                         self.reviewer.review,
                         self._review_call_kwargs({"budget": budget}, is_retry=True),
                         _ledger_review_extras(),
+                    )
+                    retry_review_kwargs = self._call_with_supported_extras(
+                        self.reviewer.review, retry_review_kwargs,
+                        {"conversation_context": conversation_context},
                     )
                     review = self.reviewer.review(
                         question, contexts, retry_view, reviews, **retry_review_kwargs,
@@ -1608,6 +1692,13 @@ class AdaptiveChatEngine:
             ledger_answer_instruction = (
                 (ledger_answer_instruction + "\n") if ledger_answer_instruction else ""
             ) + "\n".join(scope_instruction_parts)
+        if conversation_context:
+            ledger_answer_instruction = (
+                "以下对话历史背景仅用于理解当前问题中的指代与省略，不是文档证据；"
+                "答案事实仍须来自随附 evidence 与图片：\n"
+                + conversation_context
+                + ("\n" + ledger_answer_instruction if ledger_answer_instruction else "")
+            )
         last_answer_images: list[Mapping[str, Any]] = list(answer_options.get("images") or [])
         try:
             first_answer_kwargs = {

@@ -146,15 +146,16 @@ def _interleave_by_page(rows: Sequence[Mapping[str, Any]], cap: int) -> list[Map
     """
     if cap <= 0:
         return list(rows)
-    counts: dict[int, int] = {}
+    counts: dict[tuple[object, int], int] = {}
     first_pass: list[Mapping[str, Any]] = []
     later_pass: list[Mapping[str, Any]] = []
     for row in rows:
         pages = sorted({int(p) for p in (row.get("page_numbers") or []) if type(p) is int})
         primary_page = pages[0] if pages else -1
-        if counts.get(primary_page, 0) < cap:
+        page_key = (row.get("document_id"), primary_page)
+        if counts.get(page_key, 0) < cap:
             first_pass.append(row)
-            counts[primary_page] = counts.get(primary_page, 0) + 1
+            counts[page_key] = counts.get(page_key, 0) + 1
         else:
             later_pass.append(row)
     return [*first_pass, *later_pass]

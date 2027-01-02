@@ -472,7 +472,7 @@ class EvidenceReviewer:
         evidence_view: Mapping[str, Any], previous_reviews: Sequence[Mapping[str, Any]],
         *, budget: ModelCallBudget, disable_thinking: bool | None = None,
         ledger_active: bool = False, ledger_context: Mapping[str, Any] | None = None,
-        ledger_extra: str = "",
+        ledger_extra: str = "", conversation_context: str = "",
     ) -> dict[str, Any]:
         system_prompt = self.system_prompt
         prev_reviews = deepcopy(list(previous_reviews))
@@ -482,6 +482,12 @@ class EvidenceReviewer:
             "evidence": model_evidence_view(evidence_view),
             "previous_reviews": prev_reviews,
         }
+        if isinstance(conversation_context, str) and conversation_context.strip():
+            system_prompt = system_prompt + (
+                "\nconversation_context 是多轮对话的历史背景（早期摘要与近期问答），仅用于理解当前 question 中的代词、"
+                "省略与指代对象；它不是文档证据，具体事实与数值仍须来自 evidence 文本。"
+            )
+            payload["conversation_context"] = conversation_context.strip()[:4000]
         if ledger_active:
             system_prompt = system_prompt + "\n" + LEDGER_REVIEWER_EXTRA
             if ledger_extra:
